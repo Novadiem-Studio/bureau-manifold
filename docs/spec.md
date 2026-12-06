@@ -36,7 +36,7 @@
 
 - **In Scope (2.0 *Manifold*):**
   - Six engineering workflows: `build-review-cold`, `bug-fix`, `code-review`, `bureau-lite`, `execute-plan`, and `feature`, plus multi-run `campaigns`.
-  - Monorepo layout: Python 3.12 backend managed by `uv` (`psycopg[binary]`, `psycopg_pool`, `fastapi`, `uvicorn`, `pydantic`, `mcp`, `cryptography`, `markdown-it-py`, `pytest`, `ruff`, `mypy --strict`) + Next.js 16.2 `web/` console (`React 19`, `Tailwind v4`, `openapi-typescript`, `Vitest`).
+  - Monorepo layout: Python 3.12 backend managed by `uv` (`anyio==4.16.0`, `psycopg[binary]==3.3.6`, `psycopg_pool==3.3.3`, `fastapi==0.165.0`, `uvicorn==0.54.0`, `pydantic==2.14.1`, `pyjwt==2.15.1`, `mcp==2.3.0`, `cryptography==50.0.2`, `pytest==9.1.1`, `ruff==0.17.6`, `mypy==2.4.1`, `httpx2==2.16.2`) + Next.js `16.4.6` `web/` console (`React 19.3.0`, `Tailwind CSS 4.3.3`, `pnpm 9.15.9`).
   - Deterministic context assembly (tag-matched conventions/skills + Tree-Sitter symbol maps).
 - **Out of Scope (2.0):**
   - Vector/embedding RAG pipelines (optional read-only memory adapter deferred to 2.1; **permanently forbidden** inside Cold Reviews).
@@ -91,7 +91,7 @@ All internal primary keys are `bigint GENERATED ALWAYS AS IDENTITY`. All timesta
 - **AC-4 (Guaranteed Spawn Accounting):** Every normal, failed, or `SIGTERM`-interrupted spawn closes its `spawns` row with exact token counts or explicit terminal status (*red if any run ends with an open `started` spawn*).
 
 ### Milestone 2: Modular Web Console + Chat Webhook + Ops Probes
-- **AC-5:** 4-Zone Next.js 16.2 Console (`web/`) with `openapi-typescript` bindings, gate controls, and live run chat.
+- **AC-5:** 4-Zone Next.js 16.4.6 Console (`web/`) with typed API bindings, gate controls, and live run chat.
 - **AC-6:** Idempotent inbound/outbound webhook bridge (inline buttons + text replies).
 - **AC-7:** Generic `health_probes` + host cgroup/runner/quota telemetry tab behind OAuth SSO.
 
