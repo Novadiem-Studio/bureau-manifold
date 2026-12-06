@@ -1,0 +1,23 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# Node / Next.js (Milestone 2 web console)
+node_modules/
+.next/
+out/
+
+# Local env & OS
+.env
+.env.*
+!.env.example
+.DS_Store
+*.local.md
