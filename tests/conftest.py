@@ -38,6 +38,8 @@ def pg_admin_dsn() -> str:
         with psycopg.connect(dsn, connect_timeout=3) as conn:
             conn.execute("select 1")
     except psycopg.Error as exc:
+        if os.environ.get("CI"):
+            pytest.fail(f"Postgres 17 test server unavailable on CI ({type(exc).__name__})")
         pytest.skip(f"Postgres 17 test server unavailable ({type(exc).__name__})")
     return dsn
 

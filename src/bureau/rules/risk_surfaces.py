@@ -7,7 +7,9 @@ from collections.abc import Sequence
 
 from bureau.models import SurfaceCode
 
-_S1_PATH_RE = re.compile(r"(^|/)(migrations?|schema|alembic|prisma|db)(/|\.|$)", re.IGNORECASE)
+_S1_PATH_RE = re.compile(
+    r"(^|/)(migrations?|schema|alembic|prisma|db)(/|\.|$)", re.IGNORECASE | re.MULTILINE
+)
 _S1_DIFF_RE = re.compile(
     r"^\+.*\b(alter\s+table|drop\s+table|create\s+table|delete\s+from|truncate\s+table)\b",
     re.IGNORECASE | re.MULTILINE,
@@ -15,7 +17,7 @@ _S1_DIFF_RE = re.compile(
 
 _S2_PATH_RE = re.compile(
     r"(^|/)(billing|payments?|stripe|invoices?|ledger|wallet|orders?)(/|\.|$)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 _S2_DIFF_RE = re.compile(
     r"^\+.*\b(stripe|payment_intent|charge|refund|invoice|decimal\.Decimal)\b",
@@ -24,7 +26,7 @@ _S2_DIFF_RE = re.compile(
 
 _S3_PATH_RE = re.compile(
     r"(^|/)(auth|oauth|jwt|permissions?|rbac|acl|session|security|crypto)(/|\.|$)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 _S3_DIFF_RE = re.compile(
     r"^\+.*\b(jwt\.decode|verify_signature|row_level_security|authorization|bearer)\b",
@@ -33,7 +35,7 @@ _S3_DIFF_RE = re.compile(
 
 _S4_PATH_RE = re.compile(
     r"(^|/)(\.github/workflows|deploy|terraform|pulumi|docker|systemd|webhook)(/|\.|$)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 _S4_DIFF_RE = re.compile(
     r"^\+.*\b(gh\s+pr\s+merge|kubectl\s+apply|terraform\s+apply|send_email)\b",
@@ -42,7 +44,7 @@ _S4_DIFF_RE = re.compile(
 
 _S5_PATH_RE = re.compile(
     r"(^|/)(worker|queue|leases?|locks?|concurrency|scheduler)(/|\.|$)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 _S5_DIFF_RE = re.compile(
     r"^\+.*\b(skip\s+locked|pg_advisory_lock|asyncio\.Lock|threading\.Lock|Semaphore)\b",

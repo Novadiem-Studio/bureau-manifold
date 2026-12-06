@@ -138,10 +138,7 @@ class GitWorktreeManager:
 
     def push_branch(self, worktree_path: Path, *, github_repo: str, branch: str) -> None:
         remote_url = self.resolve_remote_url(github_repo)
-        _git(
-            ["push", "--force-with-lease", remote_url, f"HEAD:refs/heads/{branch}"],
-            cwd=worktree_path,
-        )
+        _git(["push", remote_url, f"HEAD:refs/heads/{branch}"], cwd=worktree_path)
 
     def push_backup_ref(self, worktree_path: Path, *, github_repo: str, branch: str) -> None:
         remote_url = self.resolve_remote_url(github_repo)
