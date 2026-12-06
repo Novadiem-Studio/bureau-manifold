@@ -1,0 +1,253 @@
+"""FastAPI control-plane + bare-root MCP application factory.
+
+No `from __future__ import annotations` here so FastAPI resolves route annotations directly at
+runtime. Serves:
+- Bare-root MCP at `POST /` (for dedicated `mcp.<domain>` hosts) and `POST /mcp` alias.
+- REST JSON control-plane routes under `/v1/*`.
+"""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated, Any, Literal
+
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from bureau.api.mcp_server.gate import McpGate, McpRoute
+from bureau.api.mcp_server.server import build_mcp_surface
+from bureau.api.serializers import (
+    serialize_artifact,
+    serialize_artifact_diff,
+    serialize_checkpoint,
+    serialize_command,
+    serialize_project,
+    serialize_run,
+    serialize_run_detail,
+)
+from bureau.exceptions import (
+    BureauError,
+    ConflictError,
+    GatePairingError,
+    InvalidRequestError,
+    NotFoundError,
+    PacketIntegrityError,
+    StorageUnavailableError,
+)
+from bureau.models import ArtifactKind, ProjectGate, RunStatus, RuntimeId, WorkflowId
+from bureau.repositories.protocols import Store
+from bureau.services import control_plane
+
+
+class GatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=63, pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
+    command: str = Field(min_length=1, max_length=1000)
+    local_only: bool = False
+
+
+class ProjectUpsertBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    slug: str = Field(min_length=1, max_length=63, pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+    github_repo: str = Field(
+        min_length=3, max_length=200, pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    )
+    default_base_branch: str = Field(default="main", min_length=1, max_length=128)
+    allow_third_party_review: bool = False
+    ci_covers_full_suite: bool = False
+    gates: list[GatePayload] = Field(default_factory=list)
+    stack_tags: list[str] = Field(default_factory=list)
+
+
+class RunCreateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    slug: str = Field(min_length=1, max_length=95, pattern=r"^[a-z0-9][a-z0-9-]{0,94}$")
+    project_slug: str = Field(min_length=1, max_length=63)
+    title: str = Field(min_length=1, max_length=300)
+    workflow: WorkflowId = "build-review-cold"
+    runtime: RuntimeId = "claude"
+    full_tilt: bool = False
+    issue_number: int | None = Field(default=None, ge=1)
+    initial_prompt: str = Field(default="", max_length=20000)
+
+
+class RunMessageBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=10000)
+
+
+class RunActionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["pause", "cancel", "set_full_tilt", "shift_workflow"]
+    value: str = Field(default="", max_length=200)
+
+
+class CheckpointDecideBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: str = Field(min_length=1, max_length=2000)
+
+
+def _http_status_for_error(exc: BureauError) -> int:
+    if isinstance(exc, NotFoundError):
+        return 404
+    if isinstance(exc, ConflictError):
+        return 409
+    if isinstance(exc, (InvalidRequestError, PacketIntegrityError, GatePairingError)):
+        return 400
+    if isinstance(exc, StorageUnavailableError):
+        return 503
+    return 500
+
+
+def create_app(store: Store, *, close_store_on_shutdown: bool = False) -> FastAPI:
+    surface = build_mcp_surface(store)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            async with surface.run():
+                yield
+        finally:
+            if close_store_on_shutdown:
+                store.close()
+
+    app = FastAPI(title="The Bureau: Manifold", version="2.0.0a1", lifespan=lifespan)
+
+    @app.exception_handler(BureauError)
+    async def handle_bureau_error(_req: Request, exc: BureauError) -> JSONResponse:
+        return JSONResponse(
+            status_code=_http_status_for_error(exc),
+            content={"error": exc.code},
+        )
+
+    @app.get("/v1/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "release": "manifold"}
+
+    @app.get("/v1/projects")
+    def get_projects(limit: Annotated[int, Query(ge=1, le=200)] = 50) -> dict[str, Any]:
+        projects = control_plane.list_projects(store, limit=limit)
+        return {"projects": [serialize_project(p) for p in projects]}
+
+    @app.post("/v1/projects", status_code=201)
+    def post_project(body: ProjectUpsertBody) -> dict[str, Any]:
+        project = control_plane.upsert_project(
+            store,
+            slug=body.slug,
+            github_repo=body.github_repo,
+            default_base_branch=body.default_base_branch,
+            allow_third_party_review=body.allow_third_party_review,
+            ci_covers_full_suite=body.ci_covers_full_suite,
+            gates=[
+                ProjectGate(name=g.name, command=g.command, local_only=g.local_only)
+                for g in body.gates
+            ],
+            stack_tags=body.stack_tags,
+        )
+        return {"project": serialize_project(project)}
+
+    @app.get("/v1/runs")
+    def get_runs(
+        status: RunStatus | None = None,
+        project_slug: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> dict[str, Any]:
+        runs = control_plane.list_runs(
+            store, status=status, project_slug=project_slug, limit=limit
+        )
+        return {"runs": [serialize_run(r) for r in runs]}
+
+    @app.post("/v1/runs", status_code=201)
+    def post_run(body: RunCreateBody) -> dict[str, Any]:
+        run = control_plane.create_run(
+            store,
+            slug=body.slug,
+            project_slug=body.project_slug,
+            title=body.title,
+            workflow=body.workflow,
+            runtime=body.runtime,
+            full_tilt=body.full_tilt,
+            issue_number=body.issue_number,
+            initial_prompt=body.initial_prompt,
+            source="web",
+        )
+        return {"run": serialize_run(run)}
+
+    @app.get("/v1/runs/{run_slug}")
+    def get_run(run_slug: str) -> dict[str, Any]:
+        detail = control_plane.get_run_detail(store, run_slug)
+        return serialize_run_detail(detail)
+
+    @app.post("/v1/runs/{run_slug}/messages")
+    def post_run_message(run_slug: str, body: RunMessageBody) -> dict[str, Any]:
+        cmd = control_plane.send_run_message(
+            store, run_slug=run_slug, message=body.message, source="web"
+        )
+        return {"command": serialize_command(cmd)}
+
+    @app.post("/v1/runs/{run_slug}/actions")
+    def post_run_action(run_slug: str, body: RunActionBody) -> dict[str, Any]:
+        updated = control_plane.update_run(
+            store,
+            run_slug=run_slug,
+            action=body.action,
+            value=body.value,
+            source="web",
+        )
+        return {"run": serialize_run(updated)}
+
+    @app.get("/v1/runs/{run_slug}/checkpoints")
+    def get_run_checkpoints(run_slug: str, open_only: bool = True) -> dict[str, Any]:
+        cps = control_plane.list_checkpoints(store, run_slug=run_slug, open_only=open_only)
+        return {"checkpoints": [serialize_checkpoint(cp) for cp in cps]}
+
+    @app.post("/v1/checkpoints/{checkpoint_id}/decide")
+    def post_checkpoint_decide(
+        checkpoint_id: int, body: CheckpointDecideBody
+    ) -> dict[str, Any]:
+        cp, applied = control_plane.decide_checkpoint(
+            store,
+            checkpoint_id=checkpoint_id,
+            decision=body.decision,
+            source="web",
+        )
+        return {"checkpoint": serialize_checkpoint(cp), "applied": applied}
+
+    @app.get("/v1/runs/{run_slug}/artifacts/{kind}/{name}")
+    def get_run_artifact(
+        run_slug: str,
+        kind: ArtifactKind,
+        name: str,
+        version_no: Annotated[int | None, Query(ge=1)] = None,
+    ) -> dict[str, Any]:
+        art = control_plane.get_artifact(
+            store,
+            run_slug=run_slug,
+            kind=kind,
+            name=name,
+            version_no=version_no,
+        )
+        return {"artifact": serialize_artifact(art, include_content=True)}
+
+    @app.get("/v1/runs/{run_slug}/artifacts/{kind}/{name}/diff")
+    def get_run_artifact_diff(
+        run_slug: str,
+        kind: ArtifactKind,
+        name: str,
+        from_version: Annotated[int, Query(ge=1)],
+        to_version: Annotated[int, Query(ge=1)],
+    ) -> dict[str, Any]:
+        diff = control_plane.diff_artifacts(
+            store,
+            run_slug=run_slug,
+            kind=kind,
+            name=name,
+            from_version=from_version,
+            to_version=to_version,
+        )
+        return serialize_artifact_diff(diff)
+
+    mcp_gate = McpGate(surface)
+    app.router.routes.append(McpRoute("/", endpoint=mcp_gate))
+    app.router.routes.append(McpRoute("/mcp", endpoint=mcp_gate))
+    return app
