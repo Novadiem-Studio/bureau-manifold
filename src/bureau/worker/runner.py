@@ -1,29 +1,40 @@
 """Burst-and-park deterministic StepWorker driving `build-review-cold` (FR-2..FR-9, AC-3).
 
 Lifecycle of `build-review-cold`:
-1. `queued` -> `setup_delivery`: ensure issue, create isolated worktree + `[skip ci]` commit,
+1. Reaps any expired leases (`reap_expired_leases`), claims at most one `worker_jobs` row via
+   `FOR UPDATE SKIP LOCKED`, and starts a background `_LeaseHeartbeat` thread that renews the lease
+   throughout synchronous coder/gate/cold-review spawns.
+2. Drains queued `commands` (`cancel`, `pause`, `resume`, `set_full_tilt`, `shift_workflow`,
+   `checkpoint_decide`).
+3. `queued` -> `setup_delivery`: ensure issue, create isolated worktree + `[skip ci]` commit,
    push branch, open draft PR (`Closes #<issue>`).
-2. `coding`: resolve coder model (escalating on bounce 1..2), invoke coder via
-   `GuaranteedSpawnRunner`, snapshot diff into `artifact_versions`, push `refs/backup/<branch>`.
-3. `local_gates`: execute committed `ProjectGate` commands at `head_sha`, classify `S1..S5`
-   surfaces, record `gate_runs`. Bounce to `coding` (up to 2 times) or raise `genuine_fork` on
-   failure.
-4. `cold_review`: stage `/tmp/bureau-pkt-*` outside Git trees via `run_cold_diff_review` (locked
-   `strong` reviewer floor), record `verdicts` + `findings`. Bounce on `BLOCKED` or push PR head,
-   create `external_action` merge checkpoint (`approve` / `hold`), mark run `awaiting_human`,
-   complete `worker_jobs` row, and exit with 0 open processes.
-5. `awaiting_merge_approval`: on `checkpoint_decide` (`approve`), verify `verify_terminal_pairing`
-   at `head_sha`, merge with `merge_method="merge"`, delete backup ref, remove worktree, and mark
-   run `complete`.
+4. `coding`: resolve coder model (escalating on bounce 1..2), invoke coder via
+   `GuaranteedSpawnRunner`, verify worktree is clean (`git status --porcelain`), snapshot diff into
+   `artifact_versions`, push `refs/backup/<branch>`.
+5. `local_gates`: execute committed `ProjectGate` commands at `head_sha` in a scrubbed env,
+   classify `S1..S5` surfaces, record `gate_runs`. Bounce to `coding` (up to `max_bounces`) or
+   raise `genuine_fork` (`awaiting_adjudication`) on failure.
+6. `cold_review`: stage `<tempdir>/bureau-pkt-*` outside Git trees via `run_cold_diff_review`
+   (locked `strong` reviewer floor), record `verdicts` + `findings`. Bounce on `BLOCKED` or push PR
+   head, create `external_action` merge checkpoint (`approve` / `hold`) bound to the diff artifact,
+   mark run `awaiting_human`, complete `worker_jobs` row (fenced by `worker_id`, automatically
+   re-enqueuing if mid-lease commands arrived), and exit with 0 open processes.
+7. `awaiting_merge_approval`: on `checkpoint_decide` (`approve`), verify `artifact_version_id`
+   binds `head_sha` and `verify_terminal_pairing` passes, merge with `merge_method="merge"`, delete
+   backup ref, remove worktree, and mark run `complete`.
 """
 
 from __future__ import annotations
 
 import tempfile
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import cast
 
-from bureau.exceptions import BureauError, InvalidRequestError
-from bureau.models import CheckpointOption, Command, Project, Run
+from bureau.exceptions import BureauError, ConflictError, InvalidRequestError
+from bureau.models import CheckpointOption, Command, Project, Run, WorkflowId
 from bureau.providers.base import GuaranteedSpawnRunner, RuntimeProvider, SpawnSpec
 from bureau.repositories.protocols import Store
 from bureau.rules.pairing import verify_terminal_pairing
@@ -34,6 +45,74 @@ from bureau.worker.github_delivery import DeliveryTransport
 from bureau.worker.stager import run_cold_diff_review
 
 MAX_CODER_BOUNCES = 2
+VALID_WORKFLOWS = frozenset(
+    {"feature", "execute-plan", "bureau-lite", "build-review-cold", "bug-fix", "code-review"}
+)
+
+
+class LeaseLostError(ConflictError):
+    """Raised when a worker loses ownership of its active `worker_jobs` lease."""
+
+
+class _LeaseHeartbeat:
+    """Background daemon heartbeat renewing `worker_jobs` lease while a step executes."""
+
+    def __init__(
+        self, store: Store, *, job_id: int, worker_id: str, lease_seconds: int
+    ) -> None:
+        self._store = store
+        self._job_id = job_id
+        self._worker_id = worker_id
+        self._lease_seconds = lease_seconds
+        self._interval = max(0.5, lease_seconds / 3.0)
+        self._stop = threading.Event()
+        self._lost = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"bureau-lease-{job_id}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        if self._lease_seconds > 0:
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def assert_active(self) -> None:
+        if self._lost.is_set():
+            raise LeaseLostError(f"worker {self._worker_id} lost lease on job {self._job_id}")
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                ok = self._store.renew_job_lease(
+                    self._job_id,
+                    worker_id=self._worker_id,
+                    lease_seconds=self._lease_seconds,
+                )
+            except Exception:
+                ok = False
+            if not ok:
+                self._lost.set()
+                return
+
+
+@contextmanager
+def _active_lease_heartbeat(
+    store: Store, *, job_id: int, worker_id: str, lease_seconds: int
+) -> Iterator[_LeaseHeartbeat]:
+    hb = _LeaseHeartbeat(
+        store, job_id=job_id, worker_id=worker_id, lease_seconds=lease_seconds
+    )
+    hb.start()
+    try:
+        yield hb
+    finally:
+        hb.stop()
 
 
 class StepWorker:
@@ -57,48 +136,70 @@ class StepWorker:
         self._lease_seconds = lease_seconds
 
     def step_once(self) -> bool:
-        """Claim and process at most one pending `worker_jobs` row; return True if work ran."""
+        """Reap expired leases, then claim and process at most one pending `worker_jobs` row."""
+        self._store.reap_expired_leases()
         leased = self._store.claim_next_job(
             worker_id=self._worker_id, lease_seconds=self._lease_seconds
         )
         if leased is None:
             return False
 
-        try:
-            run = self._store.get_run_by_id(leased.run_id)
-            if run is None:
-                self._store.complete_job(leased.job_id)
+        with _active_lease_heartbeat(
+            self._store,
+            job_id=leased.job_id,
+            worker_id=self._worker_id,
+            lease_seconds=self._lease_seconds,
+        ) as heartbeat:
+            try:
+                run = self._store.get_run_by_id(leased.run_id)
+                if run is None:
+                    self._store.complete_job(leased.job_id, worker_id=self._worker_id)
+                    return True
+
+                project = self._store.get_project_by_slug(run.project_slug)
+                if project is None:
+                    raise InvalidRequestError(f"missing project {run.project_slug}")
+
+                run = self._apply_inbox_commands(run)
+                if run.status in ("paused", "cancelled", "complete", "failed"):
+                    if run.status == "cancelled" and run.worktree_path is not None:
+                        self._git.remove_worktree(
+                            github_repo=project.github_repo,
+                            worktree_path=Path(run.worktree_path),
+                        )
+                        self._store.update_run_state(run.id, clear_worktree_path=True)
+                    self._store.complete_job(leased.job_id, worker_id=self._worker_id)
+                    return True
+
+                if run.workflow != "build-review-cold":
+                    raise InvalidRequestError(
+                        f"workflow {run.workflow} is scheduled for Milestone 3;"
+                        " use build-review-cold"
+                    )
+
+                self._drive_build_review_cold(run, project, heartbeat=heartbeat)
+                heartbeat.assert_active()
+                self._store.complete_job(leased.job_id, worker_id=self._worker_id)
                 return True
-
-            project = self._store.get_project_by_slug(run.project_slug)
-            if project is None:
-                raise InvalidRequestError(f"missing project {run.project_slug}")
-
-            run = self._apply_inbox_commands(run)
-            if run.status in ("paused", "cancelled", "complete", "failed"):
-                self._store.complete_job(leased.job_id)
+            except LeaseLostError:
                 return True
-
-            if run.workflow != "build-review-cold":
-                raise InvalidRequestError(
-                    f"workflow {run.workflow} is scheduled for Milestone 3; use build-review-cold"
-                )
-
-            self._drive_build_review_cold(run, project, job_id=leased.job_id)
-            self._store.complete_job(leased.job_id)
-            return True
-        except BureauError as exc:
-            self._store.update_run_state(
-                leased.run_id, status="failed", phase="failed", closed=True
-            )
-            self._store.fail_job(leased.job_id, str(exc))
-            return True
-        except Exception as exc:
-            self._store.update_run_state(
-                leased.run_id, status="failed", phase="failed", closed=True
-            )
-            self._store.fail_job(leased.job_id, type(exc).__name__)
-            raise
+            except BureauError as exc:
+                if self._store.fail_job(leased.job_id, str(exc), worker_id=self._worker_id):
+                    self._store.update_run_state(
+                        leased.run_id, status="failed", phase="failed", closed=True
+                    )
+                return True
+            except Exception as exc:
+                if self._store.fail_job(
+                    leased.job_id, type(exc).__name__, worker_id=self._worker_id
+                ):
+                    self._store.update_run_state(
+                        leased.run_id, status="failed", phase="failed", closed=True
+                    )
+                raise
+            except BaseException:
+                self._store.terminate_open_spawns(leased.run_id)
+                raise
 
     def _apply_inbox_commands(self, run: Run) -> Run:
         commands = self._store.list_commands(run.id, unprocessed_only=True)
@@ -114,12 +215,29 @@ class StepWorker:
                     current.id, status="cancelled", phase="cancelled", closed=True
                 )
             elif cmd.kind == "pause":
-                current = self._store.update_run_state(current.id, status="paused")
+                if current.status not in ("complete", "failed", "cancelled"):
+                    current = self._store.update_run_state(current.id, status="paused")
+            elif cmd.kind == "resume":
+                if current.status == "paused":
+                    next_phase = (
+                        "awaiting_merge_approval"
+                        if current.phase == "held_before_merge"
+                        else current.phase
+                    )
+                    current = self._store.update_run_state(
+                        current.id, status="running", phase=next_phase
+                    )
             elif cmd.kind == "set_full_tilt":
                 enabled = cmd.body_text.strip().lower() in ("true", "1", "on", "yes")
                 current = self._store.update_run_state(current.id, full_tilt=enabled)
+            elif cmd.kind == "shift_workflow":
+                target_wf = cmd.body_text.strip()
+                if target_wf not in VALID_WORKFLOWS:
+                    raise InvalidRequestError(f"invalid workflow: {target_wf}")
+                current = self._store.update_run_state(
+                    current.id, workflow=cast(WorkflowId, target_wf)
+                )
             elif cmd.kind == "checkpoint_decide" and current.status == "awaiting_human":
-                # Wake the parked run so the phase machine inspects the resolved checkpoint
                 current = self._store.update_run_state(current.id, status="running")
 
         self._store.mark_commands_processed(processed_ids)
@@ -134,29 +252,71 @@ class StepWorker:
         ]
         return "\n\n".join(notes)
 
-    def _drive_build_review_cold(self, run: Run, project: Project, *, job_id: int) -> None:
+    def _latest_failure_feedback(self, run: Run) -> str:
+        if run.head_sha is None:
+            return ""
+        gates = [
+            g for g in self._store.list_gate_runs(run.id, head_sha=run.head_sha) if g.exit_code != 0
+        ]
+        if gates:
+            return "\n".join(
+                f"[{g.gate_name}] exit {g.exit_code}: {g.log_text[:500]}" for g in gates
+            )
+        verdicts = self._store.list_verdicts(run.id, git_head_sha=run.head_sha)
+        if verdicts and verdicts[-1].findings:
+            return "\n".join(
+                f"- [{f.code}] ({f.severity}) {f.anchor_path}: {f.summary}"
+                for f in verdicts[-1].findings
+            )
+        return ""
+
+    def _drive_build_review_cold(
+        self, run: Run, project: Project, *, heartbeat: _LeaseHeartbeat
+    ) -> None:
         current = run
         if current.phase == "awaiting_merge_approval":
-            self._handle_merge_decision(current, project)
+            self._handle_merge_decision(current, project, heartbeat=heartbeat)
             return
 
-        if current.phase == "queued":
-            current = self._setup_delivery(current, project)
-
         bounce_no = self._count_prior_coder_spawns(current.id)
+        max_bounces = MAX_CODER_BOUNCES
         feedback_notes = ""
 
+        if current.phase == "awaiting_adjudication":
+            should_continue, feedback_notes = self._handle_adjudication_decision(current, project)
+            if not should_continue:
+                return
+            max_bounces = bounce_no + MAX_CODER_BOUNCES
+            current = self._store.update_run_state(current.id, status="running", phase="coding")
+
+        if current.phase == "queued":
+            heartbeat.assert_active()
+            current = self._setup_delivery(current, project)
+
         while True:
-            self._store.renew_job_lease(
-                job_id, worker_id=self._worker_id, lease_seconds=self._lease_seconds
-            )
-            current = self._run_coder_pass(
+            heartbeat.assert_active()
+            current, dirty_error = self._run_coder_pass(
                 current, project, bounce_no=bounce_no, feedback_notes=feedback_notes
             )
+            if dirty_error:
+                bounce_no += 1
+                if bounce_no > max_bounces:
+                    self._park_for_human_escalation(
+                        current,
+                        question=(
+                            f"Coder left uncommitted files after {bounce_no} attempt(s)."
+                            " Retry or cancel?"
+                        ),
+                    )
+                    return
+                feedback_notes = f"Fix uncommitted working-tree state:\n{dirty_error}"
+                continue
+
+            heartbeat.assert_active()
             gates_ok, gate_summary = self._run_local_gates(current, project)
             if not gates_ok:
                 bounce_no += 1
-                if bounce_no > MAX_CODER_BOUNCES:
+                if bounce_no > max_bounces:
                     self._park_for_human_escalation(
                         current,
                         question=(
@@ -168,22 +328,23 @@ class StepWorker:
                 feedback_notes = f"Fix failing local gate(s):\n{gate_summary}"
                 continue
 
+            heartbeat.assert_active()
             approved, review_summary = self._run_cold_review_pass(current, project)
             if not approved:
                 bounce_no += 1
-                if bounce_no > MAX_CODER_BOUNCES:
+                if bounce_no > max_bounces:
                     self._park_for_human_escalation(
                         current,
                         question=(
                             f"Cold Challenger blocked diff after {bounce_no} attempt(s)."
-                            f" Adjudicate findings?"
+                            " Adjudicate findings?"
                         ),
                     )
                     return
                 feedback_notes = f"Address Cold Challenger blocker(s):\n{review_summary}"
                 continue
 
-            # Both local gates and cold review are green at current.head_sha!
+            heartbeat.assert_active()
             assert_wt = Path(current.worktree_path or "")
             assert_branch = current.branch or ""
             self._git.push_branch(
@@ -217,6 +378,42 @@ class StepWorker:
                 phase="awaiting_merge_approval",
             )
             return
+
+    def _handle_adjudication_decision(
+        self, run: Run, project: Project
+    ) -> tuple[bool, str]:
+        checkpoints = self._store.list_checkpoints(run.id, open_only=False)
+        fork_cps = [cp for cp in checkpoints if cp.kind == "genuine_fork"]
+        if not fork_cps:
+            raise InvalidRequestError("missing genuine_fork checkpoint for adjudication")
+
+        latest_cp = fork_cps[-1]
+        if latest_cp.status == "open":
+            self._store.update_run_state(
+                run.id, status="awaiting_human", phase="awaiting_adjudication"
+            )
+            return False, ""
+
+        decision = (latest_cp.decision_text or "").strip().lower()
+        if decision == "cancel":
+            if run.worktree_path is not None:
+                self._git.remove_worktree(
+                    github_repo=project.github_repo,
+                    worktree_path=Path(run.worktree_path),
+                )
+            self._store.update_run_state(
+                run.id,
+                status="cancelled",
+                phase="cancelled",
+                clear_worktree_path=True,
+                closed=True,
+            )
+            return False, ""
+
+        if decision == "retry":
+            return True, self._latest_failure_feedback(run)
+
+        raise InvalidRequestError(f"unsupported adjudication decision: {decision!r}")
 
     def _count_prior_coder_spawns(self, run_id: int) -> int:
         return sum(1 for s in self._store.list_spawns(run_id) if s.role == "mage")
@@ -267,7 +464,7 @@ class StepWorker:
         *,
         bounce_no: int,
         feedback_notes: str,
-    ) -> Run:
+    ) -> tuple[Run, str]:
         if run.worktree_path is None or run.base_sha is None or run.branch is None:
             raise InvalidRequestError("run missing worktree_path or base_sha")
 
@@ -303,6 +500,12 @@ class StepWorker:
         if completed.record.status != "complete":
             raise BureauError(f"coder spawn failed with status {completed.record.status}")
 
+        if not self._git.is_worktree_clean(worktree):
+            return (
+                run,
+                "uncommitted or untracked files remain in worktree; commit all changes cleanly",
+            )
+
         diff_snap = self._git.capture_diff(worktree, base_sha=run.base_sha)
         if not diff_snap.diff_text.strip():
             raise BureauError("coder completed without committing any diff")
@@ -319,23 +522,26 @@ class StepWorker:
         self._git.push_backup_ref(
             worktree, github_repo=project.github_repo, branch=run.branch
         )
-        return self._store.update_run_state(
+        updated = self._store.update_run_state(
             run.id,
             status="running",
             phase="local_gates",
             head_sha=diff_snap.head_sha,
         )
+        return updated, ""
 
     def _run_local_gates(self, run: Run, project: Project) -> tuple[bool, str]:
         if run.worktree_path is None or run.base_sha is None or run.head_sha is None:
             raise InvalidRequestError("run missing worktree_path or SHAs for local gates")
         worktree = Path(run.worktree_path)
+        if not self._git.is_worktree_clean(worktree):
+            raise InvalidRequestError("cannot execute local gates on a dirty worktree")
+
         diff_snap = self._git.capture_diff(worktree, base_sha=run.base_sha)
         surfaces = classify_risk_surfaces(diff_snap.changed_paths, diff_snap.diff_text)
 
         gates = project.gates or ()
         if not gates:
-            # Record a synthetic clean git-diff-check gate so terminal pairing has SHA evidence
             res = self._git.run_gate_command(worktree, "git diff --check")
             self._store.record_gate_run(
                 run_id=run.id,
@@ -436,7 +642,9 @@ class StepWorker:
             run.id, status="awaiting_human", phase="awaiting_adjudication"
         )
 
-    def _handle_merge_decision(self, run: Run, project: Project) -> None:
+    def _handle_merge_decision(
+        self, run: Run, project: Project, *, heartbeat: _LeaseHeartbeat
+    ) -> None:
         checkpoints = self._store.list_checkpoints(run.id, open_only=False)
         merge_cps = [cp for cp in checkpoints if cp.kind == "external_action"]
         if not merge_cps:
@@ -451,14 +659,32 @@ class StepWorker:
 
         decision = (latest_cp.decision_text or "").strip().lower()
         if decision != "approve":
+            # Create a fresh open checkpoint so a later `resume` can still approve merge
+            self._store.create_checkpoint(
+                run_id=run.id,
+                kind="external_action",
+                artifact_version_id=latest_cp.artifact_version_id,
+                question=latest_cp.question,
+                options=latest_cp.options,
+            )
             self._store.update_run_state(run.id, status="paused", phase="held_before_merge")
             return
 
         if run.head_sha is None or run.pr_number is None or run.branch is None:
             raise InvalidRequestError("run missing head_sha, pr_number, or branch for merge")
 
-        # Re-verify worktree HEAD matches approved SHA before merging
+        # Verify checkpoint artifact binding matches run.head_sha
+        if latest_cp.artifact_version_id is None:
+            raise InvalidRequestError("external_action checkpoint has no bound diff artifact")
+        bound_art = self._store.get_artifact_by_id(latest_cp.artifact_version_id)
+        if bound_art is None or bound_art.git_head_sha != run.head_sha:
+            raise InvalidRequestError(
+                "approved checkpoint artifact SHA does not match current branch HEAD"
+            )
+
         if run.worktree_path is not None and Path(run.worktree_path).exists():
+            if not self._git.is_worktree_clean(Path(run.worktree_path)):
+                raise InvalidRequestError("worktree has uncommitted changes before merge")
             live_head = self._git.read_head_sha(Path(run.worktree_path))
             if live_head != run.head_sha:
                 raise InvalidRequestError(
@@ -475,6 +701,7 @@ class StepWorker:
             verdicts=verdicts,
         )
 
+        heartbeat.assert_active()
         self._delivery.merge_pr(
             github_repo=project.github_repo,
             pr_number=run.pr_number,

@@ -168,6 +168,7 @@ def update_run(
 
     kind_map: dict[str, CommandKind] = {
         "pause": "pause",
+        "resume": "resume",
         "cancel": "cancel",
         "set_full_tilt": "set_full_tilt",
         "shift_workflow": "shift_workflow",
@@ -175,6 +176,15 @@ def update_run(
     cmd_kind = kind_map.get(action)
     if cmd_kind is None:
         raise InvalidRequestError(f"unsupported run update action: {action}")
+    if cmd_kind == "shift_workflow" and value.strip() not in {
+        "feature",
+        "execute-plan",
+        "bureau-lite",
+        "build-review-cold",
+        "bug-fix",
+        "code-review",
+    }:
+        raise InvalidRequestError("shift_workflow requires a valid workflow id in value")
 
     store.append_command(
         run_id=run.id,

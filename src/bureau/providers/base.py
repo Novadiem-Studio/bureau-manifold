@@ -1,19 +1,55 @@
-"""RuntimeProvider seam and GuaranteedSpawnRunner (FR-9, AC-4).
+"""RuntimeProvider seam, SIGTERM trap, and GuaranteedSpawnRunner (FR-9, AC-4).
 
-Every model invocation goes through `GuaranteedSpawnRunner.execute(...)`, which records a
-`bureau.spawns` row (`status='started'`) before calling the provider and closes that row inside a
-`finally` block on every exit path (normal completion, failure, timeout, or `BaseException` /
-signal interruption).
+Every model invocation goes through `GuaranteedSpawnRunner.execute(...)`, which:
+1. Installs a real `SIGTERM` / `SIGINT` handler (when running on the main thread) so OS termination
+   signals raise `SignalTerminatedError` instead of killing Python via `SIG_DFL`.
+2. Records a `bureau.spawns` row (`status='started'`) before calling the provider.
+3. Closes that row inside a `finally` block on every exit path (normal completion, failure,
+   timeout, or `SignalTerminatedError` / `BaseException`).
 """
 
 from __future__ import annotations
 
+import signal
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol
+from types import FrameType
+from typing import Any, Literal, Protocol
 
 from bureau.models import SpawnRecord, SpawnStatus, TokenUsage
-from bureau.repositories.protocols import Store
+
+
+class SignalTerminatedError(BaseException):
+    """Raised when the worker receives an OS termination signal (SIGTERM / SIGINT)."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
+
+
+@contextmanager
+def install_termination_signals() -> Iterator[None]:
+    """Convert real `SIGTERM` / `SIGINT` into `SignalTerminatedError` so `finally` blocks run."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    previous: dict[signal.Signals, Any] = {}
+
+    def _handle_signal(signum: int, _frame: FrameType | None) -> None:
+        raise SignalTerminatedError(signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        previous[sig] = signal.getsignal(sig)
+        signal.signal(sig, _handle_signal)
+    try:
+        yield
+    finally:
+        for sig, prev_handler in previous.items():
+            signal.signal(sig, prev_handler)
 
 
 @dataclass(frozen=True)
@@ -48,6 +84,29 @@ class CompletedSpawn:
     error_detail: str | None = None
 
 
+class SpawnStore(Protocol):
+    def start_spawn(
+        self,
+        *,
+        run_id: int,
+        role: str,
+        host: str,
+        configured_model: str,
+        actual_model: str,
+        attempt_no: int,
+        override_reason: str | None = None,
+        is_rework: bool = False,
+    ) -> SpawnRecord: ...
+
+    def finish_spawn(
+        self,
+        spawn_id: int,
+        *,
+        status: SpawnStatus,
+        usage: TokenUsage | None = None,
+    ) -> SpawnRecord: ...
+
+
 class RuntimeProvider(Protocol):
     def invoke(self, spec: SpawnSpec) -> ProviderResult: ...
 
@@ -55,7 +114,7 @@ class RuntimeProvider(Protocol):
 class GuaranteedSpawnRunner:
     """Wraps a `RuntimeProvider` so zero `started` rows can survive in `bureau.spawns`."""
 
-    def __init__(self, store: Store, provider: RuntimeProvider) -> None:
+    def __init__(self, store: SpawnStore, provider: RuntimeProvider) -> None:
         self._store = store
         self._provider = provider
 
@@ -75,7 +134,8 @@ class GuaranteedSpawnRunner:
         output_text = ""
         error_detail: str | None = None
         try:
-            result = self._provider.invoke(spec)
+            with install_termination_signals():
+                result = self._provider.invoke(spec)
             final_status = result.status
             final_usage = result.usage
             output_text = result.output_text
@@ -87,7 +147,6 @@ class GuaranteedSpawnRunner:
             final_status = "failed"
             raise
         except BaseException:
-            # KeyboardInterrupt, SystemExit, or SIGTERM handler raising BaseException
             final_status = "terminated"
             raise
         finally:

@@ -78,7 +78,17 @@ def parse_and_verify_cold_verdict(
             raise PacketIntegrityError(f"cold verdict sha256 mismatch on {rel_path}")
 
     has_blocker = any(f.severity == "blocker" for f in payload.findings)
-    if has_blocker and payload.decision != "BLOCKED":
-        raise PacketIntegrityError("cold verdict contains blocker finding(s) without BLOCKED")
+    if has_blocker:
+        expected_decision = "BLOCKED"
+    elif payload.findings:
+        expected_decision = "APPROVED_WITH_WARNINGS"
+    else:
+        expected_decision = "APPROVED"
+
+    if payload.decision != expected_decision:
+        raise PacketIntegrityError(
+            f"cold verdict decision {payload.decision} contradicts findings"
+            f" (expected {expected_decision})"
+        )
 
     return payload.decision, tuple(f.to_input() for f in payload.findings)

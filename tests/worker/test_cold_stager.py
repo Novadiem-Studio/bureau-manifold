@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,7 +24,9 @@ from bureau.exceptions import InvalidRequestError, PacketIntegrityError
 from bureau.models import SpawnRecord, SpawnStatus, TokenUsage
 from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
 from bureau.providers.claude_cli import build_claude_argv, build_claude_env
+from bureau.rules.verdict import parse_and_verify_cold_verdict
 from bureau.worker.stager import (
+    build_cold_review_prompt,
     cleanup_staged_packet,
     run_cold_diff_review,
     stage_cold_packet,
@@ -127,12 +130,17 @@ def test_stager_rejects_git_ancestor_symlinks_and_warm_logs(tmp_path: Path) -> N
     with pytest.raises(PacketIntegrityError, match="symlink"):
         stage_cold_packet({"diff.patch": symlink_diff}, stage_root=clean_stage)
 
-    # 3. Warm log / transcript filenames are refused
+    # 3. Warm log / transcript / reserved manifest filenames are refused
     warm_log = tmp_path / "log.md"
     warm_log.write_text("secret discussion", encoding="utf-8")
     with pytest.raises(PacketIntegrityError, match="forbidden"):
         stage_cold_packet(
             {"diff.patch": diff_path, "log.md": warm_log},
+            stage_root=clean_stage,
+        )
+    with pytest.raises(PacketIntegrityError, match="forbidden"):
+        stage_cold_packet(
+            {"diff.patch": diff_path, "artifacts.sha256": warm_log},
             stage_root=clean_stage,
         )
 
@@ -150,12 +158,25 @@ def test_stager_rejects_one_byte_post_stage_mutation_and_verifies_valid_packet(
     diff_file.write_text("--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n", encoding="utf-8")
     task_file.write_text("# Update greeting\n", encoding="utf-8")
 
-    # 1. Direct 1-byte post-stage mutation check
+    # 1. Direct 1-byte post-stage mutation check on diff.patch AND artifacts.sha256
     pkt = stage_cold_packet(
         {"diff.patch": diff_file, "task.md": task_file}, stage_root=stage_root
     )
     try:
+        # Prompt must not leak 64-hex SHA digests via stdin
+        prompt_text = build_cold_review_prompt(pkt)
+        assert re.search(r"[0-9a-f]{64}", prompt_text) is None
+
         verify_staged_packet_unchanged(pkt)
+        staged_manifest = pkt.packet_dir / "artifacts.sha256"
+        os.chmod(pkt.packet_dir, 0o700)
+        os.chmod(staged_manifest, 0o600)
+        orig_manifest_bytes = staged_manifest.read_bytes()
+        staged_manifest.write_bytes(orig_manifest_bytes + b"\n")
+        with pytest.raises(PacketIntegrityError, match="artifacts.sha256"):
+            verify_staged_packet_unchanged(pkt)
+        staged_manifest.write_bytes(orig_manifest_bytes)
+
         staged_diff = pkt.packet_dir / "diff.patch"
         os.chmod(staged_diff, 0o600)
         staged_diff.write_bytes(staged_diff.read_bytes() + b" ")
@@ -190,7 +211,7 @@ def test_stager_rejects_one_byte_post_stage_mutation_and_verifies_valid_packet(
             )
 
     stub_store = _InMemorySpawnStore()
-    tamper_runner = GuaranteedSpawnRunner(stub_store, _TamperingProvider())  # type: ignore[arg-type]
+    tamper_runner = GuaranteedSpawnRunner(stub_store, _TamperingProvider())
     with pytest.raises(PacketIntegrityError, match="post-stage mutation"):
         run_cold_diff_review(
             run_id=1,
@@ -221,7 +242,7 @@ def test_stager_rejects_one_byte_post_stage_mutation_and_verifies_valid_packet(
                 usage=TokenUsage(turns=1, input_tokens=200, output_tokens=60),
             )
 
-    clean_runner = GuaranteedSpawnRunner(stub_store, _CleanProvider())  # type: ignore[arg-type]
+    clean_runner = GuaranteedSpawnRunner(stub_store, _CleanProvider())
     outcome = run_cold_diff_review(
         run_id=1,
         inputs={"diff.patch": diff_file, "task.md": task_file},
@@ -233,6 +254,22 @@ def test_stager_rejects_one_byte_post_stage_mutation_and_verifies_valid_packet(
     )
     assert outcome.decision == "APPROVED"
     assert list(stage_root.iterdir()) == [], "staged packet directory must be cleaned up"
+
+    # 4. Contradictory verdict decisions fail closed
+    sha_d = "a" * 64
+    with pytest.raises(PacketIntegrityError, match="contradicts findings"):
+        parse_and_verify_cold_verdict(
+            json.dumps(
+                {
+                    "decision": "BLOCKED",
+                    "diff_sha": sha_d,
+                    "artifacts_read": {"diff.patch": sha_d},
+                    "findings": [],
+                }
+            ),
+            expected_manifest={"diff.patch": sha_d},
+            expected_diff_sha=sha_d,
+        )
 
 
 def test_claude_cli_env_strips_api_key_disables_auto_memory_and_checks_token_mode(

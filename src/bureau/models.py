@@ -36,6 +36,7 @@ CommandKind = Literal[
     "set_full_tilt",
     "shift_workflow",
     "pause",
+    "resume",
     "cancel",
 ]
 

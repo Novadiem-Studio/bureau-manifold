@@ -9,10 +9,21 @@ from typing import Any, Literal, cast
 
 import psycopg
 from psycopg import sql
-from psycopg.errors import UniqueViolation
+from psycopg.errors import (
+    CheckViolation,
+    DataError,
+    ForeignKeyViolation,
+    NotNullViolation,
+    UniqueViolation,
+)
 from psycopg_pool import ConnectionPool
 
-from bureau.exceptions import ConflictError, NotFoundError, StorageUnavailableError
+from bureau.exceptions import (
+    ConflictError,
+    InvalidRequestError,
+    NotFoundError,
+    StorageUnavailableError,
+)
 from bureau.models import (
     ArtifactKind,
     ArtifactVersion,
@@ -154,6 +165,8 @@ class PostgresStore:
                     raise
         except UniqueViolation as exc:
             raise ConflictError("duplicate key") from exc
+        except (CheckViolation, ForeignKeyViolation, NotNullViolation, DataError) as exc:
+            raise InvalidRequestError("database constraint violation") from exc
         except psycopg.Error as exc:
             raise StorageUnavailableError(type(exc).__name__) from exc
 
@@ -567,21 +580,51 @@ class PostgresStore:
             ).fetchone()
             return row is not None
 
-    def complete_job(self, job_id: int) -> None:
+    def complete_job(self, job_id: int, *, worker_id: str) -> bool:
         with self._tx() as conn:
-            conn.execute(
-                "update bureau.worker_jobs set status = 'done', lease_expires_at = null"
-                " where id = %s",
-                (job_id,),
-            )
+            row = conn.execute(
+                """
+                update bureau.worker_jobs
+                   set status = 'done',
+                       lease_expires_at = null
+                 where id = %s and status = 'leased' and leased_by = %s
+                returning run_id
+                """,
+                (job_id, worker_id),
+            ).fetchone()
+            if row is None:
+                return False
+            run_id = int(row[0])
+            has_unprocessed = conn.execute(
+                "select 1 from bureau.commands where run_id = %s and processed_at is null limit 1",
+                (run_id,),
+            ).fetchone()
+            if has_unprocessed is not None:
+                self._enqueue_job_tx(conn, run_id)
+            return True
 
-    def fail_job(self, job_id: int, error_message: str) -> None:
+    def fail_job(self, job_id: int, error_message: str, *, worker_id: str) -> bool:
         with self._tx() as conn:
+            row = conn.execute(
+                """
+                update bureau.worker_jobs
+                   set status = 'failed',
+                       last_error = %s,
+                       lease_expires_at = null
+                 where id = %s and status = 'leased' and leased_by = %s
+                returning run_id
+                """,
+                (error_message, job_id, worker_id),
+            ).fetchone()
+            if row is None:
+                return False
+            run_id = int(row[0])
             conn.execute(
-                "update bureau.worker_jobs set status = 'failed', last_error = %s,"
-                " lease_expires_at = null where id = %s",
-                (error_message, job_id),
+                "update bureau.spawns set status = 'terminated', ended_at = now()"
+                " where run_id = %s and status = 'started'",
+                (run_id,),
             )
+            return True
 
     def reap_expired_leases(self) -> int:
         with self._tx() as conn:
@@ -661,7 +704,7 @@ class PostgresStore:
                        output_tokens = %s,
                        advisor_tokens = %s,
                        ended_at = now()
-                 where id = %s
+                 where id = %s and status = 'started'
                 returning id, run_id, role, host, configured_model, actual_model,
                           override_reason, attempt_no, is_rework, status, turns,
                           input_tokens, cache_create_tokens, cache_read_tokens,
@@ -678,9 +721,31 @@ class PostgresStore:
                     spawn_id,
                 ),
             ).fetchone()
-            if row is None:
+            if row is not None:
+                return _row_to_spawn(row)
+            existing = conn.execute(
+                """
+                select id, run_id, role, host, configured_model, actual_model,
+                       override_reason, attempt_no, is_rework, status, turns,
+                       input_tokens, cache_create_tokens, cache_read_tokens,
+                       output_tokens, advisor_tokens, started_at, ended_at
+                  from bureau.spawns
+                 where id = %s
+                """,
+                (spawn_id,),
+            ).fetchone()
+            if existing is None:
                 raise NotFoundError("spawn not found")
-            return _row_to_spawn(row)
+            return _row_to_spawn(existing)
+
+    def terminate_open_spawns(self, run_id: int) -> int:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "update bureau.spawns set status = 'terminated', ended_at = now()"
+                " where run_id = %s and status = 'started' returning id",
+                (run_id,),
+            ).fetchall()
+            return len(rows)
 
     def list_spawns(self, run_id: int) -> list[SpawnRecord]:
         with self._tx() as conn:
@@ -779,6 +844,19 @@ class PostgresStore:
                     """,
                     (run_id, kind, name),
                 ).fetchone()
+            return _row_to_artifact(row) if row is not None else None
+
+    def get_artifact_by_id(self, artifact_id: int) -> ArtifactVersion | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                """
+                select id, run_id, kind, name, version_no, sha256, content_text,
+                       git_base_sha, git_head_sha, created_by_spawn_id, created_at
+                  from bureau.artifact_versions
+                 where id = %s
+                """,
+                (artifact_id,),
+            ).fetchone()
             return _row_to_artifact(row) if row is not None else None
 
     def list_artifacts(self, run_id: int) -> list[ArtifactVersion]:
@@ -921,8 +999,21 @@ class PostgresStore:
             ).fetchone()
             if row is None:
                 raise NotFoundError("checkpoint not found")
+            loaded = self._load_checkpoint(conn, row)
             if str(row[4]) != "open":
-                return self._load_checkpoint(conn, row), False
+                return loaded, False
+
+            canonical_decision = decision_text.strip()
+            if loaded.options:
+                by_lower = {opt.option_key.lower(): opt.option_key for opt in loaded.options}
+                matched = by_lower.get(canonical_decision.lower())
+                if matched is None:
+                    allowed = [opt.option_key for opt in loaded.options]
+                    raise InvalidRequestError(
+                        f"decision must match one of checkpoint options: {allowed}"
+                    )
+                canonical_decision = matched
+
             run_id = int(row[1])
             updated = _must_row(
                 conn.execute(
@@ -936,7 +1027,7 @@ class PostgresStore:
                     returning id, run_id, seq_no, kind, status, artifact_version_id,
                               question, decision_text, decided_source, raised_at, resolved_at
                     """,
-                    (decision_text, source, checkpoint_id),
+                    (canonical_decision, source, checkpoint_id),
                 ).fetchone()
             )
             cmd_source: CommandSource = (
@@ -947,7 +1038,7 @@ class PostgresStore:
                 insert into bureau.commands (run_id, source, kind, actor, body_text)
                 values (%s, %s, 'checkpoint_decide', %s, %s)
                 """,
-                (run_id, cmd_source, actor, decision_text),
+                (run_id, cmd_source, actor, canonical_decision),
             )
             if enqueue:
                 self._enqueue_job_tx(conn, run_id)

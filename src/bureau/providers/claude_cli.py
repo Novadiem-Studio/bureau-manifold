@@ -4,19 +4,23 @@ Enforces:
 - Subscription-mode hygiene: strips `ANTHROPIC_API_KEY` so CLI spawns never silently hit metered
   billing.
 - Cold-review hygiene (`spec.isolated=True`): sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`,
-  `--setting-sources ""`, `--no-session-persistence`, and `--tools Read`.
-- Process-group cleanup: launches child in `os.setsid` and kills the process group (`os.killpg`)
-  on timeout or interruption so orphaned subprocesses never leak.
-- Optional per-spawn credential rotation from a `0600` regular file.
+  `--setting-sources ""`, `--strict-mcp-config`, `--no-session-persistence`, and `--tools Read`.
+- Headless coder hygiene (`not spec.isolated and not spec.read_only`): passes
+  `--permission-mode acceptEdits` and `--allowedTools Read Edit Write Glob Grep Bash`.
+- Process-group cleanup: launches child in `start_new_session=True` and kills the process group
+  (`os.killpg`) on timeout or signal interruption so orphaned subprocesses never leak.
+- Optional per-spawn credential rotation opened with `O_RDONLY | O_NOFOLLOW` + `fstat` (`0600`).
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
 import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +29,31 @@ from bureau.models import TokenUsage
 from bureau.providers.base import ProviderResult, SpawnSpec
 
 STRIPPED_SUBSCRIPTION_VARS = frozenset({"ANTHROPIC_API_KEY"})
+
+
+def _read_secret_file_0600(path: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise InvalidRequestError("oauth token path must not be a symlink") from exc
+        raise InvalidRequestError("cannot open oauth token file") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InvalidRequestError("oauth token path must be a regular file")
+        if (st.st_mode & 0o777) != 0o600:
+            raise InvalidRequestError("oauth token file permissions must be 0600")
+        raw = os.read(fd, 16_384)
+    finally:
+        os.close(fd)
+
+    token = raw.decode("utf-8").strip()
+    if not token:
+        raise InvalidRequestError("oauth token file is empty")
+    return token
 
 
 def build_claude_env(
@@ -39,15 +68,7 @@ def build_claude_env(
     if isolated:
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     if oauth_token_file is not None:
-        st = os.lstat(oauth_token_file)
-        if not stat.S_ISREG(st.st_mode):
-            raise InvalidRequestError("oauth token path must be a regular file")
-        if (st.st_mode & 0o777) != 0o600:
-            raise InvalidRequestError("oauth token file permissions must be 0600")
-        token = oauth_token_file.read_text(encoding="utf-8").strip()
-        if not token:
-            raise InvalidRequestError("oauth token file is empty")
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = _read_secret_file_0600(oauth_token_file)
     return env
 
 
@@ -66,12 +87,27 @@ def build_claude_argv(claude_bin: str, spec: SpawnSpec) -> list[str]:
             [
                 "--setting-sources",
                 "",
+                "--strict-mcp-config",
                 "--add-dir",
                 str(spec.cwd),
             ]
         )
     if spec.read_only or spec.isolated:
         argv.extend(["--tools", "Read"])
+    else:
+        argv.extend(
+            [
+                "--permission-mode",
+                "acceptEdits",
+                "--allowedTools",
+                "Read",
+                "Edit",
+                "Write",
+                "Glob",
+                "Grep",
+                "Bash",
+            ]
+        )
     return argv
 
 
@@ -104,11 +140,15 @@ def parse_claude_json_envelope(stdout_text: str) -> tuple[str, TokenUsage, bool]
 
 
 def _kill_process_group(pgid: int) -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
 
 
 class ClaudeCliProvider:

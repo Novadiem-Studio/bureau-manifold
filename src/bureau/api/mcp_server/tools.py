@@ -123,7 +123,7 @@ class RunMessageArgs(ToolArguments):
 
 class RunUpdateArgs(ToolArguments):
     run_slug: RunSlugStr
-    action: Literal["pause", "cancel", "set_full_tilt", "shift_workflow"]
+    action: Literal["pause", "resume", "cancel", "set_full_tilt", "shift_workflow"]
     value: Annotated[str, Field(max_length=200)] = ""
 
 
@@ -334,7 +334,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
                     "run_slug": {"type": "string"},
                     "action": {
                         "type": "string",
-                        "enum": ["pause", "cancel", "set_full_tilt", "shift_workflow"],
+                        "enum": ["pause", "resume", "cancel", "set_full_tilt", "shift_workflow"],
                     },
                     "value": {"type": "string"},
                 },

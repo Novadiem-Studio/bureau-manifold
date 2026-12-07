@@ -4,9 +4,7 @@
 --   * No functions, triggers, procedures, views, or DO blocks.
 --   * Internal primary keys are bigint GENERATED ALWAYS AS IDENTITY.
 --   * No json/jsonb columns except unqueried ingest provenance (commands.raw_payload).
-
-create role bureau_owner login nosuperuser nobypassrls nocreaterole nocreatedb noreplication;
-create role bureau_service login nosuperuser nobypassrls nocreaterole nocreatedb noreplication;
+-- Prerequisite: cluster roles `bureau_owner` and `bureau_service` created via ops/bootstrap_roles.sql.
 
 create schema bureau;
 revoke all on schema bureau from public;
@@ -154,6 +152,7 @@ create table bureau.commands (
         'set_full_tilt',
         'shift_workflow',
         'pause',
+        'resume',
         'cancel'
     )),
     actor text not null default 'operator' check (length(btrim(actor)) > 0),

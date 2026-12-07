@@ -108,4 +108,27 @@ def test_expired_lease_reaping_closes_orphaned_started_spawns(store: PostgresSto
     assert reclaimed is not None
     assert reclaimed.job_id == leased.job_id
     assert reclaimed.attempts == 2
-    store.complete_job(reclaimed.job_id)
+
+    # Stale worker fencing: dead-worker cannot close or clobber live-worker's active lease
+    assert store.complete_job(reclaimed.job_id, worker_id="dead-worker") is False
+    assert store.fail_job(reclaimed.job_id, "stale", worker_id="dead-worker") is False
+
+    # Stale finish_spawn cannot overwrite already-reaped 'terminated' spawn status
+    fenced_spawn = store.finish_spawn(spawn.id, status="complete")
+    assert fenced_spawn.status == "terminated"
+
+    # Mid-lease command arrival: appending a command while leased re-enqueues a pending job
+    # atomically when live-worker completes its current job
+    store.append_command(
+        run_id=run.id,
+        source="mcp",
+        kind="pause",
+        body_text="pause",
+        enqueue=True,
+    )
+    assert store.complete_job(reclaimed.job_id, worker_id="live-worker") is True
+
+    follow_up = store.claim_next_job(worker_id="live-worker", lease_seconds=120)
+    assert follow_up is not None
+    assert follow_up.run_id == run.id
+    assert store.complete_job(follow_up.job_id, worker_id="live-worker") is True

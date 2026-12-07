@@ -299,6 +299,19 @@ def run(conn: psycopg.Connection[Any], files: list[Migration], out: TextIO) -> i
             _rollback(conn)
             print("Refused: connected login is a superuser; run as bureau_owner.", file=out)
             return 1
+        for required_role in ("bureau_owner", "bureau_service"):
+            if conn.execute(ROLE_ATTRIBUTES, (required_role,)).fetchone() is None:
+                _rollback(conn)
+                print(
+                    f"Refused: missing role {required_role}; run ops/bootstrap_roles.sql first.",
+                    file=out,
+                )
+                return 1
+            prob = role_problem(conn, required_role)
+            if prob is not None:
+                _rollback(conn)
+                print(f"Refused: {prob}", file=out)
+                return 1
         for statement in SETUP:
             conn.execute(statement.encode("utf-8"))
         conn.commit()

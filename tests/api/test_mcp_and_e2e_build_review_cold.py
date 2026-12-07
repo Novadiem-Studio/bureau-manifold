@@ -99,6 +99,7 @@ def _init_bare_repo_with_seed_code(tmp_path: Path) -> Path:
         ["git", "config", "user.email", "seed@example.invalid"], cwd=str(seed), check=True
     )
 
+    (seed / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
     (seed / "calc.py").write_text(
         "def add(a: int, b: int) -> int:\n    return a + b\n",
         encoding="utf-8",
@@ -352,6 +353,18 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
         cp_id = cp_list[0]["id"]
         assert cp_list[0]["kind"] == "external_action"
 
+        # Invalid option typo ('approved' vs 'approve') is refused without closing checkpoint
+        bad_decide = _mcp_call(
+            client,
+            "tools/call",
+            {
+                "name": "checkpoint_decide",
+                "arguments": {"checkpoint_id": cp_id, "decision": "approved"},
+            },
+        )["result"]
+        assert bad_decide["isError"] is True
+        assert bad_decide["structuredContent"] == {"error": "invalid_request"}
+
         decide_1 = _mcp_call(
             client,
             "tools/call",
@@ -416,7 +429,83 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
         )["result"]["structuredContent"]
         assert "a * b" in diff_v1_v2["unified_diff"]
 
-        # 9. Verify REST /v1/health and /v1/runs/{slug} work alongside bare-root MCP
+        # 9. Verify REST /v1/health and gate env scrubbing + awaiting_adjudication cancel
         health_resp = client.get("/v1/health")
         assert health_resp.status_code == 200
         assert health_resp.json() == {"status": "ok", "release": "manifold"}
+
+        # Gate environment scrubbing check: worker secrets never leak to gate commands
+        import os
+
+        os.environ["BUREAU_SECRET_CANARY"] = "canary_99182"
+        try:
+            gate_check = git_manager.run_gate_command(tmp_path, "env")
+            assert "canary_99182" not in gate_check.log_text
+        finally:
+            os.environ.pop("BUREAU_SECRET_CANARY", None)
+
+        # Verify awaiting_adjudication ('cancel') cancels cleanly without another coder spawn
+        class _AlwaysDirtyCoder:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def invoke(self, spec: SpawnSpec) -> ProviderResult:
+                self.calls += 1
+                (spec.cwd / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+                return ProviderResult(
+                    status="complete", output_text="dirty", usage=TokenUsage(turns=1)
+                )
+
+        dirty_provider = _AlwaysDirtyCoder()
+        dirty_worker = StepWorker(
+            worker_id="worker-e2e-2",
+            store=store,
+            provider=dirty_provider,
+            git_manager=git_manager,
+            delivery=delivery,
+            stage_root=stage_root,
+        )
+        _mcp_call(
+            client,
+            "tools/call",
+            {
+                "name": "run_create",
+                "arguments": {
+                    "slug": "20261206-dirty-escalation",
+                    "project_slug": "atlas-service",
+                    "title": "Trigger genuine_fork escalation",
+                    "workflow": "build-review-cold",
+                },
+            },
+        )
+        assert dirty_worker.step_once() is True
+        assert dirty_provider.calls == 3  # initial + 2 bounces -> parks at awaiting_adjudication
+
+        fork_cps = _mcp_call(
+            client,
+            "tools/call",
+            {
+                "name": "checkpoint_list",
+                "arguments": {"run_slug": "20261206-dirty-escalation"},
+            },
+        )["result"]["structuredContent"]["checkpoints"]
+        assert len(fork_cps) == 1
+        assert fork_cps[0]["kind"] == "genuine_fork"
+
+        _mcp_call(
+            client,
+            "tools/call",
+            {
+                "name": "checkpoint_decide",
+                "arguments": {"checkpoint_id": fork_cps[0]["id"], "decision": "cancel"},
+            },
+        )
+        assert dirty_worker.step_once() is True
+        assert dirty_provider.calls == 3, "cancel at awaiting_adjudication must not spawn coder"
+        cancelled_detail = _mcp_call(
+            client,
+            "tools/call",
+            {"name": "run_get", "arguments": {"run_slug": "20261206-dirty-escalation"}},
+        )["result"]["structuredContent"]
+        assert cancelled_detail["run"]["status"] == "cancelled"
+        assert cancelled_detail["run"]["worktree_path"] is None

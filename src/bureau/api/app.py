@@ -56,7 +56,9 @@ class ProjectUpsertBody(BaseModel):
     allow_third_party_review: bool = False
     ci_covers_full_suite: bool = False
     gates: list[GatePayload] = Field(default_factory=list)
-    stack_tags: list[str] = Field(default_factory=list)
+    stack_tags: list[
+        Annotated[str, Field(min_length=1, max_length=63, pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")]
+    ] = Field(default_factory=list)
 
 
 class RunCreateBody(BaseModel):
@@ -78,7 +80,7 @@ class RunMessageBody(BaseModel):
 
 class RunActionBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["pause", "cancel", "set_full_tilt", "shift_workflow"]
+    action: Literal["pause", "resume", "cancel", "set_full_tilt", "shift_workflow"]
     value: str = Field(default="", max_length=200)
 
 

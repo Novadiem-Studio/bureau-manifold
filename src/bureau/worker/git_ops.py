@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
+import signal
 import subprocess
 import time
 from dataclasses import dataclass
@@ -38,6 +40,31 @@ class GateCommandResult:
     exit_code: int
     duration_ms: int
     log_text: str
+
+
+SAFE_GATE_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME")
+
+
+def _scrubbed_gate_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build minimal gate environment so worker DB/API credentials never enter repo tests."""
+    env = {k: os.environ[k] for k in SAFE_GATE_ENV_KEYS if k in os.environ}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def _kill_pg(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
 
 
 def _git(args: list[str], *, cwd: Path | None = None) -> str:
@@ -122,6 +149,10 @@ class GitWorktreeManager:
     def read_head_sha(self, worktree_path: Path) -> str:
         return _git(["rev-parse", "HEAD"], cwd=worktree_path).strip()
 
+    def is_worktree_clean(self, worktree_path: Path) -> bool:
+        out = _git(["status", "--porcelain"], cwd=worktree_path)
+        return out.strip() == ""
+
     def capture_diff(self, worktree_path: Path, *, base_sha: str) -> DiffSnapshot:
         head_sha = self.read_head_sha(worktree_path)
         diff_text = _git(["diff", "--binary", f"{base_sha}..{head_sha}"], cwd=worktree_path)
@@ -174,19 +205,37 @@ class GitWorktreeManager:
         command: str,
         *,
         timeout_seconds: float = 300.0,
+        extra_env: dict[str, str] | None = None,
     ) -> GateCommandResult:
         started = time.monotonic()
-        proc = subprocess.run(
+        env = _scrubbed_gate_env(extra_env)
+        proc = subprocess.Popen(
             ["/bin/sh", "-c", command],
             cwd=str(worktree_path),
-            capture_output=True,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_seconds,
-            check=False,
             start_new_session=True,
         )
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            _kill_pg(proc.pid)
+            proc.wait(timeout=5)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            return GateCommandResult(
+                exit_code=124,
+                duration_ms=max(0, elapsed_ms),
+                log_text=f"gate command timed out after {timeout_seconds}s",
+            )
+        except BaseException:
+            _kill_pg(proc.pid)
+            proc.wait(timeout=5)
+            raise
+
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        combined_log = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        combined_log = (stdout_text + ("\n" + stderr_text if stderr_text else "")).strip()
         return GateCommandResult(
             exit_code=proc.returncode,
             duration_ms=max(0, elapsed_ms),

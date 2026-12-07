@@ -1,15 +1,16 @@
 """Clean-room Cold Challenger packet stager and post-run immutability verifier (FR-5, AC-2).
 
 Invariants enforced:
-1. Packet directory `/tmp/bureau-pkt-<hex>` resolves outside every Git repository/worktree
+1. Packet directory `<tempdir>/bureau-pkt-<hex>` resolves outside every Git repository/worktree
    (zero `.git` directories or files in `packet_dir` or any ancestor).
-2. Warm logs and transcripts (`log.md`, `*.jsonl`, `*transcript*`) are forbidden in packets.
+2. Warm logs, manifests, and transcripts (`log.md`, `artifacts.sha256`, `*.jsonl`, `*transcript*`)
+   are forbidden as caller inputs.
 3. Every staged input is opened with `O_RDONLY | O_NOFOLLOW` and verified with `lstat` + `fstat`
    before and after read so symlinks, FIFOs, and TOCTOU file swaps fail closed with
    `PacketIntegrityError`.
-4. Staged files are written `0400` read-only with `artifacts.sha256` manifest; after the cold
-   reviewer returns, every file on disk is re-hashed and checked for unexpected files or 1-byte
-   post-stage mutations before accepting the verdict.
+4. Staged files are written `0400` read-only and `packet_dir` is sealed `0500` before launch;
+   after the cold reviewer returns, every file on disk (`artifacts.sha256` included) is re-hashed
+   and checked for unexpected files or 1-byte post-stage mutations before accepting the verdict.
 """
 
 from __future__ import annotations
@@ -24,13 +25,16 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from bureau.exceptions import PacketIntegrityError
 from bureau.models import FindingInput, VerdictDecision
 from bureau.providers.base import CompletedSpawn, GuaranteedSpawnRunner, SpawnSpec
 from bureau.rules.verdict import parse_and_verify_cold_verdict
 
-FORBIDDEN_PACKET_NAMES = frozenset({"log.md", "delegate-state.json", "state.json"})
+FORBIDDEN_PACKET_NAMES = frozenset(
+    {"log.md", "delegate-state.json", "state.json", "artifacts.sha256"}
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,7 @@ class StagedPacket:
     packet_dir: Path
     manifest: dict[str, str]
     diff_sha: str
+    manifest_sha: str
 
 
 @dataclass(frozen=True)
@@ -72,7 +77,9 @@ def _validate_relative_packet_name(rel_name: str) -> None:
         or lowered.endswith(".jsonl")
         or "transcript" in lowered
     ):
-        raise PacketIntegrityError(f"warm log or transcript forbidden in cold packet: {rel_name}")
+        raise PacketIntegrityError(
+            f"warm log or reserved name forbidden in cold packet: {rel_name}"
+        )
 
 
 def read_regular_file_nofollow(path: Path) -> bytes:
@@ -153,12 +160,14 @@ def stage_cold_packet(
 
         manifest_lines = [f"{sha}  {name}\n" for name, sha in sorted(manifest.items())]
         manifest_bytes = "".join(manifest_lines).encode("utf-8")
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
         manifest_path = packet_dir / "artifacts.sha256"
         m_fd = os.open(manifest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
         try:
             os.write(m_fd, manifest_bytes)
         finally:
             os.close(m_fd)
+        os.chmod(packet_dir, 0o500)
     except Exception:
         cleanup_staged_packet(packet_dir)
         raise
@@ -167,20 +176,21 @@ def stage_cold_packet(
         packet_dir=packet_dir,
         manifest=manifest,
         diff_sha=manifest["diff.patch"],
+        manifest_sha=manifest_sha,
     )
 
 
 def verify_staged_packet_unchanged(packet: StagedPacket) -> None:
     """Verify zero symlinks, zero unexpected files, and byte-identical SHA-256 on all files."""
-    expected_entries = set(packet.manifest.keys()) | {"artifacts.sha256"}
+    expected_hashes = {**packet.manifest, "artifacts.sha256": packet.manifest_sha}
     actual_entries = {entry.name for entry in os.scandir(packet.packet_dir)}
-    if actual_entries != expected_entries:
+    if actual_entries != set(expected_hashes.keys()):
         raise PacketIntegrityError(
             f"staged packet directory entries changed: got {sorted(actual_entries)},"
-            f" want {sorted(expected_entries)}"
+            f" want {sorted(expected_hashes.keys())}"
         )
 
-    for rel_name, expected_sha in packet.manifest.items():
+    for rel_name, expected_sha in expected_hashes.items():
         data = read_regular_file_nofollow(packet.packet_dir / rel_name)
         actual_sha = hashlib.sha256(data).hexdigest()
         if actual_sha != expected_sha:
@@ -203,18 +213,20 @@ def cleanup_staged_packet(packet_dir: Path) -> None:
 
 
 def build_cold_review_prompt(packet: StagedPacket) -> str:
-    manifest_summary = "\n".join(
-        f"- {name}: {sha}" for name, sha in sorted(packet.manifest.items())
+    """List staged filenames without embedding SHA-256 digests so the reviewer must read disk."""
+    files_list = "\n".join(
+        f"- {name}" for name in (*sorted(packet.manifest.keys()), "artifacts.sha256")
     )
     return (
         "You are The Challenger running a clean-room cold diff review.\n"
-        "Read every file in the current directory and return ONLY valid JSON matching:\n"
+        "Read `artifacts.sha256` and every declared file in the current directory, then return "
+        "ONLY valid JSON matching:\n"
         '{"decision": "APPROVED" | "APPROVED_WITH_WARNINGS" | "BLOCKED", '
         '"diff_sha": "<64-hex>", "artifacts_read": {"<filename>": "<64-hex>"}, '
         '"findings": [{"code": "...", "severity": "blocker" | "warning", '
         '"root_domain": "code", "anchor_path": "...", "anchor_quote": "...", '
         '"summary": "..."}]}\n\n'
-        f"Declared packet manifest:\n{manifest_summary}\n"
+        f"Staged files in working directory:\n{files_list}\n"
     )
 
 
@@ -223,7 +235,7 @@ def run_cold_diff_review(
     run_id: int,
     inputs: Mapping[str, Path],
     spawn_runner: GuaranteedSpawnRunner,
-    host: str,
+    host: Literal["claude", "openai", "openrouter"],
     configured_model: str,
     actual_model: str,
     attempt_no: int = 1,
@@ -231,9 +243,6 @@ def run_cold_diff_review(
     stage_root: Path | None = None,
 ) -> ColdReviewOutcome:
     """Stage clean-room packet, run isolated read-only Challenger, and verify packet + verdict."""
-    if host not in ("claude", "openai", "openrouter"):
-        raise PacketIntegrityError(f"unsupported reviewer host: {host}")
-
     packet = stage_cold_packet(inputs, stage_root=stage_root)
     try:
         prompt = build_cold_review_prompt(packet)
@@ -241,7 +250,7 @@ def run_cold_diff_review(
             SpawnSpec(
                 run_id=run_id,
                 role="cold_reviewer",
-                host=host,  # type: ignore[arg-type]
+                host=host,
                 configured_model=configured_model,
                 actual_model=actual_model,
                 attempt_no=attempt_no,

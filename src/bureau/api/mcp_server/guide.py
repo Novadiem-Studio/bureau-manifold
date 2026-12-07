@@ -37,7 +37,8 @@ GUIDE_TEXT: dict[GuideTopic, str] = {
         "- run_get(run_slug): return run state, checkpoints, spawns, gate runs, verdicts, and "
         "immutable artifact metadata.\n"
         "- run_message(run_slug, message): append a steering message and wake the worker.\n"
-        "- run_update(run_slug, action, value=''): pause, cancel, or toggle full_tilt."
+        "- run_update(run_slug, action, value=''): pause, resume, cancel, set_full_tilt, or "
+        "shift_workflow."
     ),
     "checkpoints": (
         "Human and cold-review gate tools:\n"
