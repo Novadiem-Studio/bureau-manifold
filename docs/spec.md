@@ -36,7 +36,7 @@
 
 - **In Scope (2.0 *Manifold*):**
   - Six engineering workflows: `build-review-cold`, `bug-fix`, `code-review`, `bureau-lite`, `execute-plan`, and `feature`, plus multi-run `campaigns`.
-  - Monorepo layout: Python 3.12 backend managed by `uv` (`psycopg[binary]`, `psycopg_pool`, `fastapi`, `uvicorn`, `pydantic`, `mcp`, `cryptography`, `markdown-it-py`, `pytest`, `ruff`, `mypy --strict`) + Next.js 16.2 `web/` console (`React 19`, `Tailwind v4`, `openapi-typescript`, `Vitest`).
+  - Monorepo layout: Python 3.12 backend managed by `uv` (`anyio==4.16.0`, `psycopg[binary]==3.3.6`, `psycopg_pool==3.3.3`, `fastapi==0.165.0`, `uvicorn==0.54.0`, `pydantic==2.14.1`, `pyjwt==2.15.1`, `mcp==2.3.0`, `cryptography==50.0.2`, `pytest==9.1.1`, `ruff==0.17.6`, `mypy==2.4.1`, `httpx2==2.16.2`) + Next.js `16.4.6` `web/` console (`React 19.3.0`, `Tailwind CSS 4.3.3`, `pnpm 9.15.9`).
   - Deterministic context assembly (tag-matched conventions/skills + Tree-Sitter symbol maps).
 - **Out of Scope (2.0):**
   - Vector/embedding RAG pipelines (optional read-only memory adapter deferred to 2.1; **permanently forbidden** inside Cold Reviews).
@@ -71,7 +71,7 @@ All internal primary keys are `bigint GENERATED ALWAYS AS IDENTITY`. All timesta
 2. **`routing_tiers`** `(runtime, tier, model_slug, primary key (runtime, tier))`, **`role_policies`** `(role_key pk, default_tier, fresh_context_required, floor_tier)`, **`escalation_rungs`** `(runtime, bounce_no, target_tier, primary key (runtime, bounce_no))`.
 3. **`campaigns`** `(id, slug unique, title, status, quota_pause_pct, created_at)` + **`campaign_runs`** `(id, campaign_id, seq_no, run_id nullable, brief_text)` + **`campaign_dependencies`** `(campaign_run_id, depends_on_seq_no)`.
 4. **`runs`**: `id`, `slug (unique)`, `project_id`, `campaign_id`, `workflow`, `status`, `phase`, `runtime`, `full_tilt (bool)`, `worktree_path`, `branch`, `base_sha`, `head_sha`, `issue_number`, `pr_number`, `created_at`, `updated_at`, `closed_at` + **`run_scope_paths`** `(run_id, path_glob)` + **`run_decisions`** `(id, run_id, decision_key, decision_value, created_at)`.
-5. **`commands`**: `id`, `run_id`, `source ('web'|'mcp'|'telegram'|'system')`, `kind ('dispatch'|'message'|'checkpoint_decide'|'set_full_tilt'|'shift_workflow'|'pause'|'cancel')`, `actor`, `body_text`, `raw_payload (jsonb nullable)`, `processed_at`, `created_at`.
+5. **`commands`**: `id`, `run_id`, `source ('web'|'mcp'|'webhook'|'system')`, `kind ('dispatch'|'message'|'checkpoint_decide'|'set_full_tilt'|'shift_workflow'|'pause'|'resume'|'cancel')`, `actor`, `body_text`, `raw_payload (jsonb nullable)`, `processed_at`, `created_at`.
 6. **`worker_jobs`**: `id`, `run_id`, `status ('pending'|'leased'|'done'|'failed')`, `leased_by`, `lease_expires_at`, `attempts`, `last_error`, `created_at` (partial unique index on `(run_id)` where `status IN ('pending', 'leased')`).
 7. **`spawns`**: `id`, `run_id`, `role`, `host`, `configured_model`, `actual_model`, `override_reason`, `attempt_no`, `is_rework (bool)`, `status ('started'|'complete'|'failed'|'timed_out'|'terminated')`, `turns`, `input_tokens`, `cache_create_tokens`, `cache_read_tokens`, `output_tokens`, `advisor_tokens`, `started_at`, `ended_at`.
 8. **`artifact_versions`**: `id`, `run_id`, `kind`, `name`, `version_no`, `sha256 (char(64))`, `content_text`, `git_base_sha`, `git_head_sha`, `created_by_spawn_id`, `created_at`, `UNIQUE(run_id, kind, name, version_no)`.
@@ -91,7 +91,7 @@ All internal primary keys are `bigint GENERATED ALWAYS AS IDENTITY`. All timesta
 - **AC-4 (Guaranteed Spawn Accounting):** Every normal, failed, or `SIGTERM`-interrupted spawn closes its `spawns` row with exact token counts or explicit terminal status (*red if any run ends with an open `started` spawn*).
 
 ### Milestone 2: Modular Web Console + Chat Webhook + Ops Probes
-- **AC-5:** 4-Zone Next.js 16.2 Console (`web/`) with `openapi-typescript` bindings, gate controls, and live run chat.
+- **AC-5:** 4-Zone Next.js 16.4.6 Console (`web/`) with typed API bindings, gate controls, and live run chat.
 - **AC-6:** Idempotent inbound/outbound webhook bridge (inline buttons + text replies).
 - **AC-7:** Generic `health_probes` + host cgroup/runner/quota telemetry tab behind OAuth SSO.
 

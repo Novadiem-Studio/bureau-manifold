@@ -1,0 +1,269 @@
+"""Isolated Git mirror, worktree, diff, backup-ref, and gate command helpers (FR-7, FR-8)."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import signal
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from bureau.exceptions import BureauError
+
+
+class GitOperationError(BureauError):
+    code = "git_error"
+
+
+@dataclass(frozen=True)
+class PreparedWorktree:
+    worktree_path: Path
+    branch: str
+    base_sha: str
+    head_sha: str
+
+
+@dataclass(frozen=True)
+class DiffSnapshot:
+    base_sha: str
+    head_sha: str
+    diff_text: str
+    diff_sha: str
+    changed_paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class GateCommandResult:
+    exit_code: int
+    duration_ms: int
+    log_text: str
+
+
+SAFE_GATE_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME")
+
+
+def _scrubbed_gate_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build minimal gate environment so worker DB/API credentials never enter repo tests."""
+    env = {k: os.environ[k] for k in SAFE_GATE_ENV_KEYS if k in os.environ}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def _kill_pg(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
+
+
+def _git(args: list[str], *, cwd: Path | None = None, timeout_seconds: float = 120.0) -> str:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitOperationError(f"git {' '.join(args[:3])} timed out") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise GitOperationError(f"git {' '.join(args[:3])} failed: {detail}")
+    return proc.stdout
+
+
+class GitWorktreeManager:
+    """Manages bare mirrors under `mirrors_root` and isolated per-run worktrees."""
+
+    def __init__(
+        self,
+        *,
+        mirrors_root: Path,
+        worktrees_root: Path,
+        repo_url_resolver: dict[str, str] | None = None,
+    ) -> None:
+        self._mirrors_root = mirrors_root
+        self._worktrees_root = worktrees_root
+        self._repo_url_resolver = repo_url_resolver or {}
+        self._mirrors_root.mkdir(parents=True, exist_ok=True)
+        self._worktrees_root.mkdir(parents=True, exist_ok=True)
+
+    def resolve_remote_url(self, github_repo: str) -> str:
+        if github_repo in self._repo_url_resolver:
+            return self._repo_url_resolver[github_repo]
+        return f"https://github.com/{github_repo}.git"
+
+    def ensure_mirror(self, github_repo: str) -> Path:
+        """Maintain a bare cache repo mapping remote branches to `refs/remotes/origin/*`.
+
+        Using `--bare` with `refs/remotes/origin/*` rather than `--mirror` (`+refs/*:refs/*`)
+        ensures `git fetch --prune origin` never tries to overwrite local `refs/heads/feat/*`
+        branches checked out in sibling worktrees.
+        """
+        safe_name = github_repo.replace("/", "__") + ".git"
+        mirror_path = self._mirrors_root / safe_name
+        remote_url = self.resolve_remote_url(github_repo)
+        if not mirror_path.exists():
+            _git(["clone", "--bare", remote_url, str(mirror_path)])
+            _git(
+                ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+                cwd=mirror_path,
+            )
+        else:
+            _git(["remote", "set-url", "origin", remote_url], cwd=mirror_path)
+            _git(
+                ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+                cwd=mirror_path,
+            )
+        _git(["fetch", "--prune", "origin"], cwd=mirror_path)
+        return mirror_path
+
+    def create_worktree(
+        self,
+        *,
+        github_repo: str,
+        base_branch: str,
+        run_slug: str,
+        issue_number: int,
+    ) -> PreparedWorktree:
+        mirror_path = self.ensure_mirror(github_repo)
+        branch = f"feat/{issue_number}-{run_slug}"
+        worktree_path = self._worktrees_root / run_slug
+        if worktree_path.exists():
+            shutil.rmtree(worktree_path)
+            _git(["worktree", "prune"], cwd=mirror_path)
+
+        base_sha = _git(
+            ["rev-parse", f"refs/remotes/origin/{base_branch}"], cwd=mirror_path
+        ).strip()
+        _git(["worktree", "add", "-B", branch, str(worktree_path), base_sha], cwd=mirror_path)
+        _git(["config", "user.name", "Bureau Worker"], cwd=worktree_path)
+        _git(["config", "user.email", "worker@bureau.invalid"], cwd=worktree_path)
+
+        # Empty starting commit with [skip ci] so opening the draft PR does not burn CI minutes
+        _git(
+            ["commit", "--allow-empty", "-m", f"chore(run): start {run_slug} [skip ci]"],
+            cwd=worktree_path,
+        )
+        head_sha = self.read_head_sha(worktree_path)
+        return PreparedWorktree(
+            worktree_path=worktree_path,
+            branch=branch,
+            base_sha=base_sha,
+            head_sha=head_sha,
+        )
+
+    def read_head_sha(self, worktree_path: Path) -> str:
+        return _git(["rev-parse", "HEAD"], cwd=worktree_path).strip()
+
+    def is_worktree_clean(self, worktree_path: Path) -> bool:
+        out = _git(["status", "--porcelain"], cwd=worktree_path)
+        return out.strip() == ""
+
+    def has_tracked_modifications(self, worktree_path: Path) -> bool:
+        out = _git(["status", "--porcelain", "--untracked-files=no"], cwd=worktree_path)
+        return out.strip() != ""
+
+    def capture_diff(self, worktree_path: Path, *, base_sha: str) -> DiffSnapshot:
+        head_sha = self.read_head_sha(worktree_path)
+        diff_text = _git(["diff", "--binary", f"{base_sha}..{head_sha}"], cwd=worktree_path)
+        names_raw = _git(["diff", "--name-only", f"{base_sha}..{head_sha}"], cwd=worktree_path)
+        changed_paths = tuple(line for line in names_raw.splitlines() if line.strip())
+        diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+        return DiffSnapshot(
+            base_sha=base_sha,
+            head_sha=head_sha,
+            diff_text=diff_text,
+            diff_sha=diff_sha,
+            changed_paths=changed_paths,
+        )
+
+    def push_branch(self, worktree_path: Path, *, github_repo: str, branch: str) -> None:
+        remote_url = self.resolve_remote_url(github_repo)
+        _git(["push", remote_url, f"HEAD:refs/heads/{branch}"], cwd=worktree_path)
+
+    def push_backup_ref(self, worktree_path: Path, *, github_repo: str, branch: str) -> None:
+        remote_url = self.resolve_remote_url(github_repo)
+        _git(["push", "--force", remote_url, f"HEAD:refs/backup/{branch}"], cwd=worktree_path)
+
+    def delete_backup_ref(self, worktree_path: Path, *, github_repo: str, branch: str) -> None:
+        remote_url = self.resolve_remote_url(github_repo)
+        subprocess.run(
+            ["git", "push", remote_url, f":refs/backup/{branch}"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def remove_worktree(self, *, github_repo: str, worktree_path: Path) -> None:
+        safe_name = github_repo.replace("/", "__") + ".git"
+        mirror_path = self._mirrors_root / safe_name
+        if worktree_path.exists():
+            shutil.rmtree(worktree_path, ignore_errors=True)
+        if mirror_path.exists():
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=str(mirror_path),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+    def run_gate_command(
+        self,
+        worktree_path: Path,
+        command: str,
+        *,
+        timeout_seconds: float = 300.0,
+        extra_env: dict[str, str] | None = None,
+    ) -> GateCommandResult:
+        started = time.monotonic()
+        env = _scrubbed_gate_env(extra_env)
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", command],
+            cwd=str(worktree_path),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            _kill_pg(proc.pid)
+            proc.wait(timeout=5)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            return GateCommandResult(
+                exit_code=124,
+                duration_ms=max(0, elapsed_ms),
+                log_text=f"gate command timed out after {timeout_seconds}s",
+            )
+        except BaseException:
+            _kill_pg(proc.pid)
+            proc.wait(timeout=5)
+            raise
+
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        combined_log = (stdout_text + ("\n" + stderr_text if stderr_text else "")).strip()
+        return GateCommandResult(
+            exit_code=proc.returncode,
+            duration_ms=max(0, elapsed_ms),
+            log_text=combined_log[:32000],
+        )

@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bureau-manifold"
+version = "2.0.0a1"
+description = "The Bureau: Manifold (2.0) — Postgres-backed multi-agent delivery with clean-room cold review"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "anyio==4.16.0",
+    "cryptography==50.0.2",
+    "fastapi==0.165.0",
+    "mcp==2.3.0",
+    "psycopg[binary]==3.3.6",
+    "psycopg_pool==3.3.3",
+    "pydantic==2.14.1",
+    "pyjwt==2.15.1",
+    "uvicorn==0.54.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2==2.16.2",
+    "mypy==2.4.1",
+    "pytest==9.1.1",
+    "ruff==0.17.6",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"bureau" = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--tb=short --strict-markers"
+markers = [
+    "postgres: integration tests that run against a live Postgres 17 instance",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# Pytest suites intentionally use `assert`, synthetic test tokens/paths, and CLI subprocess checks.
+"tests/**" = ["S101", "S105", "S106", "S108", "S603", "S607"]
+# Provider and worker adapters invoke fixed non-shell argv binaries (`claude`, `git`, `gh`, `/bin/sh`).
+"src/bureau/providers/**" = ["S603", "S607"]
+"src/bureau/worker/**" = ["S603", "S607"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
