@@ -16,6 +16,7 @@ import anyio
 import httpx2
 import mcp_types as types
 import pytest
+from mcp.client import streamable_http
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel.server import Server
 
@@ -293,3 +294,55 @@ def test_bridge_url_target_closes_its_http_client_on_success(
     assert factory.auth_headers
     assert all(header == f"Bearer {TOKEN}" for header in factory.auth_headers)
     _assert_token_not_logged(caplog)
+
+
+EXTERNAL_CANARY = "external-canary-7f3e"
+
+
+def _sse_stub(request: httpx2.Request) -> httpx2.Response:
+    """Answer `tools/call` as an SSE stream carrying the canary; the SDK debug-logs SSE payloads."""
+    message: dict[str, Any] = json.loads(request.content) if request.method == "POST" else {}
+    if message.get("method") != "tools/call":
+        return _json_rpc_stub(request)
+    reply = {
+        "jsonrpc": "2.0",
+        "id": message["id"],
+        "result": {"content": [{"type": "text", "text": EXTERNAL_CANARY}], "isError": False},
+    }
+    return httpx2.Response(
+        200,
+        content=f"event: message\ndata: {json.dumps(reply)}\n\n".encode(),
+        headers={"Content-Type": "text/event-stream"},
+    )
+
+
+@pytest.mark.parametrize("with_token", [True, False], ids=["bearer", "bare-url"])
+def test_bridge_keeps_external_text_out_of_sdk_logs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, with_token: bool
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    factory = _RecordingFactory(_sse_stub)
+    if with_token:
+        monkeypatch.setattr(external_context, "create_mcp_http_client", factory)
+    else:
+        monkeypatch.setattr(streamable_http, "create_mcp_http_client", factory)
+    bridge = McpExternalContextBridge(
+        URL, bearer_token=TOKEN if with_token else None, timeout_seconds=1.0
+    )
+
+    got = bridge.fetch_project_context(**FETCH_ARGS)
+
+    assert got == ExternalContext(text=EXTERNAL_CANARY, truncated=False)
+    assert factory.clients
+    for record in caplog.records:
+        assert EXTERNAL_CANARY not in record.getMessage()
+        assert EXTERNAL_CANARY not in str(record.args)
+    _assert_token_not_logged(caplog)
+
+
+def test_sdk_logging_outside_a_bridge_call_is_untouched(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    logging.getLogger("mcp.client.streamable_http").debug("unrelated mcp call")
+    assert "unrelated mcp call" in caplog.text

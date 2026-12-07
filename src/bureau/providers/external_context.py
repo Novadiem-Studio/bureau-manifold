@@ -23,7 +23,9 @@ raises `RuntimeError`, which degrades to `None` / `False` like any other failure
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -40,6 +42,25 @@ from bureau.exceptions import InvalidRequestError
 
 ENV_URL = "BUREAU_EXTERNAL_CONTEXT_URL"
 ENV_TOKEN = "BUREAU_EXTERNAL_CONTEXT_TOKEN"  # noqa: S105 - an env var name, not a secret
+
+# mcp 2.3.0 logs whole JSON-RPC messages at DEBUG ("SSE message: ...", "Sending client message:
+# ...") and parse-failure tracebacks at ERROR on these loggers, which would put the remote's text
+# in our logs (D-15). The filter drops their records only while a bridge call is in flight in the
+# current context; anyio child tasks inherit the flag, other threads and loops never see it, so
+# unrelated MCP traffic logs as before. Re-check the logger names on any mcp upgrade.
+_SDK_PAYLOAD_LOGGERS = ("mcp.client.streamable_http", "mcp.shared.jsonrpc_dispatcher")
+_in_bridge_call: ContextVar[bool] = ContextVar("bureau_external_context_call", default=False)
+
+
+class _BridgeCallLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        _ = record
+        return not _in_bridge_call.get()
+
+
+_BRIDGE_CALL_LOG_FILTER = _BridgeCallLogFilter()
+for _name in _SDK_PAYLOAD_LOGGERS:
+    logging.getLogger(_name).addFilter(_BRIDGE_CALL_LOG_FILTER)
 
 
 @dataclass(frozen=True)
@@ -163,6 +184,13 @@ class McpExternalContextBridge:
         return True
 
     async def _call(self, tool: str, arguments: dict[str, Any]) -> types.CallToolResult:
+        quiet = _in_bridge_call.set(True)
+        try:
+            return await self._call_quiet(tool, arguments)
+        finally:
+            _in_bridge_call.reset(quiet)
+
+    async def _call_quiet(self, tool: str, arguments: dict[str, Any]) -> types.CallToolResult:
         with anyio.fail_after(self._timeout_seconds):
             target = self._target
             if isinstance(target, Server):
