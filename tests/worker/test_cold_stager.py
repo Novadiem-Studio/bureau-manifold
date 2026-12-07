@@ -11,6 +11,7 @@ Verifies:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ from bureau.models import SpawnRecord, SpawnStatus, TokenUsage
 from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
 from bureau.providers.claude_cli import build_claude_argv, build_claude_env
 from bureau.rules.verdict import parse_and_verify_cold_verdict
+from bureau.worker import stager as stager_module
 from bureau.worker.stager import (
     build_cold_review_prompt,
     cleanup_staged_packet,
@@ -370,3 +372,35 @@ def test_claude_cli_env_strips_api_key_disables_auto_memory_and_checks_token_mod
     assert "--setting-sources" in argv
     assert "--tools" in argv
     assert argv[argv.index("--tools") + 1] == "Read"
+
+
+def test_stager_public_signatures_never_accept_external_context_bridge() -> None:
+    """AC-10b: no public stager function can be handed the warm external context bridge."""
+    source_path = Path(stager_module.__file__)
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+
+    public_functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            public_functions.append(node)
+        elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            public_functions.extend(
+                item
+                for item in node.body
+                if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)
+            )
+
+    violations: list[str] = []
+    for fn in public_functions:
+        if fn.name.startswith("_") and fn.name != "__init__":
+            continue
+        args = fn.args
+        params = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+        params.extend(a for a in (args.vararg, args.kwarg) if a is not None)
+        for param in params:
+            if param.annotation is None:
+                continue
+            if "ExternalContext" in ast.unparse(param.annotation):
+                violations.append(f"{fn.name}({param.arg})")
+    assert public_functions
+    assert violations == []
