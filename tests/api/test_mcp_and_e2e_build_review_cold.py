@@ -36,7 +36,11 @@ from bureau.exceptions import InvalidRequestError
 from bureau.models import TokenUsage
 from bureau.providers.base import ProviderResult, RuntimeProvider, SpawnSpec
 from bureau.repositories.postgres import PostgresStore
-from bureau.worker.git_ops import GateCommandResult, GitWorktreeManager
+from bureau.worker.git_ops import (
+    DEFAULT_GATE_TIMEOUT_SECONDS,
+    GateCommandResult,
+    GitWorktreeManager,
+)
 from bureau.worker.github_delivery import (
     LocalBareRepoDeliveryTransport,
     enforce_merge_commit_only,
@@ -247,7 +251,11 @@ class _RecordingSandbox:
         self.spawn_roles: list[str] = []
 
     def run_gate(
-        self, worktree_path: Path, command: str, *, timeout_seconds: float = 300.0
+        self,
+        worktree_path: Path,
+        command: str,
+        *,
+        timeout_seconds: float = DEFAULT_GATE_TIMEOUT_SECONDS,
     ) -> GateCommandResult:
         self.gate_commands.append(command)
         return self._inner.run_gate(worktree_path, command, timeout_seconds=timeout_seconds)

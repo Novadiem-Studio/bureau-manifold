@@ -288,7 +288,6 @@ def test_cancelled_intake_runs_reenqueued_park_job_is_absorbed() -> None:
         {"job_id": 5, "worker_id": "worker-stub", "requeue_unprocessed": False}
     ]
 
-    stub.run = cancelled
     assert worker.step_once() is True
     assert stub.completed[1:] == [{"job_id": 6, "worker_id": "worker-stub"}]
     assert stub.processed == [1, 2]

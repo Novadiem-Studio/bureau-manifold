@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import Protocol
 
 from bureau.providers.base import ProviderResult, RuntimeProvider, SpawnSpec
-from bureau.worker.git_ops import GateCommandResult, GitWorktreeManager
-
-DEFAULT_GATE_TIMEOUT_SECONDS = 300.0
+from bureau.worker.git_ops import (
+    DEFAULT_GATE_TIMEOUT_SECONDS,
+    GateCommandResult,
+    GitWorktreeManager,
+)
 
 
 class ExecutionSandbox(Protocol):
