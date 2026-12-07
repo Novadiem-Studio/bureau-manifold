@@ -43,6 +43,11 @@ from bureau.rules.risk_surfaces import classify_risk_surfaces
 from bureau.rules.routing import resolve_role_model
 from bureau.worker.git_ops import GitWorktreeManager
 from bureau.worker.github_delivery import DeliveryTransport
+from bureau.worker.sandbox import (
+    ExecutionSandbox,
+    LocalSubprocessSandbox,
+    SandboxedRuntimeProvider,
+)
 from bureau.worker.stager import run_cold_diff_review
 
 MAX_CODER_BOUNCES = 2
@@ -127,10 +132,17 @@ class StepWorker:
         delivery: DeliveryTransport,
         stage_root: Path | None = None,
         lease_seconds: int = 300,
+        sandbox: ExecutionSandbox | None = None,
     ) -> None:
         self._worker_id = worker_id
         self._store = store
-        self._spawn_runner = GuaranteedSpawnRunner(store, provider)
+        self._sandbox: ExecutionSandbox = (
+            sandbox if sandbox is not None else LocalSubprocessSandbox(git_manager)
+        )
+        # Coder and cold-reviewer spawns both reach the provider through the sandbox (D-19).
+        self._spawn_runner = GuaranteedSpawnRunner(
+            store, SandboxedRuntimeProvider(self._sandbox, provider)
+        )
         self._git = git_manager
         self._delivery = delivery
         self._stage_root = stage_root or Path(tempfile.gettempdir())
@@ -610,7 +622,7 @@ class StepWorker:
 
         gates = project.gates or ()
         if not gates:
-            res = self._git.run_gate_command(worktree, "git diff --check")
+            res = self._sandbox.run_gate(worktree, "git diff --check")
             self._store.record_gate_run(
                 run_id=run.id,
                 mode="local",
@@ -625,7 +637,7 @@ class StepWorker:
 
         failures: list[str] = []
         for gate in gates:
-            res = self._git.run_gate_command(worktree, gate.command)
+            res = self._sandbox.run_gate(worktree, gate.command)
             self._store.record_gate_run(
                 run_id=run.id,
                 mode="local",

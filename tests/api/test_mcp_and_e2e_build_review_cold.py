@@ -34,14 +34,15 @@ from bureau.api.app import create_app
 from bureau.api.mcp_server import guide, tools
 from bureau.exceptions import InvalidRequestError
 from bureau.models import TokenUsage
-from bureau.providers.base import ProviderResult, SpawnSpec
+from bureau.providers.base import ProviderResult, RuntimeProvider, SpawnSpec
 from bureau.repositories.postgres import PostgresStore
-from bureau.worker.git_ops import GitWorktreeManager
+from bureau.worker.git_ops import GateCommandResult, GitWorktreeManager
 from bureau.worker.github_delivery import (
     LocalBareRepoDeliveryTransport,
     enforce_merge_commit_only,
 )
 from bureau.worker.runner import StepWorker
+from bureau.worker.sandbox import LocalSubprocessSandbox
 
 MCP_HEADERS = {
     "accept": "application/json, text/event-stream",
@@ -237,6 +238,25 @@ class _ScriptedBuildAndColdReviewProvider:
         raise AssertionError(f"unexpected role {spec.role}")
 
 
+class _RecordingSandbox:
+    """AC-11: wraps the default sandbox and records every gate command and spawn role."""
+
+    def __init__(self, inner: LocalSubprocessSandbox) -> None:
+        self._inner = inner
+        self.gate_commands: list[str] = []
+        self.spawn_roles: list[str] = []
+
+    def run_gate(
+        self, worktree_path: Path, command: str, *, timeout_seconds: float = 300.0
+    ) -> GateCommandResult:
+        self.gate_commands.append(command)
+        return self._inner.run_gate(worktree_path, command, timeout_seconds=timeout_seconds)
+
+    def invoke_runtime(self, provider: RuntimeProvider, spec: SpawnSpec) -> ProviderResult:
+        self.spawn_roles.append(spec.role)
+        return self._inner.invoke_runtime(provider, spec)
+
+
 @pytest.mark.postgres
 def test_bare_root_mcp_and_build_review_cold_end_to_end(
     store: PostgresStore,
@@ -254,6 +274,7 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
     provider = _ScriptedBuildAndColdReviewProvider()
     stage_root = tmp_path / "cold_stage"
     stage_root.mkdir()
+    sandbox = _RecordingSandbox(LocalSubprocessSandbox(git_manager))
 
     worker = StepWorker(
         worker_id="worker-e2e-1",
@@ -262,6 +283,7 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
         git_manager=git_manager,
         delivery=delivery,
         stage_root=stage_root,
+        sandbox=sandbox,
     )
 
     app = create_app(store)
@@ -352,6 +374,9 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
 
         # Verify fixer escalation kicked in (sonnet -> opus)
         assert provider.coder_models_seen == ["sonnet", "opus"]
+        # AC-11: both gate rounds and every coder and cold-reviewer spawn went via the sandbox.
+        assert sandbox.gate_commands == ["python3 -m unittest", "python3 -m unittest"]
+        assert sandbox.spawn_roles == ["mage", "mage", "cold_reviewer"]
 
         detail_parked = _mcp_call(
             client,
@@ -528,6 +553,7 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
             git_manager=git_manager,
             delivery=delivery,
             stage_root=stage_root,
+            sandbox=sandbox,
         )
         _mcp_call(
             client,
@@ -544,6 +570,8 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
         )
         assert dirty_worker.step_once() is True
         assert dirty_provider.calls == 3  # initial + 2 bounces -> parks at awaiting_adjudication
+        assert sandbox.spawn_roles == ["mage", "mage", "cold_reviewer"] + ["mage"] * 3
+        assert len(sandbox.gate_commands) == 2, "a dirty worktree never reaches the gates"
 
         fork_cps = _mcp_call(
             client,
