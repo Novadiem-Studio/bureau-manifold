@@ -21,6 +21,14 @@ class InvalidRequestError(BureauError):
     code = "invalid_request"
 
 
+class WrongPhaseError(ConflictError):
+    code = "wrong_phase"
+
+
+class SpecIncompleteError(InvalidRequestError):
+    code = "spec_incomplete"
+
+
 class PacketIntegrityError(BureauError):
     code = "packet_integrity"
 

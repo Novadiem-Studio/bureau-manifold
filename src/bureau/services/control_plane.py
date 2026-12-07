@@ -19,6 +19,7 @@ from bureau.models import (
     Project,
     ProjectGate,
     Run,
+    RunDecision,
     RunStatus,
     RuntimeId,
     SpawnRecord,
@@ -26,6 +27,8 @@ from bureau.models import (
     WorkflowId,
 )
 from bureau.repositories.protocols import Store
+from bureau.rules.interview import INTAKE_PHASES
+from bureau.services import interviews
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,7 @@ class RunDetail:
     gate_runs: tuple[GateRun, ...]
     verdicts: tuple[VerdictRecord, ...]
     artifacts: tuple[ArtifactVersion, ...]
+    decisions: tuple[RunDecision, ...]
 
 
 @dataclass(frozen=True)
@@ -127,6 +131,7 @@ def get_run_detail(store: Store, slug: str) -> RunDetail:
         gate_runs=tuple(store.list_gate_runs(run.id)),
         verdicts=tuple(store.list_verdicts(run.id)),
         artifacts=tuple(store.list_artifacts(run.id)),
+        decisions=tuple(store.list_run_decisions(run.id)),
     )
 
 
@@ -143,13 +148,14 @@ def send_run_message(
         raise NotFoundError("run not found")
     if not message.strip():
         raise InvalidRequestError("message cannot be empty")
+    # An intake run records steering without a worker job; the approval's job drains it.
     return store.append_command(
         run_id=run.id,
         source=source,
         kind="message",
         body_text=message.strip(),
         actor=actor,
-        enqueue=True,
+        enqueue=run.phase not in INTAKE_PHASES,
     )
 
 
@@ -186,13 +192,26 @@ def update_run(
     }:
         raise InvalidRequestError("shift_workflow requires a valid workflow id in value")
 
+    if cmd_kind == "cancel":
+        # One guarded store write cancels a run still in intake. `None` means the run has left
+        # intake (just approved, say), so the worker cancels it via today's enqueued path.
+        cancelled = store.cancel_intake_run(
+            run.id, intake_phases=INTAKE_PHASES, source=source, actor=actor
+        )
+        if cancelled is not None:
+            return cancelled
+        enqueue = True
+    else:
+        # Phases only leave intake forward, so this unlocked read can never enqueue an intake run.
+        enqueue = run.phase not in INTAKE_PHASES
+
     store.append_command(
         run_id=run.id,
         source=source,
         kind=cmd_kind,
         body_text=value or action,
         actor=actor,
-        enqueue=True,
+        enqueue=enqueue,
     )
     updated = store.get_run_by_id(run.id)
     if updated is None:
@@ -226,6 +245,13 @@ def decide_checkpoint(
     cleaned = decision.strip()
     if not cleaned:
         raise InvalidRequestError("decision cannot be empty")
+    checkpoint = store.get_checkpoint(checkpoint_id)
+    if checkpoint is None:
+        raise NotFoundError("checkpoint not found")
+    if checkpoint.kind == "grill":
+        return interviews.ratify_spec(
+            store, checkpoint=checkpoint, decision=decision, source=source, actor=actor
+        )
     return store.decide_checkpoint(
         checkpoint_id,
         decision_text=cleaned,

@@ -37,11 +37,17 @@ from bureau.exceptions import BureauError, ConflictError, InvalidRequestError
 from bureau.models import CheckpointOption, Command, Project, Run, WorkflowId
 from bureau.providers.base import GuaranteedSpawnRunner, RuntimeProvider, SpawnSpec
 from bureau.repositories.protocols import Store
+from bureau.rules.interview import INTAKE_PHASES, compose_cold_task_md, compose_task_brief
 from bureau.rules.pairing import verify_terminal_pairing
 from bureau.rules.risk_surfaces import classify_risk_surfaces
 from bureau.rules.routing import resolve_role_model
 from bureau.worker.git_ops import GitWorktreeManager
 from bureau.worker.github_delivery import DeliveryTransport
+from bureau.worker.sandbox import (
+    ExecutionSandbox,
+    LocalSubprocessSandbox,
+    SandboxedRuntimeProvider,
+)
 from bureau.worker.stager import run_cold_diff_review
 
 MAX_CODER_BOUNCES = 2
@@ -126,10 +132,17 @@ class StepWorker:
         delivery: DeliveryTransport,
         stage_root: Path | None = None,
         lease_seconds: int = 300,
+        sandbox: ExecutionSandbox | None = None,
     ) -> None:
         self._worker_id = worker_id
         self._store = store
-        self._spawn_runner = GuaranteedSpawnRunner(store, provider)
+        self._sandbox: ExecutionSandbox = (
+            sandbox if sandbox is not None else LocalSubprocessSandbox(git_manager)
+        )
+        # Coder and cold-reviewer spawns both reach the provider through the sandbox.
+        self._spawn_runner = GuaranteedSpawnRunner(
+            store, SandboxedRuntimeProvider(self._sandbox, provider)
+        )
         self._git = git_manager
         self._delivery = delivery
         self._stage_root = stage_root or Path(tempfile.gettempdir())
@@ -154,6 +167,22 @@ class StepWorker:
                 run = self._store.get_run_by_id(leased.run_id)
                 if run is None:
                     self._store.complete_job(leased.job_id, worker_id=self._worker_id)
+                    return True
+
+                if run.phase in INTAKE_PHASES:
+                    # Park a stray job for a run still in intake, before the inbox drain (which
+                    # would flip awaiting_human to running). Plain complete_job would re-enqueue
+                    # forever on the unprocessed dispatch; grill approval enqueues the real job.
+                    self._store.complete_job(
+                        leased.job_id, worker_id=self._worker_id, requeue_unprocessed=False
+                    )
+                    # Approval may have committed while this stray job was leased: its enqueue
+                    # was then a no-op on the partial unique index, leaving the approved run with
+                    # no job. Re-read after completing and enqueue if intake is over; the same
+                    # index makes this a no-op when approval's job already exists.
+                    fresh = self._store.get_run_by_id(leased.run_id)
+                    if fresh is not None and fresh.phase not in INTAKE_PHASES:
+                        self._store.enqueue_job(leased.run_id)
                     return True
 
                 project = self._store.get_project_by_slug(run.project_slug)
@@ -252,14 +281,38 @@ class StepWorker:
         self._store.mark_commands_processed(processed_ids)
         return current
 
-    def _latest_task_brief(self, run_id: int) -> str:
+    def _task_inputs(self, run_id: int) -> tuple[str | None, list[str]]:
+        """The ratified spec (if any) and the dispatch/message notes; one source for the coder
+        brief and the cold `task.md`, so they never disagree about the current spec."""
+        approved = [
+            cp
+            for cp in self._store.list_checkpoints(run_id, open_only=False)
+            if cp.kind == "grill" and cp.status == "resolved" and cp.decision_text == "approve"
+        ]
+        spec_text: str | None = None
+        if approved:
+            latest = max(approved, key=lambda cp: cp.seq_no)
+            artifact = (
+                self._store.get_artifact_by_id(latest.artifact_version_id)
+                if latest.artifact_version_id is not None
+                else None
+            )
+            if artifact is None:
+                raise BureauError("approved grill checkpoint has no spec artifact")
+            spec_text = artifact.content_text
         commands: list[Command] = self._store.list_commands(run_id, unprocessed_only=False)
         notes = [
             c.body_text.strip()
             for c in commands
             if c.kind in ("dispatch", "message") and c.body_text.strip()
         ]
-        return "\n\n".join(notes)
+        return spec_text, notes
+
+    def _latest_task_brief(self, run_id: int) -> str:
+        return compose_task_brief(*self._task_inputs(run_id))
+
+    def _cold_task_markdown(self, run: Run) -> str:
+        return compose_cold_task_md(run.title, *self._task_inputs(run.id))
 
     def _latest_failure_feedback(self, run: Run) -> str:
         if run.head_sha is None:
@@ -569,7 +622,7 @@ class StepWorker:
 
         gates = project.gates or ()
         if not gates:
-            res = self._git.run_gate_command(worktree, "git diff --check")
+            res = self._sandbox.run_gate(worktree, "git diff --check")
             self._store.record_gate_run(
                 run_id=run.id,
                 mode="local",
@@ -584,7 +637,7 @@ class StepWorker:
 
         failures: list[str] = []
         for gate in gates:
-            res = self._git.run_gate_command(worktree, gate.command)
+            res = self._sandbox.run_gate(worktree, gate.command)
             self._store.record_gate_run(
                 run_id=run.id,
                 mode="local",
@@ -620,9 +673,7 @@ class StepWorker:
             diff_file = src_dir / "diff.patch"
             task_file = src_dir / "task.md"
             diff_file.write_text(diff_snap.diff_text, encoding="utf-8")
-            task_file.write_text(
-                f"# {run.title}\n\n{self._latest_task_brief(run.id)}\n", encoding="utf-8"
-            )
+            task_file.write_text(self._cold_task_markdown(run), encoding="utf-8")
             outcome = run_cold_diff_review(
                 run_id=run.id,
                 inputs={"diff.patch": diff_file, "task.md": task_file},

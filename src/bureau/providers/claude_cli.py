@@ -9,16 +9,16 @@ Enforces:
   `--permission-mode acceptEdits` and `--allowedTools Read Edit Write Glob Grep Bash`.
 - Process-group cleanup: launches child in `start_new_session=True` and kills the process group
   (`os.killpg`) on timeout or signal interruption so orphaned subprocesses never leak.
-- Optional per-spawn credential rotation opened with `O_RDONLY | O_NOFOLLOW` + `fstat` (`0600`).
+- Model credentials from a `CredentialProvider` (default: the `0600`, `O_NOFOLLOW` token file in
+  `credentials.py`), read on every spawn so rotation works; only `CLAUDE_CODE_OAUTH_TOKEN` is
+  accepted from it.
 """
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 import signal
-import stat
 import subprocess
 import time
 from pathlib import Path
@@ -27,6 +27,10 @@ from typing import Any
 from bureau.exceptions import InvalidRequestError
 from bureau.models import TokenUsage
 from bureau.providers.base import ProviderResult, SpawnSpec
+from bureau.providers.credentials import (
+    CredentialProvider,
+    HostFileCredentialProvider,
+)
 
 ALLOWED_CLAUDE_ENV_KEYS = frozenset(
     {
@@ -44,29 +48,9 @@ ALLOWED_CLAUDE_ENV_KEYS = frozenset(
 )
 
 
-def _read_secret_file_0600(path: Path) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise InvalidRequestError("oauth token path must not be a symlink") from exc
-        raise InvalidRequestError("cannot open oauth token file") from exc
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise InvalidRequestError("oauth token path must be a regular file")
-        if (st.st_mode & 0o777) != 0o600:
-            raise InvalidRequestError("oauth token file permissions must be 0600")
-        raw = os.read(fd, 16_384)
-    finally:
-        os.close(fd)
-
-    token = raw.decode("utf-8").strip()
-    if not token:
-        raise InvalidRequestError("oauth token file is empty")
-    return token
+# The only keys a CredentialProvider may add for the claude runtime. ANTHROPIC_API_KEY is never
+# one of them: CLI spawns run on the host subscription token, never metered API billing.
+CLAUDE_CREDENTIAL_KEYS = frozenset({"CLAUDE_CODE_OAUTH_TOKEN"})
 
 
 def build_claude_env(
@@ -74,15 +58,24 @@ def build_claude_env(
     *,
     isolated: bool,
     oauth_token_file: Path | None = None,
+    credentials: CredentialProvider | None = None,
 ) -> dict[str, str]:
     """Build allowlisted child environment so worker DB/GitHub/API secrets never leak."""
+    if oauth_token_file is not None and credentials is not None:
+        raise InvalidRequestError("pass oauth_token_file or credentials, not both")
+    if oauth_token_file is not None:
+        credentials = HostFileCredentialProvider(oauth_token_file)
     source = os.environ if base_env is None else base_env
     env = {k: v for k, v in source.items() if k in ALLOWED_CLAUDE_ENV_KEYS}
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     if isolated:
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-    if oauth_token_file is not None:
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = _read_secret_file_0600(oauth_token_file)
+    if credentials is not None:
+        # Merged after the allowlist filter, so the provider's keys are checked here instead.
+        supplied = credentials.runtime_env("claude")
+        if not set(supplied) <= CLAUDE_CREDENTIAL_KEYS:
+            raise InvalidRequestError("credential provider returned a key outside the allowlist")
+        env.update(supplied)
     return env
 
 
@@ -174,16 +167,23 @@ class ClaudeCliProvider:
         claude_bin: str = "claude",
         oauth_token_file: Path | None = None,
         base_env: dict[str, str] | None = None,
+        credentials: CredentialProvider | None = None,
     ) -> None:
+        if oauth_token_file is not None and credentials is not None:
+            raise InvalidRequestError("pass oauth_token_file or credentials, not both")
         self._claude_bin = claude_bin
-        self._oauth_token_file = oauth_token_file
+        self._credentials = (
+            HostFileCredentialProvider(oauth_token_file)
+            if oauth_token_file is not None
+            else credentials
+        )
         self._base_env = base_env
 
     def invoke(self, spec: SpawnSpec) -> ProviderResult:
         env = build_claude_env(
             self._base_env,
             isolated=spec.isolated,
-            oauth_token_file=self._oauth_token_file,
+            credentials=self._credentials,
         )
         argv = build_claude_argv(self._claude_bin, spec)
 

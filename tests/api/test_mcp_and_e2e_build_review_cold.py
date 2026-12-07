@@ -34,14 +34,19 @@ from bureau.api.app import create_app
 from bureau.api.mcp_server import guide, tools
 from bureau.exceptions import InvalidRequestError
 from bureau.models import TokenUsage
-from bureau.providers.base import ProviderResult, SpawnSpec
+from bureau.providers.base import ProviderResult, RuntimeProvider, SpawnSpec
 from bureau.repositories.postgres import PostgresStore
-from bureau.worker.git_ops import GitWorktreeManager
+from bureau.worker.git_ops import (
+    DEFAULT_GATE_TIMEOUT_SECONDS,
+    GateCommandResult,
+    GitWorktreeManager,
+)
 from bureau.worker.github_delivery import (
     LocalBareRepoDeliveryTransport,
     enforce_merge_commit_only,
 )
 from bureau.worker.runner import StepWorker
+from bureau.worker.sandbox import LocalSubprocessSandbox
 
 MCP_HEADERS = {
     "accept": "application/json, text/event-stream",
@@ -81,6 +86,39 @@ def test_mcp_guide_and_tool_surface_invariants() -> None:
     )
     listed_names = {d.name for d in tools.TOOLS if d.name != "guide_get"}
     assert listed_names <= guide_words
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_interview_is_documented_as_optional_with_run_create_the_direct_path() -> None:
+    """AC-13 / S-1: the interview docs are rewritten (not appended to) to say it is optional."""
+    assert len(tools.INSTRUCTIONS) <= 2000
+    assert tools.TOOLS[0].name == "guide_get"
+    for name in ("interview_start", "interview_answer", "interview_finish"):
+        assert name in tools.INSTRUCTIONS
+    assert "optional" in tools.INSTRUCTIONS
+    assert "run_create" in tools.INSTRUCTIONS
+
+    topic = guide.GUIDE_TEXT["interviews"]
+    assert "optional" in topic
+    assert "run_create" in topic
+    assert "interviews" in guide.TOPICS
+
+    spec_text = (REPO_ROOT / "docs" / "spec.md").read_text(encoding="utf-8")
+    fr11 = [line for line in spec_text.splitlines() if line.startswith("- **FR-11 ")]
+    assert len(fr11) == 1
+    assert "optional" in fr11[0]
+    assert "run_create" in fr11[0]
+    assert "Mandatory Written Ratification" not in fr11[0]
+    assert "always parks" not in fr11[0]
+    assert "Build sessions normally begin" not in fr11[0]
+
+    agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    section_4 = agents_text.split("\n## 4.", 1)[1].split("\n## 5.", 1)[0]
+    assert "optional" in section_4
+    assert "run_create" in section_4
+    assert "Mandatory written spec ratification" not in agents_text
 
 
 def _init_bare_repo_with_seed_code(tmp_path: Path) -> Path:
@@ -204,6 +242,29 @@ class _ScriptedBuildAndColdReviewProvider:
         raise AssertionError(f"unexpected role {spec.role}")
 
 
+class _RecordingSandbox:
+    """AC-11: wraps the default sandbox and records every gate command and spawn role."""
+
+    def __init__(self, inner: LocalSubprocessSandbox) -> None:
+        self._inner = inner
+        self.gate_commands: list[str] = []
+        self.spawn_roles: list[str] = []
+
+    def run_gate(
+        self,
+        worktree_path: Path,
+        command: str,
+        *,
+        timeout_seconds: float = DEFAULT_GATE_TIMEOUT_SECONDS,
+    ) -> GateCommandResult:
+        self.gate_commands.append(command)
+        return self._inner.run_gate(worktree_path, command, timeout_seconds=timeout_seconds)
+
+    def invoke_runtime(self, provider: RuntimeProvider, spec: SpawnSpec) -> ProviderResult:
+        self.spawn_roles.append(spec.role)
+        return self._inner.invoke_runtime(provider, spec)
+
+
 @pytest.mark.postgres
 def test_bare_root_mcp_and_build_review_cold_end_to_end(
     store: PostgresStore,
@@ -221,6 +282,7 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
     provider = _ScriptedBuildAndColdReviewProvider()
     stage_root = tmp_path / "cold_stage"
     stage_root.mkdir()
+    sandbox = _RecordingSandbox(LocalSubprocessSandbox(git_manager))
 
     worker = StepWorker(
         worker_id="worker-e2e-1",
@@ -229,6 +291,7 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
         git_manager=git_manager,
         delivery=delivery,
         stage_root=stage_root,
+        sandbox=sandbox,
     )
 
     app = create_app(store)
@@ -319,6 +382,9 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
 
         # Verify fixer escalation kicked in (sonnet -> opus)
         assert provider.coder_models_seen == ["sonnet", "opus"]
+        # AC-11: both gate rounds and every coder and cold-reviewer spawn went via the sandbox.
+        assert sandbox.gate_commands == ["python3 -m unittest", "python3 -m unittest"]
+        assert sandbox.spawn_roles == ["mage", "mage", "cold_reviewer"]
 
         detail_parked = _mcp_call(
             client,
@@ -495,6 +561,7 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
             git_manager=git_manager,
             delivery=delivery,
             stage_root=stage_root,
+            sandbox=sandbox,
         )
         _mcp_call(
             client,
@@ -511,6 +578,8 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
         )
         assert dirty_worker.step_once() is True
         assert dirty_provider.calls == 3  # initial + 2 bounces -> parks at awaiting_adjudication
+        assert sandbox.spawn_roles == ["mage", "mage", "cold_reviewer"] + ["mage"] * 3
+        assert len(sandbox.gate_commands) == 2, "a dirty worktree never reaches the gates"
 
         fork_cps = _mcp_call(
             client,

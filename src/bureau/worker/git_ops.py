@@ -13,6 +13,8 @@ from pathlib import Path
 
 from bureau.exceptions import BureauError
 
+DEFAULT_GATE_TIMEOUT_SECONDS = 300.0
+
 
 class GitOperationError(BureauError):
     code = "git_error"
@@ -230,7 +232,7 @@ class GitWorktreeManager:
         worktree_path: Path,
         command: str,
         *,
-        timeout_seconds: float = 300.0,
+        timeout_seconds: float = DEFAULT_GATE_TIMEOUT_SECONDS,
         extra_env: dict[str, str] | None = None,
     ) -> GateCommandResult:
         started = time.monotonic()

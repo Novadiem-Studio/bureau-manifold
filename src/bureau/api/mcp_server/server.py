@@ -37,6 +37,9 @@ from bureau.api.mcp_server.tools import (
     CheckpointDecideArgs,
     CheckpointListArgs,
     GuideGetArgs,
+    InterviewAnswerArgs,
+    InterviewFinishArgs,
+    InterviewStartArgs,
     ProjectListArgs,
     ProjectUpsertArgs,
     RunCreateArgs,
@@ -51,14 +54,21 @@ from bureau.api.serializers import (
     serialize_artifact_diff,
     serialize_checkpoint,
     serialize_command,
+    serialize_interview_finish,
+    serialize_interview_start,
+    serialize_interview_state,
     serialize_project,
     serialize_run,
     serialize_run_detail,
 )
 from bureau.exceptions import BureauError
 from bureau.models import ProjectGate
+from bureau.providers.external_context import (
+    ExternalContextBridge,
+    NullExternalContextBridge,
+)
 from bureau.repositories.protocols import Store
-from bureau.services import control_plane
+from bureau.services import control_plane, interviews
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
@@ -76,6 +86,10 @@ FIXED_ERROR_MESSAGES: dict[str, str] = {
     "invalid_request": "The request or its arguments were refused.",
     "not_found": "The requested project, run, checkpoint, or artifact does not exist.",
     "conflict": "A record with this identifier already exists.",
+    "wrong_phase": "The run is not at the interview step this action needs.",
+    "spec_incomplete": (
+        "Every required spec slot needs an answer before the interview can finish."
+    ),
     "packet_integrity": "The review packet failed clean-room integrity checks.",
     "gate_pairing": "Terminal SHA pairing between gates and cold review is incomplete.",
     "storage_unavailable": "The database is temporarily unavailable.",
@@ -120,7 +134,10 @@ def _parse_arguments(params: types.CallToolRequestParams) -> ToolArguments | str
         return "invalid_request"
 
 
-def _dispatch_sync(store: Store, args: ToolArguments) -> dict[str, Any]:
+def _dispatch_sync(
+    store: Store, bridge: ExternalContextBridge, args: ToolArguments
+) -> dict[str, Any]:
+    # Runs in an `anyio.to_thread` worker: the bridge drives its own `anyio.run`.
     match args:
         case ProjectListArgs():
             projects = control_plane.list_projects(store, limit=args.limit)
@@ -140,6 +157,33 @@ def _dispatch_sync(store: Store, args: ToolArguments) -> dict[str, Any]:
                 stack_tags=args.stack_tags,
             )
             return {"project": serialize_project(proj)}
+        case InterviewStartArgs():
+            started = interviews.start_interview(
+                store,
+                bridge,
+                slug=args.slug,
+                project_slug=args.project_slug,
+                title=args.title,
+                workflow=args.workflow,
+                runtime=args.runtime,
+                full_tilt=args.full_tilt,
+                issue_number=args.issue_number,
+                initial_prompt=args.initial_prompt,
+                source="mcp",
+            )
+            return serialize_interview_start(started)
+        case InterviewAnswerArgs():
+            state = interviews.answer_interview(
+                store,
+                run_slug=args.run_slug,
+                answers=[(a.slot, a.value) for a in args.answers],
+                question=args.question,
+                source="mcp",
+            )
+            return serialize_interview_state(state)
+        case InterviewFinishArgs():
+            finished = interviews.finish_interview(store, run_slug=args.run_slug)
+            return serialize_interview_finish(finished)
         case RunCreateArgs():
             run = control_plane.create_run(
                 store,
@@ -221,6 +265,7 @@ def _dispatch_sync(store: Store, args: ToolArguments) -> dict[str, Any]:
 class McpSurface:
     server: Server[Any]
     store: Store
+    external_context: ExternalContextBridge = field(default_factory=NullExternalContextBridge)
     waiting: int = 0
     _slots: anyio.Semaphore | None = field(default=None, repr=False)
     _manager: StreamableHTTPSessionManager | None = field(default=None, repr=False)
@@ -282,7 +327,9 @@ class McpSurface:
             self.waiting -= 1
 
         try:
-            payload = await anyio.to_thread.run_sync(_dispatch_sync, self.store, parsed)
+            payload = await anyio.to_thread.run_sync(
+                _dispatch_sync, self.store, self.external_context, parsed
+            )
         except Exception as exc:
             return tool_error(_error_code(exc))
         finally:
@@ -290,7 +337,9 @@ class McpSurface:
         return tool_result(payload)
 
 
-def build_mcp_surface(store: Store) -> McpSurface:
+def build_mcp_surface(
+    store: Store, *, external_context: ExternalContextBridge | None = None
+) -> McpSurface:
     listing = types.ListToolsResult(tools=[d.tool for d in TOOLS])
 
     async def on_list_tools(
@@ -318,5 +367,11 @@ def build_mcp_surface(store: Store) -> McpSurface:
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
     )
-    surface = McpSurface(server=server, store=store)
+    surface = McpSurface(
+        server=server,
+        store=store,
+        external_context=(
+            external_context if external_context is not None else NullExternalContextBridge()
+        ),
+    )
     return surface

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
 from typing import Any, Literal, cast
 
@@ -23,6 +24,7 @@ from bureau.exceptions import (
     InvalidRequestError,
     NotFoundError,
     StorageUnavailableError,
+    WrongPhaseError,
 )
 from bureau.models import (
     ArtifactKind,
@@ -48,6 +50,7 @@ from bureau.models import (
     RolePolicyConfig,
     RoutingPolicySnapshot,
     Run,
+    RunDecision,
     RunStatus,
     RuntimeId,
     SpawnRecord,
@@ -311,6 +314,78 @@ class PostgresStore:
         ).fetchone()
         return row is not None
 
+    def _insert_run_tx(
+        self,
+        conn: psycopg.Connection[Any],
+        *,
+        slug: str,
+        project_id: int,
+        title: str,
+        workflow: WorkflowId,
+        runtime: RuntimeId,
+        full_tilt: bool,
+        issue_number: int | None,
+        initial_prompt: str,
+        source: CommandSource,
+        actor: str,
+        status: RunStatus,
+        phase: str,
+    ) -> int:
+        inserted = _must_row(
+            conn.execute(
+                """
+                insert into bureau.runs (
+                    slug, project_id, title, workflow, status, phase,
+                    runtime, full_tilt, issue_number
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                returning id
+                """,
+                (
+                    slug,
+                    project_id,
+                    title,
+                    workflow,
+                    status,
+                    phase,
+                    runtime,
+                    full_tilt,
+                    issue_number,
+                ),
+            ).fetchone()
+        )
+        run_id = int(inserted[0])
+        conn.execute(
+            """
+            insert into bureau.commands (run_id, source, kind, actor, body_text)
+            values (%s, %s, 'dispatch', %s, %s)
+            """,
+            (run_id, source, actor, initial_prompt or title),
+        )
+        return run_id
+
+    def _lock_run_phase_tx(self, conn: psycopg.Connection[Any], run_id: int) -> str:
+        """Lock the run row (`for no key update`) and return its phase; lock order is run first."""
+        locked = conn.execute(
+            "select phase from bureau.runs where id = %s for no key update", (run_id,)
+        ).fetchone()
+        if locked is None:
+            raise NotFoundError("run not found")
+        return str(locked[0])
+
+    def _set_run_status_phase_tx(
+        self,
+        conn: psycopg.Connection[Any],
+        run_id: int,
+        *,
+        status: RunStatus | None,
+        phase: str | None,
+    ) -> None:
+        conn.execute(
+            "update bureau.runs set status = coalesce(%s, status), phase = coalesce(%s, phase),"
+            " updated_at = now() where id = %s",
+            (status, phase, run_id),
+        )
+
     def create_run(
         self,
         *,
@@ -327,28 +402,148 @@ class PostgresStore:
         enqueue: bool = True,
     ) -> Run:
         with self._tx() as conn:
-            inserted = _must_row(
-                conn.execute(
-                    """
-                    insert into bureau.runs (
-                        slug, project_id, title, workflow, status, phase,
-                        runtime, full_tilt, issue_number
-                    ) values (%s, %s, %s, %s, 'queued', 'queued', %s, %s, %s)
-                    returning id
-                    """,
-                    (slug, project_id, title, workflow, runtime, full_tilt, issue_number),
-                ).fetchone()
-            )
-            run_id = int(inserted[0])
-            conn.execute(
-                """
-                insert into bureau.commands (run_id, source, kind, actor, body_text)
-                values (%s, %s, 'dispatch', %s, %s)
-                """,
-                (run_id, source, actor, initial_prompt or title),
+            run_id = self._insert_run_tx(
+                conn,
+                slug=slug,
+                project_id=project_id,
+                title=title,
+                workflow=workflow,
+                runtime=runtime,
+                full_tilt=full_tilt,
+                issue_number=issue_number,
+                initial_prompt=initial_prompt,
+                source=source,
+                actor=actor,
+                status="queued",
+                phase="queued",
             )
             if enqueue:
                 self._enqueue_job_tx(conn, run_id)
+            full_row = _must_row(
+                conn.execute(_RUN_SELECT + " where r.id = %s", (run_id,)).fetchone()
+            )
+            return _row_to_run(full_row)
+
+    def create_interview_run(
+        self,
+        *,
+        slug: str,
+        project_id: int,
+        title: str,
+        workflow: WorkflowId,
+        runtime: RuntimeId = "claude",
+        full_tilt: bool = False,
+        issue_number: int | None = None,
+        initial_prompt: str = "",
+        source: CommandSource = "mcp",
+        actor: str = "operator",
+    ) -> Run:
+        # No enqueue path: only approving the run's grill checkpoint can hand it to a worker.
+        with self._tx() as conn:
+            run_id = self._insert_run_tx(
+                conn,
+                slug=slug,
+                project_id=project_id,
+                title=title,
+                workflow=workflow,
+                runtime=runtime,
+                full_tilt=full_tilt,
+                issue_number=issue_number,
+                initial_prompt=initial_prompt,
+                source=source,
+                actor=actor,
+                status="awaiting_human",
+                phase="interview",
+            )
+            full_row = _must_row(
+                conn.execute(_RUN_SELECT + " where r.id = %s", (run_id,)).fetchone()
+            )
+            return _row_to_run(full_row)
+
+    def upsert_run_decisions(
+        self,
+        run_id: int,
+        *,
+        decisions: Mapping[str, str],
+        turn_text: str,
+        source: CommandSource,
+        actor: str,
+        require_run_phase: str,
+    ) -> list[RunDecision]:
+        with self._tx() as conn:
+            if self._lock_run_phase_tx(conn, run_id) != require_run_phase:
+                raise WrongPhaseError("run is not in the required phase")
+            for key, value in decisions.items():
+                conn.execute(
+                    """
+                    insert into bureau.run_decisions (run_id, decision_key, decision_value)
+                    values (%s, %s, %s)
+                    on conflict (run_id, decision_key)
+                    do update set decision_value = excluded.decision_value
+                    """,
+                    (run_id, key, value),
+                )
+            conn.execute(
+                """
+                insert into bureau.commands (run_id, source, kind, actor, body_text)
+                values (%s, %s, 'interview_turn', %s, %s)
+                """,
+                (run_id, source, actor, turn_text),
+            )
+            return self._list_run_decisions_tx(conn, run_id)
+
+    def _list_run_decisions_tx(
+        self, conn: psycopg.Connection[Any], run_id: int
+    ) -> list[RunDecision]:
+        rows = conn.execute(
+            "select id, run_id, decision_key, decision_value, created_at"
+            " from bureau.run_decisions where run_id = %s order by id",
+            (run_id,),
+        ).fetchall()
+        return [
+            RunDecision(
+                id=int(r[0]),
+                run_id=int(r[1]),
+                decision_key=str(r[2]),
+                decision_value=str(r[3]),
+                created_at=r[4],
+            )
+            for r in rows
+        ]
+
+    def list_run_decisions(self, run_id: int) -> list[RunDecision]:
+        with self._tx() as conn:
+            return self._list_run_decisions_tx(conn, run_id)
+
+    def cancel_intake_run(
+        self,
+        run_id: int,
+        *,
+        intake_phases: AbstractSet[str],
+        source: CommandSource,
+        actor: str,
+    ) -> Run | None:
+        with self._tx() as conn:
+            if self._lock_run_phase_tx(conn, run_id) not in intake_phases:
+                return None
+            conn.execute(
+                """
+                insert into bureau.commands (run_id, source, kind, actor, body_text, processed_at)
+                values (%s, %s, 'cancel', %s, 'cancel', now())
+                """,
+                (run_id, source, actor),
+            )
+            conn.execute(
+                "update bureau.runs set status = 'cancelled', phase = 'cancelled',"
+                " closed_at = coalesce(closed_at, now()), updated_at = now() where id = %s",
+                (run_id,),
+            )
+            # Same supersede update_run_state applies on a cancel; run row is already locked.
+            conn.execute(
+                "update bureau.checkpoints set status = 'superseded', resolved_at = now()"
+                " where run_id = %s and status = 'open'",
+                (run_id,),
+            )
             full_row = _must_row(
                 conn.execute(_RUN_SELECT + " where r.id = %s", (run_id,)).fetchone()
             )
@@ -608,7 +803,9 @@ class PostgresStore:
             )
             return True
 
-    def complete_job(self, job_id: int, *, worker_id: str) -> bool:
+    def complete_job(
+        self, job_id: int, *, worker_id: str, requeue_unprocessed: bool = True
+    ) -> bool:
         with self._tx() as conn:
             row = conn.execute(
                 """
@@ -622,6 +819,9 @@ class PostgresStore:
             ).fetchone()
             if row is None:
                 return False
+            if not requeue_unprocessed:
+                # Parking an intake run: its dispatch stays unprocessed until grill approval.
+                return True
             run_id = int(row[0])
             has_unprocessed = conn.execute(
                 "select 1 from bureau.commands where run_id = %s and processed_at is null limit 1",
@@ -802,45 +1002,65 @@ class PostgresStore:
         git_head_sha: str | None = None,
         created_by_spawn_id: int | None = None,
     ) -> ArtifactVersion:
-        digest = hashlib.sha256(content_text.encode("utf-8")).hexdigest()
         with self._tx() as conn:
-            locked = conn.execute(
-                "select id from bureau.runs where id = %s for no key update", (run_id,)
+            self._lock_run_phase_tx(conn, run_id)
+            return self._insert_artifact_tx(
+                conn,
+                run_id=run_id,
+                kind=kind,
+                name=name,
+                content_text=content_text,
+                git_base_sha=git_base_sha,
+                git_head_sha=git_head_sha,
+                created_by_spawn_id=created_by_spawn_id,
+            )
+
+    def _insert_artifact_tx(
+        self,
+        conn: psycopg.Connection[Any],
+        *,
+        run_id: int,
+        kind: ArtifactKind,
+        name: str,
+        content_text: str,
+        git_base_sha: str | None,
+        git_head_sha: str | None,
+        created_by_spawn_id: int | None,
+    ) -> ArtifactVersion:
+        """Insert the next version; the caller already holds the run row lock."""
+        digest = hashlib.sha256(content_text.encode("utf-8")).hexdigest()
+        next_row = _must_row(
+            conn.execute(
+                "select coalesce(max(version_no), 0) + 1 from bureau.artifact_versions"
+                " where run_id = %s and kind = %s and name = %s",
+                (run_id, kind, name),
             ).fetchone()
-            if locked is None:
-                raise NotFoundError("run not found")
-            next_row = _must_row(
-                conn.execute(
-                    "select coalesce(max(version_no), 0) + 1 from bureau.artifact_versions"
-                    " where run_id = %s and kind = %s and name = %s",
-                    (run_id, kind, name),
-                ).fetchone()
-            )
-            version_no = int(next_row[0])
-            row = _must_row(
-                conn.execute(
-                    """
-                    insert into bureau.artifact_versions (
-                        run_id, kind, name, version_no, sha256, content_text,
-                        git_base_sha, git_head_sha, created_by_spawn_id
-                    ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    returning id, run_id, kind, name, version_no, sha256, content_text,
-                              git_base_sha, git_head_sha, created_by_spawn_id, created_at
-                    """,
-                    (
-                        run_id,
-                        kind,
-                        name,
-                        version_no,
-                        digest,
-                        content_text,
-                        git_base_sha,
-                        git_head_sha,
-                        created_by_spawn_id,
-                    ),
-                ).fetchone()
-            )
-            return _row_to_artifact(row)
+        )
+        version_no = int(next_row[0])
+        row = _must_row(
+            conn.execute(
+                """
+                insert into bureau.artifact_versions (
+                    run_id, kind, name, version_no, sha256, content_text,
+                    git_base_sha, git_head_sha, created_by_spawn_id
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                returning id, run_id, kind, name, version_no, sha256, content_text,
+                          git_base_sha, git_head_sha, created_by_spawn_id, created_at
+                """,
+                (
+                    run_id,
+                    kind,
+                    name,
+                    version_no,
+                    digest,
+                    content_text,
+                    git_base_sha,
+                    git_head_sha,
+                    created_by_spawn_id,
+                ),
+            ).fetchone()
+        )
+        return _row_to_artifact(row)
 
     def get_artifact(
         self,
@@ -940,44 +1160,100 @@ class PostgresStore:
         artifact_version_id: int | None = None,
     ) -> Checkpoint:
         with self._tx() as conn:
-            locked = conn.execute(
-                "select id from bureau.runs where id = %s for no key update", (run_id,)
+            self._lock_run_phase_tx(conn, run_id)
+            return self._insert_checkpoint_tx(
+                conn,
+                run_id=run_id,
+                kind=kind,
+                question=question,
+                options=options,
+                signals=signals,
+                artifact_version_id=artifact_version_id,
+            )
+
+    def _insert_checkpoint_tx(
+        self,
+        conn: psycopg.Connection[Any],
+        *,
+        run_id: int,
+        kind: CheckpointKind,
+        question: str,
+        options: Sequence[CheckpointOption],
+        signals: Sequence[int],
+        artifact_version_id: int | None,
+    ) -> Checkpoint:
+        """Insert the next checkpoint and its options; the caller already holds the run lock."""
+        seq_row = _must_row(
+            conn.execute(
+                "select coalesce(max(seq_no), 0) + 1 from bureau.checkpoints where run_id = %s",
+                (run_id,),
             ).fetchone()
-            if locked is None:
-                raise NotFoundError("run not found")
-            seq_row = _must_row(
-                conn.execute(
-                    "select coalesce(max(seq_no), 0) + 1 from bureau.checkpoints where run_id = %s",
-                    (run_id,),
-                ).fetchone()
+        )
+        seq_no = int(seq_row[0])
+        row = _must_row(
+            conn.execute(
+                """
+                insert into bureau.checkpoints (
+                    run_id, seq_no, kind, status, artifact_version_id, question
+                ) values (%s, %s, %s, 'open', %s, %s)
+                returning id, run_id, seq_no, kind, status, artifact_version_id,
+                          question, decision_text, decided_source, raised_at, resolved_at
+                """,
+                (run_id, seq_no, kind, artifact_version_id, question),
+            ).fetchone()
+        )
+        cp_id = int(row[0])
+        for opt in options:
+            conn.execute(
+                "insert into bureau.checkpoint_options"
+                " (checkpoint_id, ordinal, option_key, label) values (%s, %s, %s, %s)",
+                (cp_id, opt.ordinal, opt.option_key, opt.label),
             )
-            seq_no = int(seq_row[0])
-            row = _must_row(
-                conn.execute(
-                    """
-                    insert into bureau.checkpoints (
-                        run_id, seq_no, kind, status, artifact_version_id, question
-                    ) values (%s, %s, %s, 'open', %s, %s)
-                    returning id, run_id, seq_no, kind, status, artifact_version_id,
-                              question, decision_text, decided_source, raised_at, resolved_at
-                    """,
-                    (run_id, seq_no, kind, artifact_version_id, question),
-                ).fetchone()
+        for sig in signals:
+            conn.execute(
+                "insert into bureau.checkpoint_signals (checkpoint_id, signal_code)"
+                " values (%s, %s)",
+                (cp_id, sig),
             )
-            cp_id = int(row[0])
-            for opt in options:
-                conn.execute(
-                    "insert into bureau.checkpoint_options"
-                    " (checkpoint_id, ordinal, option_key, label) values (%s, %s, %s, %s)",
-                    (cp_id, opt.ordinal, opt.option_key, opt.label),
-                )
-            for sig in signals:
-                conn.execute(
-                    "insert into bureau.checkpoint_signals (checkpoint_id, signal_code)"
-                    " values (%s, %s)",
-                    (cp_id, sig),
-                )
-            return self._load_checkpoint(conn, row)
+        return self._load_checkpoint(conn, row)
+
+    def open_ratification_checkpoint(
+        self,
+        run_id: int,
+        *,
+        artifact_kind: ArtifactKind,
+        artifact_name: str,
+        content_text: str,
+        checkpoint_kind: CheckpointKind,
+        question: str,
+        options: Sequence[CheckpointOption],
+        require_run_phase: str,
+        set_run_phase: str,
+    ) -> tuple[ArtifactVersion, Checkpoint]:
+        with self._tx() as conn:
+            if self._lock_run_phase_tx(conn, run_id) != require_run_phase:
+                raise WrongPhaseError("run is not in the required phase")
+            artifact = self._insert_artifact_tx(
+                conn,
+                run_id=run_id,
+                kind=artifact_kind,
+                name=artifact_name,
+                content_text=content_text,
+                git_base_sha=None,
+                git_head_sha=None,
+                created_by_spawn_id=None,
+            )
+            checkpoint = self._insert_checkpoint_tx(
+                conn,
+                run_id=run_id,
+                kind=checkpoint_kind,
+                question=question,
+                options=options,
+                signals=(),
+                artifact_version_id=artifact.id,
+            )
+            self._set_run_status_phase_tx(conn, run_id, status=None, phase=set_run_phase)
+            return artifact, checkpoint
 
     def list_checkpoints(self, run_id: int, *, open_only: bool = False) -> list[Checkpoint]:
         with self._tx() as conn:
@@ -1005,6 +1281,19 @@ class PostgresStore:
                 ).fetchall()
             return [self._load_checkpoint(conn, r) for r in rows]
 
+    def get_checkpoint(self, checkpoint_id: int) -> Checkpoint | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                """
+                select id, run_id, seq_no, kind, status, artifact_version_id,
+                       question, decision_text, decided_source, raised_at, resolved_at
+                  from bureau.checkpoints
+                 where id = %s
+                """,
+                (checkpoint_id,),
+            ).fetchone()
+            return self._load_checkpoint(conn, row) if row is not None else None
+
     def decide_checkpoint(
         self,
         checkpoint_id: int,
@@ -1013,8 +1302,19 @@ class PostgresStore:
         source: DecidedSource,
         actor: str = "operator",
         enqueue: bool = True,
+        require_run_phase: str | None = None,
+        set_run_status: RunStatus | None = None,
+        set_run_phase: str | None = None,
     ) -> tuple[Checkpoint, bool]:
         with self._tx() as conn:
+            # Lock order on every write path: run row, then checkpoint row. The run_id is
+            # read unlocked first; a checkpoint never moves to another run.
+            owner = conn.execute(
+                "select run_id from bureau.checkpoints where id = %s", (checkpoint_id,)
+            ).fetchone()
+            if owner is None:
+                raise NotFoundError("checkpoint not found")
+            run_phase = self._lock_run_phase_tx(conn, int(owner[0]))
             row = conn.execute(
                 """
                 select id, run_id, seq_no, kind, status, artifact_version_id,
@@ -1030,6 +1330,8 @@ class PostgresStore:
             loaded = self._load_checkpoint(conn, row)
             if str(row[4]) != "open":
                 return loaded, False
+            if require_run_phase is not None and run_phase != require_run_phase:
+                raise WrongPhaseError("run is not in the required phase")
 
             canonical_decision = decision_text.strip()
             if loaded.options:
@@ -1068,6 +1370,10 @@ class PostgresStore:
                 """,
                 (run_id, cmd_source, actor, canonical_decision),
             )
+            if set_run_status is not None or set_run_phase is not None:
+                self._set_run_status_phase_tx(
+                    conn, run_id, status=set_run_status, phase=set_run_phase
+                )
             if enqueue:
                 self._enqueue_job_tx(conn, run_id)
             return self._load_checkpoint(conn, updated), True
