@@ -58,8 +58,12 @@
 - **FR-9 (Guaranteed Spawn Accounting):** The subprocess wrapper writes `spawns` (`status='started'`) before launch and records `ended_at`, `status`, `turns`, and token counts (`input`, `cache_create`, `cache_read`, `output`, `advisor`) inside a `finally` block on every exit path, rotating CLI credentials per spawn when configured via a `0600` token file.
 - **FR-10 (Three-Surface Control Plane):**
   - **Web Console (`web/`):** 4-zone console (`Telemetry + Dispatch Bar`, `Priority Gate Inbox + 3-Column Board`, `Docked Run Workspace + Chat + Version Diff`, and `Host/Probe Ops + Workflows & Routing`).
-  - **Bare-Root MCP (`src/bureau/api/mcp_server/`):** Served at `/` on its dedicated `mcp.` host (`POST` Streamable HTTP, `/mcp` accepted as an alias) with `guide_get` first, plus object-first tools: `project_list`, `project_upsert`, `run_create`, `run_list`, `run_get`, `run_message`, `run_update`, `checkpoint_list`, `checkpoint_decide`, `artifact_get`, `artifact_diff`, `campaign_create`, `campaign_get`.
+  - **Bare-Root MCP (`src/bureau/api/mcp_server/`):** Served at `/` on its dedicated `mcp.` host (`POST` Streamable HTTP, `/mcp` accepted as an alias) with `guide_get` first, plus object-first tools: `project_list`, `project_upsert`, `interview_start`, `interview_answer`, `interview_finish`, `run_create`, `run_list`, `run_get`, `run_message`, `run_update`, `checkpoint_list`, `checkpoint_decide`, `artifact_get`, `artifact_diff`, `campaign_create`, `campaign_get`.
   - **Webhook / Chat Notification Adapter:** Outbound checkpoint cards + idempotent inbound decision/reply webhook.
+- **FR-11 (Spec Intake Interview & Mandatory Written Ratification):** Build sessions normally begin in `status='awaiting_human', phase='interview'` (`enqueue=False`, consuming 0 worker processes during intake) via `interview_start`, `interview_answer`, and `interview_finish`. Each turn persists structured spec slots (`outcome`, `scope`, `non_goals`, `risk_surfaces`, `acceptance_criteria`) in `bureau.run_decisions` and Q&A provenance in `bureau.commands`, allowing cross-surface handoff between direct Claude-via-MCP, Web Console text chat, and an opt-in ElevenLabs Conversational AI Voice Agent widget/link attached to the same bare-root MCP endpoint. For both voice and text interviews, `interview_finish` writes `spec.md` (`v1`) to `bureau.artifact_versions` and **always parks at a written `grill` ratification checkpoint** before enqueuing any build worker.
+- **FR-12 (External Memory/Work-Tracker Bridge & Hosted Isolation Seams):** `bureau-manifold` stays a standalone, self-hostable service with zero in-process coupling to external frameworks, cooperating with external workspace systems (such as `rheoStream`'s `Recallatron` memory module and `Current` work tracker) over standard Streamable HTTP MCP and webhooks:
+  1. **`ExternalContextBridge` (Warm-Only `Recallatron` & Work-Item Sync):** Optional config-driven MCP client adapter queried during `interview_start` and warm planning (`Analizer` / `Architect`) to surface prior decisions/memories and sync linked work-item status, and called at closeout to publish promoted `bureau.lessons`. **Permanently disabled** inside Cold Challenger review spawns (`FR-5`).
+  2. **`ExecutionSandbox` & `CredentialProvider` (Future Multi-Tenant Readiness):** `StepWorker` isolates execution behind `LocalSubprocessSandbox` (default for self-hosted deployments) vs future per-run container/microVM sandboxes, and abstracts host CLI/`0600` token files vs per-workspace GitHub App installation tokens and model credentials.
 
 ---
 
@@ -90,10 +94,10 @@ All internal primary keys are `bigint GENERATED ALWAYS AS IDENTITY`. All timesta
 - **AC-3 (`build-review-cold` + Bare-Root MCP End-to-End):** `guide_get`, `project_upsert`, `run_create`, `run_list`, `run_get`, `run_message`, and `checkpoint_decide` work over stateless `POST /` Streamable HTTP; `build-review-cold` drives issue -> worktree -> `[skip ci]` draft PR -> coder -> local check -> cold Challenger -> `external_action` gate -> merge commit (*red if `/mcp` is required on the dedicated host, if squash-merged, or if merged without gate approval*).
 - **AC-4 (Guaranteed Spawn Accounting):** Every normal, failed, or `SIGTERM`-interrupted spawn closes its `spawns` row with exact token counts or explicit terminal status (*red if any run ends with an open `started` spawn*).
 
-### Milestone 2: Modular Web Console + Chat Webhook + Ops Probes
-- **AC-5:** 4-Zone Next.js 16.4.6 Console (`web/`) with typed API bindings, gate controls, and live run chat.
-- **AC-6:** Idempotent inbound/outbound webhook bridge (inline buttons + text replies).
-- **AC-7:** Generic `health_probes` + host cgroup/runner/quota telemetry tab behind OAuth SSO.
+### Milestone 2: Intake Interviews, External Bridge, Modular Web Console & Ops
+- **AC-5 (4-Zone Console + Text & ElevenLabs Voice Intake):** Next.js `16.4.6` Console (`web/`, `React 19.3.0`, `Tailwind CSS 4.3.3`, `pnpm 9.15.9`) with typed API bindings, text + opt-in ElevenLabs Voice Agent widget/link wired to `interview_*`, written `spec v1` ratification drawer, gate controls, and live run chat (*red if any interview starts a build worker before written `spec v1` ratification*).
+- **AC-6 (Idempotent Chat Webhook Bridge):** Outbound checkpoint notification cards + HMAC-verified idempotent inbound decision/reply webhook (*red if duplicate webhook deliveries enqueue duplicate jobs or double-resolve a checkpoint*).
+- **AC-7 (Ops Probes, OAuth Gate & External Memory/Work Bridge):** Generic `health_probes` + host telemetry tab behind `pyjwt` OAuth/JWT verification, optional `ExternalContextBridge` (MCP client for external memory/work modules such as `Recallatron` / `Current` during interviews and lesson promotion, structurally excluded from `stager.py`), and `ExecutionSandbox` / `CredentialProvider` protocols (*red if external memory ever enters a Cold Challenger packet*).
 
 ### Milestone 3: Full Workflows (`feature`, `execute-plan`, `bureau-lite`, `bug-fix`, `code-review`)
 - **AC-8:** Immutable `spec`/`plan` versioning (`v1 -> v2` diff) + `design_model` and `grill` gates.
@@ -101,7 +105,7 @@ All internal primary keys are `bigint GENERATED ALWAYS AS IDENTITY`. All timesta
 - **AC-10:** `risk_surfaces.py` S1-S5 commit scanner + `bureau-lite` coverage enforcement.
 - **AC-11:** Hard `allow_third_party_review` gate in code + `< 10%` Conductor token share.
 
-### Milestone 4: Campaigns + Reference Replay + Production Deployment
+### Milestone 4: Campaigns, Replay & Production Packaging
 - **AC-12:** `campaign_scheduler.py` with 80%-quota band pause.
 - **AC-13:** `eval/replay.py` harness over external held-out cases.
-- **AC-14:** Production cutover on the remote Linux host with nightly encrypted offsite backups.
+- **AC-14:** Production packaging (`pgvector/pgvector:pg17`-compatible Compose, worker service units, nightly encrypted offsite backup + `restore-check.sh` scripts) and `[EXTERNAL-ACTION]`-gated Linux cutover checklist.
