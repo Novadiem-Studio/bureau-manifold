@@ -1,13 +1,13 @@
 # Run 2a — Spec intake interviews (`interview_*`), warm `ExternalContextBridge`, and sandbox/credential seams
 
 Phase: Milestone 2 — Intake, External Bridge, Web Console & Ops
-Status: next — unblocked
+Status: done 2026-12-07 — PR #6 merged (`926b9bb`)
 Size: M (4 chunks)
 Depends on: 1 ✓ (`main` `4cee406`)
-Workflow & Plan: `execute-plan` on `docs/plans/todo/02-interview-and-external-bridge.md`
+Workflow & Plan: `execute-plan` on `docs/plans/done/02-interview-and-external-bridge.md`
 
 ## Why this run exists
-Build sessions normally begin with a structured `/grill-me`-style interview that settles scope, risk surfaces, and 1:1 acceptance criteria before any build worker spawns. Implementing `interview_start`, `interview_answer`, and `interview_finish` once on the Postgres control plane lets direct Claude-via-MCP, Web Console text chat, and an opt-in ElevenLabs Voice Agent share the exact same state and mandatory written `spec v1` ratification gate, while `ExternalContextBridge` (for `Recallatron` / `Current` MCP cooperation) and `ExecutionSandbox` / `CredentialProvider` establish clean boundaries for self-hosting and future multi-tenancy.
+A build session can optionally begin with a structured `/grill-me`-style interview that settles scope, risk surfaces, and 1:1 acceptance criteria before any build worker spawns; a job can also be handed over directly with `run_create`, which skips the interview and the `grill` gate. Implementing `interview_start`, `interview_answer`, and `interview_finish` once on the Postgres control plane lets direct Claude-via-MCP, Web Console text chat, and an opt-in ElevenLabs Voice Agent share the exact same state and, for interview-started runs, the mandatory written `spec v1` ratification gate, while `ExternalContextBridge` (for `Recallatron` / `Current` MCP cooperation) and `ExecutionSandbox` / `CredentialProvider` establish clean boundaries for self-hosting and future multi-tenancy.
 
 ## Scope — chunks C1–C4
 - **C1** `Store` / `PostgresStore` CRUD for `bureau.run_decisions` + `create_interview_run` (`status='awaiting_human', phase='interview'`, `enqueue=False`), plus pure slot/spec rules in `src/bureau/rules/interview.py`.
@@ -27,4 +27,8 @@ Inbound/outbound chat webhooks, `health_probes` HTTP runner, `pyjwt` OAuth middl
 - `uv run ruff check .`, `uv run mypy src ops tests`, and `uv run pytest -v` pass on Postgres 17 CI.
 
 ## Run log
-_(Populated by The Envoy and the run's Delegate at adoption and close-out.)_
+- 2026-12-07 00:21 MST: Envoy adopted the series and spawned the run's Delegate as a subagent. Operator note: the spec intake interview is optional; `run_create` stays the direct path with no interview and no `grill` gate.
+- Checkpoints: 01 (design) revise then proceed; 02 (build approval), 03 (Phase 1 gate) and 04 (final gate) proceed on first review. No forks or escalations.
+- Terminal gate: PR #6 head `545e7a8`, CI `verify` green (182 tests on Postgres 17). Delegate cold review and the Envoy's fresh second-pass Challenger both PROCEED, each paired with the green final gate on that SHA.
+- 2026-12-07 ~03:15 MST: merged with a merge commit (`926b9bb`); issue #5 closed.
+- Follow-ups filed: #7 (finish/answer race), #8 (422 echoes input), #9 (bridge env wiring, https-only bearer), #10 (run commands during intake), #11 (guide marks external context as untrusted).

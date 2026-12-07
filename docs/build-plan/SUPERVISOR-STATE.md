@@ -5,12 +5,12 @@ When this file grows past ~120 lines, rotate older ticks into `HANDOFF.md`.
 
 ## Active Run
 
-None. Next unblocked product run in `INDEX.md` is **`2a`** (`runs/2a-seams-interview-mcp.md`, plan `docs/plans/todo/02-interview-and-external-bridge.md`).
+**`2b`** next, unblocked (not yet launched). Run card `runs/2b-webhook-ops-auth.md`, plan `docs/plans/todo/03-webhook-ops-and-auth.md`.
 
-- Session: _(unassigned)_
-- RUN_DIR: _(created at `2a` launch under `.bureau/runs/`)_
-- Branch / issue / PR: _(none open; Milestone 1 merged on `main` `4cee406`)_
-- Last verified: Milestone 1 (`1`) merged via PR `#2` (`4cee406`), CI green on `postgres:17-alpine`.
+- Session: none adopted yet; the next Envoy adopts and launches `2b`.
+- RUN_DIR: _(created at `2b` launch under `.bureau/runs/`)_
+- Branch / issue / PR: _(none open for `2b`)_
+- Last verified: Run `2a` merged via PR `#6` (`926b9bb`), CI `verify` green on head `545e7a8` (182 tests, Postgres 17).
 
 ## Parallel Eval
 
@@ -18,8 +18,9 @@ None. Held-out replay trials wait until `4a` (`ops/replay.py`) lands and the ope
 
 ## Latest Tick
 
-_Campaign staged and ready for first Envoy adoption at Run `2a`._
+2026-12-07 03:15 MST: `2a` merged after the Envoy's second-pass cold review (PROCEED, paired with the green final gate on `545e7a8`). Usage weekly 32%, session 8%. Follow-ups #7 to #11 filed.
 
 ## Outstanding
 
-- Adopt campaign via `scripts/run-series-resolve.sh`, verify weekly/session quota `< 80%`, and launch Run `2a` (`execute-plan` on `docs/plans/todo/02-interview-and-external-bridge.md`).
+- Next Envoy: adopt via `scripts/run-series-resolve.sh`, check weekly/session quota `< 80%`, launch Run `2b`.
+- Open follow-ups from `2a`: #7, #8, #9, #10, #11. Fold any that fit into `2b` scope; #9 belongs with plan 08.

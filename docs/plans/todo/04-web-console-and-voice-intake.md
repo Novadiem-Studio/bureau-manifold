@@ -6,7 +6,7 @@
 - **Primary Owner Domain:** Web Frontend (`The Mage`, `bureau-web-specialist` with `react-nextjs`)
 
 ## 1. Objective
-Build the `web/` operator console on `next@16.4.6`, `react@19.3.0`, `tailwindcss@4.3.3`, and `pnpm@9.15.9`, delivering the 4-zone control surface, the Spec Intake Interview drawer (supporting both text chat and an opt-in ElevenLabs Conversational AI Voice Agent widget/link wired to `interview_*`), the mandatory written `spec v1` ratification gate UI, artifact version diffs, and the Ops telemetry & `health_probes` view.
+Build the `web/` operator console on `next@16.4.6`, `react@19.3.0`, `tailwindcss@4.3.3`, and `pnpm@9.15.9`, delivering the 4-zone control surface, the optional Spec Intake Interview drawer (alongside direct job hand-off via `run_create`; supporting both text chat and an opt-in ElevenLabs Conversational AI Voice Agent widget/link wired to `interview_*`), the written `spec v1` ratification gate UI for interview-started runs, artifact version diffs, and the Ops telemetry & `health_probes` view.
 
 ## 2. Scope & Chunks
 1. **C1 — `web/` Scaffold, Strict TypeScript API Client & CI Job (`Mage`):**
