@@ -8,6 +8,8 @@ approved spec in front.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -21,6 +23,7 @@ from bureau.models import (
     Command,
     CommandKind,
     LeasedJob,
+    Project,
     Run,
 )
 from bureau.providers.base import ProviderResult, SpawnSpec
@@ -206,6 +209,92 @@ def test_park_does_not_enqueue_while_the_run_is_still_in_intake(tmp_path: Path) 
     assert _worker(stub, tmp_path).step_once() is True
     assert stub.run_reads == 2
     assert stub.enqueued == []
+
+
+class _CancelledIntakeStore(_StubStore):
+    """Adds what the post-park step touches: the re-enqueued job becomes claimable, the drain
+    filters and marks commands, and any run-state write fails the test."""
+
+    def __init__(self, *, run: Run, commands: list[Command]) -> None:
+        super().__init__(run=run, commands=commands)
+        self.processed: list[int] = []
+
+    def enqueue_job(self, run_id: int) -> bool:
+        self.enqueued.append(run_id)
+        self.jobs.append(LeasedJob(6, run_id, "worker-stub", NOW, 1))
+        return True
+
+    def get_project_by_slug(self, slug: str) -> Project | None:
+        return Project(
+            id=1,
+            slug=slug,
+            github_repo="acme-org/atlas-service",
+            default_base_branch="main",
+            allow_third_party_review=False,
+            ci_covers_full_suite=True,
+            gates=(),
+            stack_tags=(),
+            created_at=NOW,
+        )
+
+    def list_commands(self, run_id: int, *, unprocessed_only: bool = False) -> list[Command]:
+        return [
+            c
+            for c in self.commands
+            if not unprocessed_only or (c.processed_at is None and c.id not in self.processed)
+        ]
+
+    def mark_commands_processed(self, command_ids: Sequence[int]) -> None:
+        self.processed.extend(command_ids)
+
+    def update_run_state(self, run_id: int, **kwargs: Any) -> Run:
+        raise AssertionError(f"no run-state write expected, got {kwargs}")
+
+
+class _NoGit:
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"no git/worktree call expected, got {name}")
+
+
+def test_cancelled_intake_runs_reenqueued_park_job_is_absorbed() -> None:
+    # A stray job is leased while the run sits in spec_ratification; cancel_intake_run commits
+    # during the lease (cancelled/cancelled, so the park's re-read sees a non-intake phase) and
+    # the park enqueues one extra job. That job must end at the terminal-status branch: the run
+    # stays cancelled, the drain only marks the leftover intake commands, no git, no spawn.
+    cancelled = replace(_run("cancelled"), status="cancelled", closed_at=NOW)
+    cancel_cmd = replace(_command("cancel", "cancel", 3), processed_at=NOW)
+    stub = _CancelledIntakeStore(
+        run=_run("spec_ratification"),
+        commands=[
+            _command("dispatch", "Export usage.", 1),
+            _command("interview_turn", "Q: scope?\n\nA [scope]:\nonly billing", 2),
+            cancel_cmd,
+        ],
+    )
+    stub.reread_run = cancelled
+    worker = StepWorker(
+        worker_id="worker-stub",
+        store=cast(Store, stub),
+        provider=_NoSpawnProvider(),
+        # Safe cast: any attribute access on _NoGit fails the test, which is the assertion.
+        git_manager=cast(GitWorktreeManager, _NoGit()),
+        delivery=cast(DeliveryTransport, object()),
+        lease_seconds=0,
+    )
+
+    assert worker.step_once() is True
+    assert stub.enqueued == [7]
+    assert stub.completed == [
+        {"job_id": 5, "worker_id": "worker-stub", "requeue_unprocessed": False}
+    ]
+
+    stub.run = cancelled
+    assert worker.step_once() is True
+    assert stub.completed[1:] == [{"job_id": 6, "worker_id": "worker-stub"}]
+    assert stub.processed == [1, 2]
+    assert stub.enqueued == [7]
+    assert stub.jobs == []
+    assert worker.step_once() is False
 
 
 def test_task_inputs_strip_and_drop_empty_notes_in_order(tmp_path: Path) -> None:
