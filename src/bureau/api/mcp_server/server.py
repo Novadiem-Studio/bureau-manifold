@@ -79,6 +79,7 @@ FIXED_ERROR_MESSAGES: dict[str, str] = {
     "packet_integrity": "The review packet failed clean-room integrity checks.",
     "gate_pairing": "Terminal SHA pairing between gates and cold review is incomplete.",
     "storage_unavailable": "The database is temporarily unavailable.",
+    "result_too_large": "The requested artifact or response exceeds the MCP payload limit.",
     "busy": "The server is busy right now. Try again shortly.",
     "internal": "An unexpected internal error occurred.",
 }
@@ -96,7 +97,7 @@ def tool_error(code: str) -> types.CallToolResult:
 def tool_result(payload: dict[str, Any]) -> types.CallToolResult:
     text = json.dumps(payload, separators=(",", ":"))
     if len(text.encode("utf-8")) > RESULT_MAX_BYTES:
-        return tool_error("internal")
+        return tool_error("result_too_large")
     return types.CallToolResult(
         content=[types.TextContent(text=text)],
         structured_content=payload,

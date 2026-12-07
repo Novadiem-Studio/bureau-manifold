@@ -5,6 +5,7 @@ Squash and rebase merges are unconditionally refused in code (`enforce_merge_com
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import tempfile
@@ -59,13 +60,19 @@ class GhCliDeliveryTransport:
     def __init__(self, *, gh_bin: str = "gh") -> None:
         self._gh_bin = gh_bin
 
-    def _gh(self, args: list[str]) -> str:
-        proc = subprocess.run(
-            [self._gh_bin, *args],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    def _gh(self, args: list[str], *, timeout_seconds: float = 120.0) -> str:
+        env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0"}
+        try:
+            proc = subprocess.run(
+                [self._gh_bin, *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DeliveryError(f"gh {' '.join(args[:3])} timed out") from exc
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()
             raise DeliveryError(f"gh {' '.join(args[:3])} failed: {detail}")

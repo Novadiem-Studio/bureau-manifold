@@ -49,7 +49,9 @@ line-length = 100
 select = ["E", "F", "W", "I", "B", "UP", "S", "SIM"]
 
 [tool.ruff.lint.per-file-ignores]
+# Pytest suites intentionally use `assert`, synthetic test tokens/paths, and CLI subprocess checks.
 "tests/**" = ["S101", "S105", "S106", "S108", "S603", "S607"]
+# Provider and worker adapters invoke fixed non-shell argv binaries (`claude`, `git`, `gh`, `/bin/sh`).
 "src/bureau/providers/**" = ["S603", "S607"]
 "src/bureau/worker/**" = ["S603", "S607"]
 

@@ -198,7 +198,6 @@ class StepWorker:
                     )
                 raise
             except BaseException:
-                self._store.terminate_open_spawns(leased.run_id)
                 self._store.release_job_lease(leased.job_id, worker_id=self._worker_id)
                 raise
 
@@ -288,15 +287,19 @@ class StepWorker:
             self._handle_merge_decision(current, project, heartbeat=heartbeat)
             return
 
-        bounce_no = self._count_prior_coder_spawns(current.id)
-        max_bounces = MAX_CODER_BOUNCES
-        feedback_notes = ""
+        prior_spawns = self._count_prior_coder_spawns(current.id)
+        max_attempts = 1 + MAX_CODER_BOUNCES
+        feedback_notes = (
+            self._latest_failure_feedback(current)
+            if current.phase == "coding" and prior_spawns > 0
+            else ""
+        )
 
         if current.phase == "awaiting_adjudication":
             should_continue, feedback_notes = self._handle_adjudication_decision(current, project)
             if not should_continue:
                 return
-            max_bounces = bounce_no + MAX_CODER_BOUNCES
+            max_attempts = prior_spawns + 1 + MAX_CODER_BOUNCES
             current = self._store.update_run_state(current.id, status="running", phase="coding")
 
         if current.phase == "queued":
@@ -314,52 +317,57 @@ class StepWorker:
             if skip_coder_once:
                 skip_coder_once = False
             else:
+                bounce_no = self._count_prior_coder_spawns(current.id)
                 current, dirty_error = self._run_coder_pass(
                     current, project, bounce_no=bounce_no, feedback_notes=feedback_notes
                 )
                 if dirty_error:
-                    bounce_no += 1
-                    if bounce_no > max_bounces:
+                    used = self._count_prior_coder_spawns(current.id)
+                    if used >= max_attempts:
                         self._park_for_human_escalation(
                             current,
                             question=(
-                                f"Coder left uncommitted files after {bounce_no} attempt(s)."
+                                f"Coder left uncommitted files after {used} attempt(s)."
                                 " Retry or cancel?"
                             ),
                         )
                         return
+                    current = self._store.update_run_state(current.id, phase="coding")
                     feedback_notes = f"Fix uncommitted working-tree state:\n{dirty_error}"
                     continue
 
             heartbeat.assert_active()
             gates_ok, gate_summary = self._run_local_gates(current, project)
             if not gates_ok:
-                bounce_no += 1
-                if bounce_no > max_bounces:
+                used = self._count_prior_coder_spawns(current.id)
+                if used >= max_attempts:
                     self._park_for_human_escalation(
                         current,
                         question=(
-                            f"Local gates failed after {bounce_no} coder attempt(s) at HEAD"
+                            f"Local gates failed after {used} coder attempt(s) at HEAD"
                             f" {(current.head_sha or '')[:8]}. Inspect or cancel?"
                         ),
                     )
                     return
+                current = self._store.update_run_state(current.id, phase="coding")
                 feedback_notes = f"Fix failing local gate(s):\n{gate_summary}"
                 continue
 
             heartbeat.assert_active()
+            current = self._store.update_run_state(current.id, phase="cold_review")
             approved, review_summary = self._run_cold_review_pass(current, project)
             if not approved:
-                bounce_no += 1
-                if bounce_no > max_bounces:
+                used = self._count_prior_coder_spawns(current.id)
+                if used >= max_attempts:
                     self._park_for_human_escalation(
                         current,
                         question=(
-                            f"Cold Challenger blocked diff after {bounce_no} attempt(s)."
+                            f"Cold Challenger blocked diff after {used} attempt(s)."
                             " Adjudicate findings?"
                         ),
                     )
                     return
+                current = self._store.update_run_state(current.id, phase="coding")
                 feedback_notes = f"Address Cold Challenger blocker(s):\n{review_summary}"
                 continue
 

@@ -67,14 +67,20 @@ def _kill_pg(pgid: int) -> None:
         return
 
 
-def _git(args: list[str], *, cwd: Path | None = None) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd) if cwd is not None else None,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def _git(args: list[str], *, cwd: Path | None = None, timeout_seconds: float = 120.0) -> str:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitOperationError(f"git {' '.join(args[:3])} timed out") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         raise GitOperationError(f"git {' '.join(args[:3])} failed: {detail}")

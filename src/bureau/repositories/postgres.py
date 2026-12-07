@@ -453,6 +453,12 @@ class PostgresStore:
             updated = conn.execute(stmt, tuple(params)).fetchone()
             if updated is None:
                 raise NotFoundError("run not found")
+            if closed and status in ("cancelled", "failed"):
+                conn.execute(
+                    "update bureau.checkpoints set status = 'superseded', resolved_at = now()"
+                    " where run_id = %s and status = 'open'",
+                    (run_id,),
+                )
             full_row = _must_row(
                 conn.execute(_RUN_SELECT + " where r.id = %s", (run_id,)).fetchone()
             )
@@ -589,11 +595,18 @@ class PostgresStore:
                        leased_by = null,
                        lease_expires_at = null
                  where id = %s and status = 'leased' and leased_by = %s
-                returning id
+                returning run_id
                 """,
                 (job_id, worker_id),
             ).fetchone()
-            return row is not None
+            if row is None:
+                return False
+            conn.execute(
+                "update bureau.spawns set status = 'terminated', ended_at = now()"
+                " where run_id = %s and status = 'started'",
+                (int(row[0]),),
+            )
+            return True
 
     def complete_job(self, job_id: int, *, worker_id: str) -> bool:
         with self._tx() as conn:

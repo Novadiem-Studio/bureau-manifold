@@ -38,6 +38,8 @@ from bureau.api.mcp_server.server import (
 LISTEN_METHOD = "subscriptions/listen"
 RequestId = str | int | None
 INTERNAL_CODES = frozenset({0, INTERNAL_ERROR})
+# CallToolResult carries both escaped TextContent and structuredContent plus JSON-RPC envelope.
+WIRE_RESPONSE_MAX_BYTES = RESULT_MAX_BYTES * 3 + 8192
 
 
 def _normalise_host(raw: str | None) -> str | None:
@@ -119,7 +121,7 @@ class _Buffered:
             self.status = int(message["status"])
         elif message["type"] == "http.response.body":
             chunk = bytes(message.get("body", b""))
-            if len(self.body) + len(chunk) > RESULT_MAX_BYTES:
+            if len(self.body) + len(chunk) > WIRE_RESPONSE_MAX_BYTES:
                 self.too_large = True
             elif not self.too_large:
                 self.body.extend(chunk)
