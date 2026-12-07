@@ -11,7 +11,7 @@ from pathlib import Path
 import psycopg
 import pytest
 
-from bureau.models import TokenUsage
+from bureau.models import Run, TokenUsage
 from bureau.providers.base import ProviderResult, SpawnSpec
 from bureau.providers.external_context import NullExternalContextBridge
 from bureau.repositories.postgres import PostgresStore
@@ -119,6 +119,67 @@ def test_worker_parks_intake_job_without_requeue_loop(
     assert store.list_commands(run.id, unprocessed_only=True) == before
     assert _jobs_by_status(dsn, run.id) == {"done": 1}
     assert worker.step_once() is False
+
+
+class _ApproveDuringLeaseStore(PostgresStore):
+    """Approves the grill right after the worker's first run read, while the stray job is leased.
+
+    The worker therefore holds a stale intake read, and approval's own enqueue is a no-op on the
+    partial unique index because the stray job is still leased.
+    """
+
+    checkpoint_id: int | None = None
+
+    def get_run_by_id(self, run_id: int) -> Run | None:
+        run = super().get_run_by_id(run_id)
+        cp_id, self.checkpoint_id = self.checkpoint_id, None
+        if cp_id is not None:
+            _, applied = control_plane.decide_checkpoint(
+                self, checkpoint_id=cp_id, decision="approve", source="mcp"
+            )
+            assert applied is True
+        return run
+
+
+def test_park_reenqueues_a_run_approved_while_its_stray_job_was_leased(
+    migrated_db_urls: dict[str, str], tmp_path: Path
+) -> None:
+    dsn = migrated_db_urls["service"]
+    racing = _ApproveDuringLeaseStore(dsn, min_size=1, max_size=6)
+    try:
+        provider = _RecordingFailingCoder()
+        worker = _worker(racing, tmp_path, provider)
+        racing.upsert_project(slug=PROJECT, github_repo=GITHUB_REPO)
+        slug = "20261207-approve-race"
+        run = interviews.start_interview(
+            racing,
+            NullExternalContextBridge(),
+            slug=slug,
+            project_slug=PROJECT,
+            title="Usage export",
+        ).state.run
+        interviews.answer_interview(
+            racing,
+            run_slug=slug,
+            answers=[(slot, f"The {slot} for the usage export.") for slot in SPEC_SLOTS],
+            question=TURN_QUESTION,
+            source="mcp",
+            actor="operator",
+        )
+        finished = interviews.finish_interview(racing, run_slug=slug)
+        racing.enqueue_job(run.id)
+        assert _jobs_by_status(dsn, run.id) == {"pending": 1}
+
+        racing.checkpoint_id = finished.checkpoint.id
+        assert worker.step_once() is True
+        assert racing.checkpoint_id is None
+        assert provider.calls == []
+        after = racing.get_run_by_id(run.id)
+        assert after is not None
+        assert (after.status, after.phase) == ("queued", "queued")
+        assert _jobs_by_status(dsn, run.id) == {"done": 1, "pending": 1}
+    finally:
+        racing.close()
 
 
 def test_approved_interview_brief_and_cold_task_md_carry_the_spec(

@@ -3,7 +3,8 @@
 The live-Postgres suite (`test_interviews_service.py`) proves the end states. These pin the store
 calls that carry them, against a recording stub, so they run without Postgres: the grill decision
 reaches the store normalised with its phase transition, steering on an intake run never asks for
-a job, cancel takes the guarded store write first, and a blank decision fails before any read.
+a job, cancel takes the guarded store write first, a blank decision fails before any read, and
+finish_interview refuses a run_create run on its unlocked phase pre-check.
 """
 
 from __future__ import annotations
@@ -13,10 +14,10 @@ from typing import Any, cast
 
 import pytest
 
-from bureau.exceptions import InvalidRequestError, NotFoundError
+from bureau.exceptions import InvalidRequestError, NotFoundError, WrongPhaseError
 from bureau.models import Checkpoint, CheckpointKind, CheckpointOption, Command, Run
 from bureau.repositories.protocols import Store
-from bureau.services import control_plane
+from bureau.services import control_plane, interviews
 
 NOW = datetime(2026, 12, 7, tzinfo=UTC)
 
@@ -244,3 +245,15 @@ def test_cancel_after_the_run_left_intake_falls_through_to_the_worker_path() -> 
     control_plane.update_run(_store(stub), run_slug="20261207-stub", action="cancel", source="mcp")
     [call] = stub.named("append_command")
     assert (call["kind"], call["enqueue"]) == ("cancel", True)
+
+
+# --- finish_interview phase pre-check ----------------------------------------------------------
+
+
+def test_finish_interview_on_a_run_create_run_is_wrong_phase_before_any_other_read() -> None:
+    # run_create leaves an all-direct run in "queued" with no interview. The unlocked pre-check
+    # refuses it; the stub has no decision or artifact reads, so a missing check fails loudly.
+    stub = _RecordingStore(run=_run("queued", status="queued"))
+    with pytest.raises(WrongPhaseError):
+        interviews.finish_interview(_store(stub), run_slug="20261207-stub")
+    assert [call for call, _ in stub.calls] == ["get_run_by_slug"]

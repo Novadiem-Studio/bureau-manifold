@@ -232,7 +232,10 @@ def test_answer_and_finish_refuse_the_wrong_phase(store: PostgresStore) -> None:
     )
     with pytest.raises(WrongPhaseError):
         _answer_all(store, direct.slug)
+    with pytest.raises(WrongPhaseError):
+        interviews.finish_interview(store, run_slug=direct.slug)
     assert store.list_run_decisions(direct.id) == []
+    assert store.get_artifact(direct.id, kind="spec", name="spec.md") is None
     assert [c.kind for c in store.list_commands(direct.id)] == ["dispatch"]
 
 

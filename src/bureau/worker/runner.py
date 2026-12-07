@@ -164,6 +164,13 @@ class StepWorker:
                     self._store.complete_job(
                         leased.job_id, worker_id=self._worker_id, requeue_unprocessed=False
                     )
+                    # Approval may have committed while this stray job was leased: its enqueue
+                    # was then a no-op on the partial unique index, leaving the approved run with
+                    # no job. Re-read after completing and enqueue if intake is over; the same
+                    # index makes this a no-op when approval's job already exists.
+                    fresh = self._store.get_run_by_id(leased.run_id)
+                    if fresh is not None and fresh.phase not in INTAKE_PHASES:
+                        self._store.enqueue_job(leased.run_id)
                     return True
 
                 project = self._store.get_project_by_slug(run.project_slug)

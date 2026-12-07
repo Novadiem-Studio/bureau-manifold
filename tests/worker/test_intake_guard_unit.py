@@ -120,6 +120,9 @@ class _StubStore:
         self.completed: list[dict[str, Any]] = []
         self.jobs = [LeasedJob(5, 7, "worker-stub", NOW, 1)]
         self.forbid_command_reads = False
+        self.reread_run: Run | None = None
+        self.run_reads = 0
+        self.enqueued: list[int] = []
 
     def reap_expired_leases(self) -> int:
         return 0
@@ -128,7 +131,14 @@ class _StubStore:
         return self.jobs.pop() if self.jobs else None
 
     def get_run_by_id(self, run_id: int) -> Run | None:
+        self.run_reads += 1
+        if self.run_reads > 1 and self.reread_run is not None:
+            return self.reread_run
         return self.run
+
+    def enqueue_job(self, run_id: int) -> bool:
+        self.enqueued.append(run_id)
+        return True
 
     def complete_job(self, job_id: int, **kwargs: Any) -> bool:
         self.completed.append({"job_id": job_id, **kwargs})
@@ -175,6 +185,27 @@ def test_intake_job_is_parked_without_requeue_or_drain(phase: str, tmp_path: Pat
     assert stub.completed == [
         {"job_id": 5, "worker_id": "worker-stub", "requeue_unprocessed": False}
     ]
+    assert stub.enqueued == []
+
+
+def test_park_reenqueues_when_approval_landed_during_the_lease(tmp_path: Path) -> None:
+    # Approval committed while the stray job was leased, so its own enqueue was a no-op on the
+    # partial unique index. The park's re-read sees the run out of intake and enqueues it.
+    stub = _StubStore(run=_run("spec_ratification"))
+    stub.reread_run = _run("queued")
+    assert _worker(stub, tmp_path).step_once() is True
+    assert stub.completed == [
+        {"job_id": 5, "worker_id": "worker-stub", "requeue_unprocessed": False}
+    ]
+    assert stub.enqueued == [7]
+
+
+def test_park_does_not_enqueue_while_the_run_is_still_in_intake(tmp_path: Path) -> None:
+    stub = _StubStore(run=_run("spec_ratification"))
+    stub.reread_run = _run("interview")
+    assert _worker(stub, tmp_path).step_once() is True
+    assert stub.run_reads == 2
+    assert stub.enqueued == []
 
 
 def test_task_inputs_strip_and_drop_empty_notes_in_order(tmp_path: Path) -> None:
