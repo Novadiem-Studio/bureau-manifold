@@ -47,6 +47,10 @@ HEADING_LINE = re.compile(r"^ {0,3}#{1,2}(?:\s|$)", re.MULTILINE)
 # A setext underline turns the previous paragraph line into an H1/H2. Rejected wherever it
 # appears, code fences included: the rule must not depend on a fence parser.
 SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$", re.MULTILINE)
+# shortcut: an unclosed ``` or ~~~ fence in a slot value, and headings nested in containers
+# ("- ## X", "> ## X"), are not refused. They only change how spec.md (and the issue body built
+# from the approved brief) renders, never the five-section structure. Upgrade with a separate
+# opener/closer fence scanner if rendering matters, not an odd-count rule (run spec D-24).
 
 
 def _normalize_newlines(value: str) -> str:
