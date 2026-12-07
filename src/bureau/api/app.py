@@ -16,11 +16,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from bureau.api.mcp_server.gate import McpGate, McpRoute
 from bureau.api.mcp_server.server import build_mcp_surface
+from bureau.api.mcp_server.tools import SpecSlot
 from bureau.api.serializers import (
     serialize_artifact,
     serialize_artifact_diff,
     serialize_checkpoint,
     serialize_command,
+    serialize_interview_finish,
+    serialize_interview_start,
+    serialize_interview_state,
     serialize_project,
     serialize_run,
     serialize_run_detail,
@@ -35,8 +39,12 @@ from bureau.exceptions import (
     StorageUnavailableError,
 )
 from bureau.models import ArtifactKind, ProjectGate, RunStatus, RuntimeId, WorkflowId
+from bureau.providers.external_context import (
+    ExternalContextBridge,
+    NullExternalContextBridge,
+)
 from bureau.repositories.protocols import Store
-from bureau.services import control_plane
+from bureau.services import control_plane, interviews
 
 
 class GatePayload(BaseModel):
@@ -73,6 +81,23 @@ class RunCreateBody(BaseModel):
     initial_prompt: str = Field(default="", max_length=20000)
 
 
+class InterviewStartBody(RunCreateBody):
+    """Same fields as `RunCreateBody`; the run starts at the interview step instead."""
+
+
+class SlotAnswerPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    slot: SpecSlot
+    # A cheap character pre-filter; the JSON-escaped byte cap in rules/interview.py decides (D-6).
+    value: str = Field(max_length=8000)
+
+
+class InterviewAnswerBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    answers: list[SlotAnswerPayload] = Field(min_length=1, max_length=5)
+    question: str = Field(default="", max_length=2000)
+
+
 class RunMessageBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message: str = Field(min_length=1, max_length=10000)
@@ -101,8 +126,17 @@ def _http_status_for_error(exc: BureauError) -> int:
     return 500
 
 
-def create_app(store: Store, *, close_store_on_shutdown: bool = False) -> FastAPI:
-    surface = build_mcp_surface(store)
+def create_app(
+    store: Store,
+    *,
+    close_store_on_shutdown: bool = False,
+    external_context: ExternalContextBridge | None = None,
+) -> FastAPI:
+    # No env read here: the production entrypoint builds the bridge (D-18).
+    bridge: ExternalContextBridge = (
+        external_context if external_context is not None else NullExternalContextBridge()
+    )
+    surface = build_mcp_surface(store, external_context=bridge)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -174,6 +208,41 @@ def create_app(store: Store, *, close_store_on_shutdown: bool = False) -> FastAP
             source="web",
         )
         return {"run": serialize_run(run)}
+
+    # The three interview handlers stay sync `def`: FastAPI runs them in its threadpool, which the
+    # bridge's `anyio.run` needs. As `async def` the bridge call would degrade to text=null (D-16).
+    @app.post("/v1/interviews", status_code=201)
+    def post_interview(body: InterviewStartBody) -> dict[str, Any]:
+        started = interviews.start_interview(
+            store,
+            bridge,
+            slug=body.slug,
+            project_slug=body.project_slug,
+            title=body.title,
+            workflow=body.workflow,
+            runtime=body.runtime,
+            full_tilt=body.full_tilt,
+            issue_number=body.issue_number,
+            initial_prompt=body.initial_prompt,
+            source="web",
+        )
+        return serialize_interview_start(started)
+
+    @app.post("/v1/interviews/{run_slug}/answers")
+    def post_interview_answers(run_slug: str, body: InterviewAnswerBody) -> dict[str, Any]:
+        state = interviews.answer_interview(
+            store,
+            run_slug=run_slug,
+            answers=[(a.slot, a.value) for a in body.answers],
+            question=body.question,
+            source="web",
+        )
+        return serialize_interview_state(state)
+
+    @app.post("/v1/interviews/{run_slug}/finish")
+    def post_interview_finish(run_slug: str) -> dict[str, Any]:
+        finished = interviews.finish_interview(store, run_slug=run_slug)
+        return serialize_interview_finish(finished)
 
     @app.get("/v1/runs/{run_slug}")
     def get_run(run_slug: str) -> dict[str, Any]:

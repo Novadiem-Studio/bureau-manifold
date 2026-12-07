@@ -83,6 +83,39 @@ def test_mcp_guide_and_tool_surface_invariants() -> None:
     assert listed_names <= guide_words
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_interview_is_documented_as_optional_with_run_create_the_direct_path() -> None:
+    """AC-13 / S-1: the interview docs are rewritten (not appended to) to say it is optional."""
+    assert len(tools.INSTRUCTIONS) <= 2000
+    assert tools.TOOLS[0].name == "guide_get"
+    for name in ("interview_start", "interview_answer", "interview_finish"):
+        assert name in tools.INSTRUCTIONS
+    assert "optional" in tools.INSTRUCTIONS
+    assert "run_create" in tools.INSTRUCTIONS
+
+    topic = guide.GUIDE_TEXT["interviews"]
+    assert "optional" in topic
+    assert "run_create" in topic
+    assert "interviews" in guide.TOPICS
+
+    spec_text = (REPO_ROOT / "docs" / "spec.md").read_text(encoding="utf-8")
+    fr11 = [line for line in spec_text.splitlines() if line.startswith("- **FR-11 ")]
+    assert len(fr11) == 1
+    assert "optional" in fr11[0]
+    assert "run_create" in fr11[0]
+    assert "Mandatory Written Ratification" not in fr11[0]
+    assert "always parks" not in fr11[0]
+    assert "Build sessions normally begin" not in fr11[0]
+
+    agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    section_4 = agents_text.split("\n## 4.", 1)[1].split("\n## 5.", 1)[0]
+    assert "optional" in section_4
+    assert "run_create" in section_4
+    assert "Mandatory written spec ratification" not in agents_text
+
+
 def _init_bare_repo_with_seed_code(tmp_path: Path) -> Path:
     bare_repo = tmp_path / "origin" / "atlas-service.git"
     bare_repo.parent.mkdir(parents=True)

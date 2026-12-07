@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from bureau.models import (
@@ -11,10 +12,12 @@ from bureau.models import (
     GateRun,
     Project,
     Run,
+    RunDecision,
     SpawnRecord,
     VerdictRecord,
 )
 from bureau.services.control_plane import ArtifactDiff, RunDetail
+from bureau.services.interviews import InterviewFinish, InterviewStart, InterviewState
 
 
 def serialize_project(project: Project) -> dict[str, Any]:
@@ -185,9 +188,40 @@ def serialize_run_detail(detail: RunDetail) -> dict[str, Any]:
         "gate_runs": [serialize_gate_run(g) for g in detail.gate_runs],
         "verdicts": [serialize_verdict(v) for v in detail.verdicts],
         "artifacts": [serialize_artifact(a, include_content=False) for a in detail.artifacts],
-        "decisions": [
-            {"key": d.decision_key, "value": d.decision_value} for d in detail.decisions
-        ],
+        "decisions": serialize_decisions(detail.decisions),
+    }
+
+
+def serialize_decisions(decisions: Sequence[RunDecision]) -> list[dict[str, Any]]:
+    return [{"key": d.decision_key, "value": d.decision_value} for d in decisions]
+
+
+def serialize_interview_state(state: InterviewState) -> dict[str, Any]:
+    return {
+        "run": serialize_run(state.run),
+        "decisions": serialize_decisions(state.decisions),
+        "missing_slots": list(state.missing_slots),
+    }
+
+
+def serialize_interview_start(started: InterviewStart) -> dict[str, Any]:
+    # `text` is untrusted external data for the caller only (D-15); null when unconfigured or the
+    # bridge call failed.
+    context = started.external_context
+    out = serialize_interview_state(started.state)
+    out["external_context"] = {
+        "configured": started.external_context_configured,
+        "text": context.text if context is not None else None,
+        "truncated": context.truncated if context is not None else False,
+    }
+    return out
+
+
+def serialize_interview_finish(finished: InterviewFinish) -> dict[str, Any]:
+    return {
+        "run": serialize_run(finished.run),
+        "spec": serialize_artifact(finished.spec, include_content=True),
+        "checkpoint": serialize_checkpoint(finished.checkpoint),
     }
 
 
