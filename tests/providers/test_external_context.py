@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -46,6 +48,8 @@ def _stub_server(
     *,
     text: str = "ctx from stub",
     mode: str = "ok",
+    entered: threading.Event | None = None,
+    release: threading.Event | None = None,
 ) -> Server[Any]:
     """Build a stub the way `bureau.api.mcp_server.server` builds its low-level server."""
     listing = types.ListToolsResult(
@@ -63,13 +67,16 @@ def _stub_server(
     ) -> types.CallToolResult:
         _ = ctx
         if mode == "is_error":
-            return types.CallToolResult(
-                is_error=True, content=[types.TextContent(text="remote refused")]
-            )
+            return types.CallToolResult(is_error=True, content=[types.TextContent(text=text)])
         if mode == "raise":
             raise RuntimeError("stub handler failure")
         if mode == "slow":
             await anyio.sleep(5)
+        if mode == "hold":
+            assert entered is not None and release is not None
+            entered.set()
+            while not release.is_set():
+                await anyio.sleep(0.01)
         reply = text if params.name == "context_fetch" else "ok"
         return types.CallToolResult(content=[types.TextContent(text=reply)])
 
@@ -346,3 +353,93 @@ def test_sdk_logging_outside_a_bridge_call_is_untouched(
     caplog.set_level(logging.DEBUG)
     logging.getLogger("mcp.client.streamable_http").debug("unrelated mcp call")
     assert "unrelated mcp call" in caplog.text
+
+
+BRIDGE_LOGGER = "bureau.providers.external_context"
+
+
+def _bridge_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == BRIDGE_LOGGER]
+
+
+def _assert_nothing_sensitive_logged(caplog: pytest.LogCaptureFixture, *secrets: str) -> None:
+    for record in caplog.records:
+        rendered = f"{record.getMessage()} {record.args!r} {record.exc_text or ''}"
+        for secret in secrets:
+            assert secret not in rendered
+
+
+def test_failed_call_logs_one_warning_with_the_exception_type_only(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(external_context, "create_mcp_http_client", _RecordingFactory(_fail_500))
+    bridge = McpExternalContextBridge(URL, bearer_token=TOKEN, timeout_seconds=1.0)
+
+    assert bridge.fetch_project_context(**FETCH_ARGS) is None
+
+    records = _bridge_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].exc_info is None
+    message = records[0].getMessage()
+    assert re.fullmatch(r"external context fetch_project_context failed: [A-Za-z_]\w*", message)
+    assert URL not in message
+    _assert_nothing_sensitive_logged(caplog, TOKEN, "boom")
+
+
+def test_timeout_logs_the_timeout_type_name(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    bridge = McpExternalContextBridge(_stub_server(mode="slow"), timeout_seconds=0.2)
+
+    assert (
+        bridge.sync_work_item_status(
+            run_slug="20261207-atlas-export", work_item_ref="ATLAS-12", status="in_review"
+        )
+        is False
+    )
+
+    assert [record.getMessage() for record in _bridge_records(caplog)] == [
+        "external context sync_work_item_status failed: TimeoutError"
+    ]
+
+
+def test_is_error_reply_logs_a_fixed_line_without_the_remote_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    bridge = McpExternalContextBridge(_stub_server(mode="is_error", text=EXTERNAL_CANARY))
+
+    assert bridge.fetch_project_context(**FETCH_ARGS) is None
+
+    assert [record.getMessage() for record in _bridge_records(caplog)] == [
+        "external context fetch_project_context failed: remote returned is_error"
+    ]
+    _assert_nothing_sensitive_logged(caplog, EXTERNAL_CANARY)
+
+
+def test_sdk_logging_on_another_thread_during_a_bridge_call_is_untouched(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    entered = threading.Event()
+    release = threading.Event()
+    bridge = McpExternalContextBridge(
+        _stub_server(mode="hold", text="held reply", entered=entered, release=release),
+        timeout_seconds=5.0,
+    )
+    results: list[ExternalContext | None] = []
+    worker = threading.Thread(
+        target=lambda: results.append(bridge.fetch_project_context(**FETCH_ARGS))
+    )
+    worker.start()
+    try:
+        assert entered.wait(timeout=5.0), "bridge call never reached the stub handler"
+        logging.getLogger("mcp.client.streamable_http").debug("main thread mcp record")
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert results == [ExternalContext(text="held reply", truncated=False)]
+    assert "main thread mcp record" in caplog.text

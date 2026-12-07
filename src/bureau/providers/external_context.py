@@ -43,13 +43,21 @@ from bureau.exceptions import InvalidRequestError
 ENV_URL = "BUREAU_EXTERNAL_CONTEXT_URL"
 ENV_TOKEN = "BUREAU_EXTERNAL_CONTEXT_TOKEN"  # noqa: S105 - an env var name, not a secret
 
-# mcp 2.3.0 logs whole JSON-RPC messages at DEBUG ("SSE message: ...", "Sending client message:
-# ...") and parse-failure tracebacks at ERROR on these loggers, which would put the remote's text
-# in our logs (D-15). The filter drops their records only while a bridge call is in flight in the
-# current context; anyio child tasks inherit the flag, other threads and loops never see it, so
-# unrelated MCP traffic logs as before. Re-check the logger names on any mcp upgrade.
-_SDK_PAYLOAD_LOGGERS = ("mcp.client.streamable_http", "mcp.shared.jsonrpc_dispatcher")
+# What mcp 2.3.0 logs during a bridge call that can carry the remote's text (D-15):
+# - "mcp.client.streamable_http": whole JSON-RPC messages at DEBUG ("SSE message: ..." for each
+#   received SSE event, "Sending client message: ..." for each outgoing one) and parse-failure
+#   tracebacks at ERROR.
+# - "mcp.shared.jsonrpc_dispatcher": handler-failure tracebacks at ERROR.
+# - "client" (mcp.client.session's module logger): callback-failure tracebacks at ERROR and a
+#   notification-validation traceback at WARNING, whose pydantic error quotes the input.
+# The bridge never uses the legacy SSE transport (mcp.client.sse), so that logger is not listed.
+# The filter drops these records only while a bridge call is in flight in the current context;
+# anyio child tasks inherit the flag, other threads and loops never see it, so unrelated MCP
+# traffic logs as before. The bridge's own failure line goes to `_log`, which is not filtered.
+# Re-check the logger names on any mcp upgrade.
+_SDK_PAYLOAD_LOGGERS = ("mcp.client.streamable_http", "mcp.shared.jsonrpc_dispatcher", "client")
 _in_bridge_call: ContextVar[bool] = ContextVar("bureau_external_context_call", default=False)
+_log = logging.getLogger("bureau.providers.external_context")
 
 
 class _BridgeCallLogFilter(logging.Filter):
@@ -206,16 +214,21 @@ class McpExternalContextBridge:
             async with Client(target) as client:
                 return await client.call_tool(tool, arguments)
 
-    def _call_sync(self, tool: str, arguments: dict[str, Any]) -> types.CallToolResult | None:
+    def _call_sync(
+        self, operation: str, tool: str, arguments: dict[str, Any]
+    ) -> types.CallToolResult | None:
         # Catch `Exception`, not a narrower type: an HTTP 500 surfaces out of the SDK's task
         # group as an `ExceptionGroup`, a running loop gives `RuntimeError`, a timeout gives
-        # `TimeoutError`. All of them must degrade, never fail intake. Nothing is logged, so
-        # neither the token nor the remote's text can leak through an error path.
+        # `TimeoutError`. All of them must degrade, never fail intake. The one warning names the
+        # operation (a fixed method name) and the exception's type only: never its message, the
+        # URL, the token or the remote's text, any of which the message could carry.
         try:
             result = anyio.run(self._call, tool, arguments)
-        except Exception:
+        except Exception as exc:
+            _log.warning("external context %s failed: %s", operation, type(exc).__name__)
             return None
         if result.is_error:
+            _log.warning("external context %s failed: remote returned is_error", operation)
             return None
         return result
 
@@ -228,6 +241,7 @@ class McpExternalContextBridge:
         brief: str,
     ) -> ExternalContext | None:
         result = self._call_sync(
+            "fetch_project_context",
             self._fetch_tool,
             {
                 "project_slug": project_slug,
@@ -251,6 +265,7 @@ class McpExternalContextBridge:
         artifact_patched: str,
     ) -> bool:
         result = self._call_sync(
+            "publish_promoted_lesson",
             self._lesson_tool,
             {
                 "run_slug": run_slug,
@@ -268,6 +283,7 @@ class McpExternalContextBridge:
         status: str,
     ) -> bool:
         result = self._call_sync(
+            "sync_work_item_status",
             self._work_item_tool,
             {"run_slug": run_slug, "work_item_ref": work_item_ref, "status": status},
         )
