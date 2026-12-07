@@ -185,6 +185,9 @@ def serialize_run_detail(detail: RunDetail) -> dict[str, Any]:
         "gate_runs": [serialize_gate_run(g) for g in detail.gate_runs],
         "verdicts": [serialize_verdict(v) for v in detail.verdicts],
         "artifacts": [serialize_artifact(a, include_content=False) for a in detail.artifacts],
+        "decisions": [
+            {"key": d.decision_key, "value": d.decision_value} for d in detail.decisions
+        ],
     }
 
 
