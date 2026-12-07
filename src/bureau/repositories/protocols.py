@@ -5,7 +5,8 @@ Only `src/bureau/repositories/` imports `psycopg` or writes SQL; higher layers d
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Literal, Protocol
 
 from bureau.models import (
@@ -26,6 +27,7 @@ from bureau.models import (
     ReviewMode,
     RoutingPolicySnapshot,
     Run,
+    RunDecision,
     RunStatus,
     RuntimeId,
     SpawnRecord,
@@ -77,6 +79,51 @@ class Store(Protocol):
         actor: str = "operator",
         enqueue: bool = True,
     ) -> Run: ...
+
+    def create_interview_run(
+        self,
+        *,
+        slug: str,
+        project_id: int,
+        title: str,
+        workflow: WorkflowId,
+        runtime: RuntimeId = "claude",
+        full_tilt: bool = False,
+        issue_number: int | None = None,
+        initial_prompt: str = "",
+        source: CommandSource = "mcp",
+        actor: str = "operator",
+    ) -> Run:
+        """Insert an `awaiting_human/interview` run and its dispatch command; never enqueues."""
+        ...
+
+    def upsert_run_decisions(
+        self,
+        run_id: int,
+        *,
+        decisions: Mapping[str, str],
+        turn_text: str,
+        source: CommandSource,
+        actor: str,
+        require_run_phase: str,
+    ) -> list[RunDecision]:
+        """Upsert slots plus one `interview_turn` command under the run lock; returns every
+        decision the run now holds, ordered by id. `WrongPhaseError` writes nothing."""
+        ...
+
+    def list_run_decisions(self, run_id: int) -> list[RunDecision]: ...
+
+    def cancel_intake_run(
+        self,
+        run_id: int,
+        *,
+        intake_phases: AbstractSet[str],
+        source: CommandSource,
+        actor: str,
+    ) -> Run | None:
+        """Cancel a run still in an intake phase (one transaction, run lock first); `None`
+        and no write when the run's phase is outside `intake_phases`. Never enqueues."""
+        ...
 
     def get_run_by_slug(self, slug: str) -> Run | None: ...
 
@@ -132,7 +179,9 @@ class Store(Protocol):
 
     def release_job_lease(self, job_id: int, *, worker_id: str) -> bool: ...
 
-    def complete_job(self, job_id: int, *, worker_id: str) -> bool: ...
+    def complete_job(
+        self, job_id: int, *, worker_id: str, requeue_unprocessed: bool = True
+    ) -> bool: ...
 
     def fail_job(self, job_id: int, error_message: str, *, worker_id: str) -> bool: ...
 
@@ -202,7 +251,25 @@ class Store(Protocol):
         artifact_version_id: int | None = None,
     ) -> Checkpoint: ...
 
+    def open_ratification_checkpoint(
+        self,
+        run_id: int,
+        *,
+        artifact_kind: ArtifactKind,
+        artifact_name: str,
+        content_text: str,
+        checkpoint_kind: CheckpointKind,
+        question: str,
+        options: Sequence[CheckpointOption],
+        require_run_phase: str,
+        set_run_phase: str,
+    ) -> tuple[ArtifactVersion, Checkpoint]:
+        """Save the artifact, open a checkpoint bound to it and move the run phase, atomically."""
+        ...
+
     def list_checkpoints(self, run_id: int, *, open_only: bool = False) -> list[Checkpoint]: ...
+
+    def get_checkpoint(self, checkpoint_id: int) -> Checkpoint | None: ...
 
     def decide_checkpoint(
         self,
@@ -212,7 +279,13 @@ class Store(Protocol):
         source: DecidedSource,
         actor: str = "operator",
         enqueue: bool = True,
-    ) -> tuple[Checkpoint, bool]: ...
+        require_run_phase: str | None = None,
+        set_run_status: RunStatus | None = None,
+        set_run_phase: str | None = None,
+    ) -> tuple[Checkpoint, bool]:
+        """Locks the run row, then the checkpoint. A non-open checkpoint returns `(cp, False)`
+        and writes nothing; otherwise a phase mismatch raises `WrongPhaseError`."""
+        ...
 
     # Gate runs & Verdicts
     def record_gate_run(

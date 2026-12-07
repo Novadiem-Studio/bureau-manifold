@@ -38,6 +38,7 @@ CommandKind = Literal[
     "pause",
     "resume",
     "cancel",
+    "interview_turn",
 ]
 
 SpawnStatus = Literal["started", "complete", "failed", "timed_out", "terminated"]
@@ -134,6 +135,15 @@ class Command:
     actor: str
     body_text: str
     processed_at: datetime | None
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class RunDecision:
+    id: int
+    run_id: int
+    decision_key: str
+    decision_value: str
     created_at: datetime
 
 
