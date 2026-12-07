@@ -15,6 +15,9 @@ node_modules/
 .next/
 out/
 
+# Bureau runtime & local campaign scratch
+.bureau/
+
 # Local env & OS
 .env
 .env.*

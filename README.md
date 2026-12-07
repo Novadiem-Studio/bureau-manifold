@@ -19,6 +19,8 @@ This is Novadiem Studio's engineering control plane, published for inspection wh
 ## Layout
 
 - `docs/spec.md` — full system specification and Milestone 1-4 acceptance criteria (`AC-1..AC-14`).
+- `docs/build-plan/INDEX.md` — Milestone 2-4 run-series index, supervisor charter, and per-run cards (`2a..4b`).
+- `docs/plans/todo/` — scoped `execute-plan` documents (`02..08`) for Milestones 2-4.
 - `migrations/` — numbered forward-only SQL migrations (`0001_initial.sql`, ...).
 - `ops/migrate.py` — checksum-verified, advisory-locked migration runner (runs as a non-superuser owner role).
 - `src/bureau/rules/` — pure domain functions (workflow transitions, tier routing, risk surfaces, SHA pairing).
