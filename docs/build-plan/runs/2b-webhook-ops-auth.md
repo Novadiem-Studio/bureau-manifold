@@ -1,7 +1,7 @@
 # Run 2b — Idempotent chat webhook bridge, `health_probes` + host telemetry API, and `pyjwt` OAuth gate
 
 Phase: Milestone 2 — Intake, External Bridge, Web Console & Ops
-Status: pending
+Status: next — unblocked (2a merged `926b9bb`)
 Size: M (3 chunks)
 Depends on: 2a
 Workflow & Plan: `execute-plan` on `docs/plans/todo/03-webhook-ops-and-auth.md`
