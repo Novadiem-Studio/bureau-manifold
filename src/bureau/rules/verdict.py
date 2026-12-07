@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import Literal
 
@@ -10,6 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from bureau.exceptions import PacketIntegrityError
 from bureau.models import FindingDomain, FindingInput, FindingSeverity, VerdictDecision
+
+_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
 
 
 class FindingPayload(BaseModel):
@@ -42,6 +45,61 @@ class ColdVerdictPayload(BaseModel):
     findings: list[FindingPayload] = Field(default_factory=list)
 
 
+COLD_VERDICT_JSON_SCHEMA: str = json.dumps(
+    {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["decision", "diff_sha", "artifacts_read", "findings"],
+        "properties": {
+            "decision": {
+                "type": "string",
+                "enum": ["APPROVED", "APPROVED_WITH_WARNINGS", "BLOCKED"],
+            },
+            "diff_sha": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "artifacts_read": {
+                "type": "object",
+                "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "code",
+                        "severity",
+                        "root_domain",
+                        "anchor_path",
+                        "anchor_quote",
+                        "summary",
+                    ],
+                    "properties": {
+                        "code": {
+                            "type": "string",
+                            "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+                        },
+                        "severity": {"type": "string", "enum": ["blocker", "warning"]},
+                        "root_domain": {
+                            "type": "string",
+                            "enum": ["requirements", "architecture", "prompts", "code"],
+                        },
+                        "anchor_path": {"type": "string", "minLength": 1},
+                        "anchor_quote": {"type": "string"},
+                        "summary": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+        },
+    },
+    separators=(",", ":"),
+)
+
+
+def _strip_optional_json_fence(raw_text: str) -> str:
+    match = _FENCE_RE.match(raw_text)
+    return match.group(1) if match is not None else raw_text
+
+
 def parse_and_verify_cold_verdict(
     raw_json: str,
     *,
@@ -49,8 +107,9 @@ def parse_and_verify_cold_verdict(
     expected_diff_sha: str,
 ) -> tuple[VerdictDecision, tuple[FindingInput, ...]]:
     """Validate cold Challenger JSON output and enforce two-way SHA-256 manifest coverage."""
+    cleaned = _strip_optional_json_fence(raw_json)
     try:
-        decoded = json.loads(raw_json)
+        decoded = json.loads(cleaned)
     except ValueError as exc:
         raise PacketIntegrityError("cold verdict is not valid JSON") from exc
 
@@ -76,6 +135,12 @@ def parse_and_verify_cold_verdict(
     for rel_path, expected_sha in expected_manifest.items():
         if payload.artifacts_read[rel_path] != expected_sha:
             raise PacketIntegrityError(f"cold verdict sha256 mismatch on {rel_path}")
+
+    seen_codes: set[str] = set()
+    for f in payload.findings:
+        if f.code in seen_codes:
+            raise PacketIntegrityError(f"duplicate finding code in cold verdict: {f.code}")
+        seen_codes.add(f.code)
 
     has_blocker = any(f.severity == "blocker" for f in payload.findings)
     if has_blocker:

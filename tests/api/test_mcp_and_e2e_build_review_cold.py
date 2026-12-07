@@ -343,7 +343,7 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
                 merge_method="squash",
             )
 
-        # 6. Read open checkpoint & approve via bare-root POST /
+        # 6. Read open checkpoint, test 'hold' -> 'approve' wake-up, & approve via bare-root POST /
         cp_list = _mcp_call(
             client,
             "tools/call",
@@ -352,6 +352,15 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
         assert len(cp_list) == 1
         cp_id = cp_list[0]["id"]
         assert cp_list[0]["kind"] == "external_action"
+
+        # Verify sibling worktree creation succeeds while Run 1 has local commits ahead of origin
+        sibling_wt = git_manager.create_worktree(
+            github_repo=github_repo,
+            base_branch="main",
+            run_slug="20261206-sibling-check",
+            issue_number=99,
+        )
+        git_manager.remove_worktree(github_repo=github_repo, worktree_path=sibling_wt.worktree_path)
 
         # Invalid option typo ('approved' vs 'approve') is refused without closing checkpoint
         bad_decide = _mcp_call(
@@ -365,12 +374,34 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
         assert bad_decide["isError"] is True
         assert bad_decide["structuredContent"] == {"error": "invalid_request"}
 
+        # First choose 'hold': parks run in held_before_merge and opens a fresh merge checkpoint
+        hold_res = _mcp_call(
+            client,
+            "tools/call",
+            {
+                "name": "checkpoint_decide",
+                "arguments": {"checkpoint_id": cp_id, "decision": "hold"},
+            },
+        )["result"]["structuredContent"]
+        assert hold_res["applied"] is True
+        assert worker.step_once() is True
+
+        cp_after_hold = _mcp_call(
+            client,
+            "tools/call",
+            {"name": "checkpoint_list", "arguments": {"run_slug": "20261206-add-multiply"}},
+        )["result"]["structuredContent"]["checkpoints"]
+        assert len(cp_after_hold) == 1
+        cp2_id = cp_after_hold[0]["id"]
+        assert cp2_id != cp_id
+
+        # Now approve the held run's open checkpoint: wakes held_before_merge and merges cleanly
         decide_1 = _mcp_call(
             client,
             "tools/call",
             {
                 "name": "checkpoint_decide",
-                "arguments": {"checkpoint_id": cp_id, "decision": "approve"},
+                "arguments": {"checkpoint_id": cp2_id, "decision": "approve"},
             },
         )["result"]["structuredContent"]
         assert decide_1["applied"] is True
@@ -381,7 +412,7 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
             "tools/call",
             {
                 "name": "checkpoint_decide",
-                "arguments": {"checkpoint_id": cp_id, "decision": "approve"},
+                "arguments": {"checkpoint_id": cp2_id, "decision": "approve"},
             },
         )["result"]["structuredContent"]
         assert decide_2["applied"] is False

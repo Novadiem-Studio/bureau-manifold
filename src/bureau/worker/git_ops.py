@@ -103,14 +103,28 @@ class GitWorktreeManager:
         return f"https://github.com/{github_repo}.git"
 
     def ensure_mirror(self, github_repo: str) -> Path:
+        """Maintain a bare cache repo mapping remote branches to `refs/remotes/origin/*`.
+
+        Using `--bare` with `refs/remotes/origin/*` rather than `--mirror` (`+refs/*:refs/*`)
+        ensures `git fetch --prune origin` never tries to overwrite local `refs/heads/feat/*`
+        branches checked out in sibling worktrees.
+        """
         safe_name = github_repo.replace("/", "__") + ".git"
         mirror_path = self._mirrors_root / safe_name
         remote_url = self.resolve_remote_url(github_repo)
         if not mirror_path.exists():
-            _git(["clone", "--mirror", remote_url, str(mirror_path)])
+            _git(["clone", "--bare", remote_url, str(mirror_path)])
+            _git(
+                ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+                cwd=mirror_path,
+            )
         else:
             _git(["remote", "set-url", "origin", remote_url], cwd=mirror_path)
-            _git(["fetch", "--prune", "origin"], cwd=mirror_path)
+            _git(
+                ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+                cwd=mirror_path,
+            )
+        _git(["fetch", "--prune", "origin"], cwd=mirror_path)
         return mirror_path
 
     def create_worktree(
@@ -128,7 +142,9 @@ class GitWorktreeManager:
             shutil.rmtree(worktree_path)
             _git(["worktree", "prune"], cwd=mirror_path)
 
-        base_sha = _git(["rev-parse", f"refs/heads/{base_branch}"], cwd=mirror_path).strip()
+        base_sha = _git(
+            ["rev-parse", f"refs/remotes/origin/{base_branch}"], cwd=mirror_path
+        ).strip()
         _git(["worktree", "add", "-B", branch, str(worktree_path), base_sha], cwd=mirror_path)
         _git(["config", "user.name", "Bureau Worker"], cwd=worktree_path)
         _git(["config", "user.email", "worker@bureau.invalid"], cwd=worktree_path)
@@ -152,6 +168,10 @@ class GitWorktreeManager:
     def is_worktree_clean(self, worktree_path: Path) -> bool:
         out = _git(["status", "--porcelain"], cwd=worktree_path)
         return out.strip() == ""
+
+    def has_tracked_modifications(self, worktree_path: Path) -> bool:
+        out = _git(["status", "--porcelain", "--untracked-files=no"], cwd=worktree_path)
+        return out.strip() != ""
 
     def capture_diff(self, worktree_path: Path, *, base_sha: str) -> DiffSnapshot:
         head_sha = self.read_head_sha(worktree_path)

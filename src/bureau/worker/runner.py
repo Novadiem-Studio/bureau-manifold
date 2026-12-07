@@ -199,6 +199,7 @@ class StepWorker:
                 raise
             except BaseException:
                 self._store.terminate_open_spawns(leased.run_id)
+                self._store.release_job_lease(leased.job_id, worker_id=self._worker_id)
                 raise
 
     def _apply_inbox_commands(self, run: Run) -> Run:
@@ -237,8 +238,17 @@ class StepWorker:
                 current = self._store.update_run_state(
                     current.id, workflow=cast(WorkflowId, target_wf)
                 )
-            elif cmd.kind == "checkpoint_decide" and current.status == "awaiting_human":
-                current = self._store.update_run_state(current.id, status="running")
+            elif cmd.kind == "checkpoint_decide" and (
+                current.status == "awaiting_human" or current.phase == "held_before_merge"
+            ):
+                next_phase = (
+                    "awaiting_merge_approval"
+                    if current.phase == "held_before_merge"
+                    else current.phase
+                )
+                current = self._store.update_run_state(
+                    current.id, status="running", phase=next_phase
+                )
 
         self._store.mark_commands_processed(processed_ids)
         return current
@@ -293,24 +303,33 @@ class StepWorker:
             heartbeat.assert_active()
             current = self._setup_delivery(current, project)
 
+        skip_coder_once = (
+            current.phase in ("local_gates", "cold_review")
+            and current.head_sha is not None
+            and current.head_sha != current.base_sha
+        )
+
         while True:
             heartbeat.assert_active()
-            current, dirty_error = self._run_coder_pass(
-                current, project, bounce_no=bounce_no, feedback_notes=feedback_notes
-            )
-            if dirty_error:
-                bounce_no += 1
-                if bounce_no > max_bounces:
-                    self._park_for_human_escalation(
-                        current,
-                        question=(
-                            f"Coder left uncommitted files after {bounce_no} attempt(s)."
-                            " Retry or cancel?"
-                        ),
-                    )
-                    return
-                feedback_notes = f"Fix uncommitted working-tree state:\n{dirty_error}"
-                continue
+            if skip_coder_once:
+                skip_coder_once = False
+            else:
+                current, dirty_error = self._run_coder_pass(
+                    current, project, bounce_no=bounce_no, feedback_notes=feedback_notes
+                )
+                if dirty_error:
+                    bounce_no += 1
+                    if bounce_no > max_bounces:
+                        self._park_for_human_escalation(
+                            current,
+                            question=(
+                                f"Coder left uncommitted files after {bounce_no} attempt(s)."
+                                " Retry or cancel?"
+                            ),
+                        )
+                        return
+                    feedback_notes = f"Fix uncommitted working-tree state:\n{dirty_error}"
+                    continue
 
             heartbeat.assert_active()
             gates_ok, gate_summary = self._run_local_gates(current, project)
@@ -683,8 +702,8 @@ class StepWorker:
             )
 
         if run.worktree_path is not None and Path(run.worktree_path).exists():
-            if not self._git.is_worktree_clean(Path(run.worktree_path)):
-                raise InvalidRequestError("worktree has uncommitted changes before merge")
+            if self._git.has_tracked_modifications(Path(run.worktree_path)):
+                raise InvalidRequestError("worktree has uncommitted tracked changes before merge")
             live_head = self._git.read_head_sha(Path(run.worktree_path))
             if live_head != run.head_sha:
                 raise InvalidRequestError(

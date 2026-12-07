@@ -28,7 +28,20 @@ from bureau.exceptions import InvalidRequestError
 from bureau.models import TokenUsage
 from bureau.providers.base import ProviderResult, SpawnSpec
 
-STRIPPED_SUBSCRIPTION_VARS = frozenset({"ANTHROPIC_API_KEY"})
+ALLOWED_CLAUDE_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "USER",
+        "LOGNAME",
+        "XDG_CONFIG_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    }
+)
 
 
 def _read_secret_file_0600(path: Path) -> str:
@@ -62,9 +75,10 @@ def build_claude_env(
     isolated: bool,
     oauth_token_file: Path | None = None,
 ) -> dict[str, str]:
-    """Build sanitized child environment for `claude` CLI execution."""
+    """Build allowlisted child environment so worker DB/GitHub/API secrets never leak."""
     source = os.environ if base_env is None else base_env
-    env = {k: v for k, v in source.items() if k not in STRIPPED_SUBSCRIPTION_VARS}
+    env = {k: v for k, v in source.items() if k in ALLOWED_CLAUDE_ENV_KEYS}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     if isolated:
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     if oauth_token_file is not None:
@@ -82,6 +96,8 @@ def build_claude_argv(claude_bin: str, spec: SpawnSpec) -> list[str]:
         spec.actual_model,
         "--no-session-persistence",
     ]
+    if spec.json_schema is not None:
+        argv.extend(["--json-schema", spec.json_schema])
     if spec.isolated:
         argv.extend(
             [

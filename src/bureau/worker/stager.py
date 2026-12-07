@@ -30,7 +30,7 @@ from typing import Literal
 from bureau.exceptions import PacketIntegrityError
 from bureau.models import FindingInput, VerdictDecision
 from bureau.providers.base import CompletedSpawn, GuaranteedSpawnRunner, SpawnSpec
-from bureau.rules.verdict import parse_and_verify_cold_verdict
+from bureau.rules.verdict import COLD_VERDICT_JSON_SCHEMA, parse_and_verify_cold_verdict
 
 FORBIDDEN_PACKET_NAMES = frozenset(
     {"log.md", "delegate-state.json", "state.json", "artifacts.sha256"}
@@ -214,19 +214,25 @@ def cleanup_staged_packet(packet_dir: Path) -> None:
 
 def build_cold_review_prompt(packet: StagedPacket) -> str:
     """List staged filenames without embedding SHA-256 digests so the reviewer must read disk."""
-    files_list = "\n".join(
-        f"- {name}" for name in (*sorted(packet.manifest.keys()), "artifacts.sha256")
-    )
+    target_files = sorted(packet.manifest.keys())
+    files_list = "\n".join(f"- {name}" for name in target_files)
     return (
         "You are The Challenger running a clean-room cold diff review.\n"
-        "Read `artifacts.sha256` and every declared file in the current directory, then return "
-        "ONLY valid JSON matching:\n"
-        '{"decision": "APPROVED" | "APPROVED_WITH_WARNINGS" | "BLOCKED", '
-        '"diff_sha": "<64-hex>", "artifacts_read": {"<filename>": "<64-hex>"}, '
-        '"findings": [{"code": "...", "severity": "blocker" | "warning", '
-        '"root_domain": "code", "anchor_path": "...", "anchor_quote": "...", '
-        '"summary": "..."}]}\n\n'
-        f"Staged files in working directory:\n{files_list}\n"
+        "Read `artifacts.sha256` and every target file listed below in the current directory.\n"
+        "Return ONLY a single JSON object (no prose) satisfying ALL of these rules:\n"
+        "1. `diff_sha`: exact 64-char lowercase hex SHA-256 of `diff.patch` from "
+        "`artifacts.sha256`.\n"
+        "2. `artifacts_read`: object mapping ONLY the target files listed below (do NOT include "
+        "`artifacts.sha256` as a key) to their 64-char lowercase hex SHA-256 from "
+        "`artifacts.sha256`.\n"
+        "3. `findings`: array of objects, each with unique `code` matching "
+        "`^[a-z0-9][a-z0-9_-]{0,62}$`, `severity` in `\"blocker\" | \"warning\"`, `root_domain` in "
+        "`\"requirements\" | \"architecture\" | \"prompts\" | \"code\"`, non-empty `anchor_path`, "
+        "`anchor_quote`, and non-empty `summary`.\n"
+        "4. `decision`: MUST be `\"BLOCKED\"` if any finding has `severity == \"blocker\"`, else "
+        "`\"APPROVED_WITH_WARNINGS\"` if `findings` is non-empty, else `\"APPROVED\"` when "
+        "`findings` is empty.\n\n"
+        f"Target files to review and include in `artifacts_read`:\n{files_list}\n"
     )
 
 
@@ -259,6 +265,7 @@ def run_cold_diff_review(
                 cwd=packet.packet_dir,
                 isolated=True,
                 read_only=True,
+                json_schema=COLD_VERDICT_JSON_SCHEMA,
             )
         )
         verify_staged_packet_unchanged(packet)

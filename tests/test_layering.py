@@ -100,4 +100,8 @@ def test_rules_package_is_pure() -> None:
                 and node.module.startswith(outer_prefixes)
             ):
                 violations.append(f"{rel}: imports outer layer {node.module}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith(outer_prefixes):
+                        violations.append(f"{rel}: imports outer layer {alias.name}")
     assert violations == []

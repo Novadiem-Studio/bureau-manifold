@@ -10,6 +10,7 @@ Verifies against live `pg_catalog` and `ops.migrate`:
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 
 import psycopg
@@ -56,6 +57,12 @@ def test_bureau_schema_has_zero_functions_triggers_or_views(
             """
         ).fetchall()
         assert views == []
+
+    # Static check: migrations/*.sql must never contain procedural DO blocks
+    do_block_re = re.compile(r"(^|;)\s*do\s+(\$|language\b)", re.IGNORECASE | re.MULTILINE)
+    for sql_file in sorted(migrate.MIGRATIONS_DIR.glob("*.sql")):
+        text = sql_file.read_text(encoding="utf-8")
+        assert do_block_re.search(text) is None, f"{sql_file.name} contains a forbidden DO block"
 
 
 def test_identity_primary_keys_and_no_searchable_jsonb(

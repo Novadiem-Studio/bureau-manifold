@@ -64,6 +64,7 @@ class SpawnSpec:
     cwd: Path
     isolated: bool = False
     read_only: bool = False
+    json_schema: str | None = None
     timeout_seconds: float = 600.0
     override_reason: str | None = None
     is_rework: bool = False

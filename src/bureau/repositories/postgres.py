@@ -580,6 +580,21 @@ class PostgresStore:
             ).fetchone()
             return row is not None
 
+    def release_job_lease(self, job_id: int, *, worker_id: str) -> bool:
+        with self._tx() as conn:
+            row = conn.execute(
+                """
+                update bureau.worker_jobs
+                   set status = 'pending',
+                       leased_by = null,
+                       lease_expires_at = null
+                 where id = %s and status = 'leased' and leased_by = %s
+                returning id
+                """,
+                (job_id, worker_id),
+            ).fetchone()
+            return row is not None
+
     def complete_job(self, job_id: int, *, worker_id: str) -> bool:
         with self._tx() as conn:
             row = conn.execute(

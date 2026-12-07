@@ -271,6 +271,55 @@ def test_stager_rejects_one_byte_post_stage_mutation_and_verifies_valid_packet(
             expected_diff_sha=sha_d,
         )
 
+    # Markdown-fenced JSON is parsed cleanly, while duplicate finding codes fail closed
+    fenced_ok = (
+        "```json\n"
+        + json.dumps(
+            {
+                "decision": "APPROVED",
+                "diff_sha": sha_d,
+                "artifacts_read": {"diff.patch": sha_d},
+                "findings": [],
+            }
+        )
+        + "\n```"
+    )
+    dec, fnds = parse_and_verify_cold_verdict(
+        fenced_ok, expected_manifest={"diff.patch": sha_d}, expected_diff_sha=sha_d
+    )
+    assert dec == "APPROVED" and fnds == ()
+
+    with pytest.raises(PacketIntegrityError, match="duplicate finding code"):
+        parse_and_verify_cold_verdict(
+            json.dumps(
+                {
+                    "decision": "BLOCKED",
+                    "diff_sha": sha_d,
+                    "artifacts_read": {"diff.patch": sha_d},
+                    "findings": [
+                        {
+                            "code": "dup-1",
+                            "severity": "blocker",
+                            "root_domain": "code",
+                            "anchor_path": "a.py",
+                            "anchor_quote": "",
+                            "summary": "first",
+                        },
+                        {
+                            "code": "dup-1",
+                            "severity": "warning",
+                            "root_domain": "code",
+                            "anchor_path": "b.py",
+                            "anchor_quote": "",
+                            "summary": "second",
+                        },
+                    ],
+                }
+            ),
+            expected_manifest={"diff.patch": sha_d},
+            expected_diff_sha=sha_d,
+        )
+
 
 def test_claude_cli_env_strips_api_key_disables_auto_memory_and_checks_token_mode(
     tmp_path: Path,
@@ -288,11 +337,20 @@ def test_claude_cli_env_strips_api_key_disables_auto_memory_and_checks_token_mod
 
     os.chmod(token_file, 0o600)
     env = build_claude_env(
-        {"ANTHROPIC_API_KEY": "sk-ant-should-strip", "PATH": "/usr/bin"},
+        {
+            "ANTHROPIC_API_KEY": "sk-ant-should-strip",
+            "DATABASE_URL": "postgresql://secret",
+            "GH_TOKEN": "ghp_secret",
+            "BUREAU_INTERNAL": "secret",
+            "PATH": "/usr/bin",
+        },
         isolated=True,
         oauth_token_file=token_file,
     )
     assert "ANTHROPIC_API_KEY" not in env
+    assert "DATABASE_URL" not in env
+    assert "GH_TOKEN" not in env
+    assert "BUREAU_INTERNAL" not in env
     assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "tok_test_123"
 
