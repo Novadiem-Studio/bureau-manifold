@@ -1,4 +1,4 @@
-"""Worker intake park guard and brief / cold `task.md` composition (D-13, D-14; AC-6, AC-7; S-1).
+"""Worker intake park guard and brief / cold `task.md` composition (AC-6, AC-7; S-1).
 
 Live Postgres plus a local bare Git origin. The coder stub records its prompt and fails, so each
 flow stops right after the brief is handed over.

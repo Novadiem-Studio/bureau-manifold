@@ -1,4 +1,4 @@
-"""Warm-only ExternalContextBridge seam tests (D-15, D-16, R-9, AC-9 bridge half).
+"""Warm-only ExternalContextBridge seam tests (R-9, AC-9 bridge half).
 
 Every case runs against an in-process low-level `mcp` `Server` stub or an `httpx2.MockTransport`
 behind a monkeypatched `create_mcp_http_client`. No socket, no real host.

@@ -1,4 +1,4 @@
-"""Optional spec intake interview services (FR-11; run spec D-2..D-15, D-23; S-1).
+"""Optional spec intake interview services (FR-11; plan S-1).
 
 Shared by the REST `/v1/interviews/*` routes and the bare-root MCP `interview_*` tools.
 `control_plane.create_run` stays the direct path; only runs started here park at a `grill`
@@ -59,7 +59,7 @@ class InterviewState:
 class InterviewStart:
     state: InterviewState
     external_context_configured: bool
-    # Untrusted text for the caller only; never written to any table (D-15).
+    # Untrusted text for the caller only; never written to any table.
     external_context: ExternalContext | None
 
 
@@ -214,7 +214,7 @@ def ratify_spec(
     """Decide a `grill` checkpoint: approve enqueues the build, revise reopens the interview."""
     transition = grill_transition(decision)
     # Store the normalised key, never the caller's raw text: the worker's spec lookup is an
-    # exact match on "approve" (D-9, D-14).
+    # exact match on "approve".
     return store.decide_checkpoint(
         checkpoint.id,
         decision_text=transition.decision,

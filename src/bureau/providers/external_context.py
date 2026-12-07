@@ -1,4 +1,4 @@
-"""Optional, warm-only external context bridge (FR-12, D-15, D-16, R-9, R-10).
+"""Optional, warm-only external context bridge (FR-12, R-9, R-10).
 
 Talks to an external MCP server (a Recallatron- or Current-style memory/work-tracking module)
 for three warm calls: fetch project context at interview start, publish a promoted lesson, and
@@ -9,7 +9,7 @@ Hard rules:
   `BUREAU_EXTERNAL_CONTEXT_URL` is unset, and that is the only environment read for the bridge.
 - Never blocks or fails intake: every failure, timeout, or `isError` reply degrades to
   `None` / `False`.
-- Returned text is handed back to the caller and written nowhere (D-15).
+- Returned text is handed back to the caller and written nowhere.
 - `bureau.worker.stager` never imports or receives this module, so external text cannot reach
   a cold review packet (R-10; pinned by `tests/test_layering.py` and
   `tests/worker/test_cold_stager.py`).
@@ -43,7 +43,7 @@ from bureau.exceptions import InvalidRequestError
 ENV_URL = "BUREAU_EXTERNAL_CONTEXT_URL"
 ENV_TOKEN = "BUREAU_EXTERNAL_CONTEXT_TOKEN"  # noqa: S105 - an env var name, not a secret
 
-# What mcp 2.3.0 logs during a bridge call that can carry the remote's text (D-15):
+# What mcp 2.3.0 logs during a bridge call that can carry the remote's text:
 # - "mcp.client.streamable_http": whole JSON-RPC messages at DEBUG ("SSE message: ..." for each
 #   received SSE event, "Sending client message: ..." for each outgoing one) and parse-failure
 #   tracebacks at ERROR.

@@ -10,13 +10,14 @@ Conventions:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 import mcp_types as types
 from pydantic import BaseModel, ConfigDict, Field
 
 from bureau.api.mcp_server.guide import TOPICS, GuideTopic
 from bureau.models import ArtifactKind, RunStatus, RuntimeId, WorkflowId
+from bureau.rules.interview import SpecSlot
 
 SERVER_NAME = "bureau-manifold"
 
@@ -120,13 +121,9 @@ class InterviewStartArgs(_NewRunArgs):
     pass
 
 
-# Must match `bureau.rules.interview.SPEC_SLOTS` (pinned by tests/api/test_interviews_mcp.py).
-SpecSlot = Literal["outcome", "scope", "non_goals", "risk_surfaces", "acceptance_criteria"]
-
-
 class SlotAnswerModel(ToolArguments):
     slot: SpecSlot
-    # A cheap character pre-filter; the JSON-escaped byte cap in rules/interview.py decides (D-6).
+    # A cheap character pre-filter; the JSON-escaped byte cap in rules/interview.py decides.
     value: Annotated[str, Field(max_length=8000)]
 
 
@@ -327,13 +324,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
                             "properties": {
                                 "slot": {
                                     "type": "string",
-                                    "enum": [
-                                        "outcome",
-                                        "scope",
-                                        "non_goals",
-                                        "risk_surfaces",
-                                        "acceptance_criteria",
-                                    ],
+                                    "enum": list(get_args(SpecSlot)),
                                 },
                                 "value": {"type": "string"},
                             },

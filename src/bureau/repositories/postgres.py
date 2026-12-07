@@ -1307,7 +1307,7 @@ class PostgresStore:
         set_run_phase: str | None = None,
     ) -> tuple[Checkpoint, bool]:
         with self._tx() as conn:
-            # Lock order on every write path: run row, then checkpoint row (D-9). The run_id is
+            # Lock order on every write path: run row, then checkpoint row. The run_id is
             # read unlocked first; a checkpoint never moves to another run.
             owner = conn.execute(
                 "select run_id from bureau.checkpoints where id = %s", (checkpoint_id,)

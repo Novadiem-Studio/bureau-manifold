@@ -16,7 +16,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from bureau.api.mcp_server.gate import McpGate, McpRoute
 from bureau.api.mcp_server.server import build_mcp_surface
-from bureau.api.mcp_server.tools import SpecSlot
 from bureau.api.serializers import (
     serialize_artifact,
     serialize_artifact_diff,
@@ -44,6 +43,7 @@ from bureau.providers.external_context import (
     NullExternalContextBridge,
 )
 from bureau.repositories.protocols import Store
+from bureau.rules.interview import SpecSlot
 from bureau.services import control_plane, interviews
 
 
@@ -88,7 +88,7 @@ class InterviewStartBody(RunCreateBody):
 class SlotAnswerPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     slot: SpecSlot
-    # A cheap character pre-filter; the JSON-escaped byte cap in rules/interview.py decides (D-6).
+    # A cheap character pre-filter; the JSON-escaped byte cap in rules/interview.py decides.
     value: str = Field(max_length=8000)
 
 
@@ -132,7 +132,7 @@ def create_app(
     close_store_on_shutdown: bool = False,
     external_context: ExternalContextBridge | None = None,
 ) -> FastAPI:
-    # No env read here: the production entrypoint builds the bridge (D-18).
+    # No env read here: the production entrypoint builds the bridge.
     bridge: ExternalContextBridge = (
         external_context if external_context is not None else NullExternalContextBridge()
     )
@@ -210,7 +210,7 @@ def create_app(
         return {"run": serialize_run(run)}
 
     # The three interview handlers stay sync `def`: FastAPI runs them in its threadpool, which the
-    # bridge's `anyio.run` needs. As `async def` the bridge call would degrade to text=null (D-16).
+    # bridge's `anyio.run` needs. As `async def` the bridge call would degrade to text=null.
     @app.post("/v1/interviews", status_code=201)
     def post_interview(body: InterviewStartBody) -> dict[str, Any]:
         started = interviews.start_interview(

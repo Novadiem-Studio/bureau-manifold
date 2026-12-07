@@ -1,4 +1,4 @@
-"""CredentialProvider seam: where a runtime spawn's model credentials come from (FR-12.2, D-20).
+"""CredentialProvider seam: where a runtime spawn's model credentials come from (FR-12.2).
 
 `runtime_env(runtime)` returns the credential env vars for one spawn. It is called inside each
 `invoke`, never cached, so a rotated token file is picked up by the next spawn (FR-9).

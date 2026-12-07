@@ -1,4 +1,4 @@
-"""DB-free checks of what the control plane hands the store (D-9, D-12).
+"""DB-free checks of what the control plane hands the store.
 
 The live-Postgres suite (`test_interviews_service.py`) proves the end states. These pin the store
 calls that carry them, against a recording stub, so they run without Postgres: the grill decision
@@ -124,7 +124,7 @@ def _store(stub: _RecordingStore) -> Store:
     return cast(Store, stub)
 
 
-# --- grill routing (D-9) -----------------------------------------------------------------------
+# --- grill routing -----------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -187,7 +187,7 @@ def test_missing_checkpoint_is_not_found() -> None:
         )
 
 
-# --- steering tools on intake runs (D-12) ------------------------------------------------------
+# --- steering tools on intake runs -------------------------------------------------------------
 
 
 @pytest.mark.parametrize(("phase", "enqueue"), [

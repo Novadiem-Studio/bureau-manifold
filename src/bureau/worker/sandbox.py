@@ -1,4 +1,4 @@
-"""ExecutionSandbox seam: where local gate commands and runtime spawns execute (FR-12.2, D-19).
+"""ExecutionSandbox seam: where local gate commands and runtime spawns execute (FR-12.2).
 
 `StepWorker` sends every local gate command and every coder and cold-reviewer spawn through one
 `ExecutionSandbox`. `LocalSubprocessSandbox` is today's behaviour, unchanged: gates run through

@@ -205,7 +205,7 @@ def serialize_interview_state(state: InterviewState) -> dict[str, Any]:
 
 
 def serialize_interview_start(started: InterviewStart) -> dict[str, Any]:
-    # `text` is untrusted external data for the caller only (D-15); null when unconfigured or the
+    # `text` is untrusted external data for the caller only; null when unconfigured or the
     # bridge call failed.
     context = started.external_context
     out = serialize_interview_state(started.state)

@@ -1,4 +1,4 @@
-"""DB-free checks of the worker park guard and task inputs (D-13, D-14).
+"""DB-free checks of the worker park guard and task inputs.
 
 `test_intake_guard_and_brief.py` proves the end states on live Postgres. These pin the same
 behaviour against a stub store so they run anywhere: the park completes without re-enqueueing

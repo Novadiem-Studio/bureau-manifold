@@ -137,7 +137,7 @@ def _parse_arguments(params: types.CallToolRequestParams) -> ToolArguments | str
 def _dispatch_sync(
     store: Store, bridge: ExternalContextBridge, args: ToolArguments
 ) -> dict[str, Any]:
-    # Runs in an `anyio.to_thread` worker: the bridge drives its own `anyio.run` (D-16, D-18).
+    # Runs in an `anyio.to_thread` worker: the bridge drives its own `anyio.run`.
     match args:
         case ProjectListArgs():
             projects = control_plane.list_projects(store, limit=args.limit)

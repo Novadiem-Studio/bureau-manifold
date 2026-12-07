@@ -1,4 +1,4 @@
-"""Interview store contract (FR-11; run spec D-4, D-5, D-9, D-10, D-12, D-13; AC-3..AC-6).
+"""Interview store contract (FR-11; AC-3..AC-6).
 
 Pins zero-enqueue-until-approve, the in-transaction phase guards, and the run-then-checkpoint
 lock order shared by `decide_checkpoint` and `cancel_intake_run`.

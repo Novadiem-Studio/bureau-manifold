@@ -139,7 +139,7 @@ class StepWorker:
         self._sandbox: ExecutionSandbox = (
             sandbox if sandbox is not None else LocalSubprocessSandbox(git_manager)
         )
-        # Coder and cold-reviewer spawns both reach the provider through the sandbox (D-19).
+        # Coder and cold-reviewer spawns both reach the provider through the sandbox.
         self._spawn_runner = GuaranteedSpawnRunner(
             store, SandboxedRuntimeProvider(self._sandbox, provider)
         )
@@ -283,7 +283,7 @@ class StepWorker:
 
     def _task_inputs(self, run_id: int) -> tuple[str | None, list[str]]:
         """The ratified spec (if any) and the dispatch/message notes; one source for the coder
-        brief and the cold `task.md`, so they never disagree about the current spec (D-14)."""
+        brief and the cold `task.md`, so they never disagree about the current spec."""
         approved = [
             cp
             for cp in self._store.list_checkpoints(run_id, open_only=False)

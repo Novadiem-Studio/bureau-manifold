@@ -148,7 +148,7 @@ def send_run_message(
         raise NotFoundError("run not found")
     if not message.strip():
         raise InvalidRequestError("message cannot be empty")
-    # An intake run records steering without a worker job; the approval's job drains it (D-12).
+    # An intake run records steering without a worker job; the approval's job drains it.
     return store.append_command(
         run_id=run.id,
         source=source,
@@ -194,7 +194,7 @@ def update_run(
 
     if cmd_kind == "cancel":
         # One guarded store write cancels a run still in intake. `None` means the run has left
-        # intake (just approved, say), so the worker cancels it via today's enqueued path (D-12).
+        # intake (just approved, say), so the worker cancels it via today's enqueued path.
         cancelled = store.cancel_intake_run(
             run.id, intake_phases=INTAKE_PHASES, source=source, actor=actor
         )

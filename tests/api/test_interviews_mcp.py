@@ -579,7 +579,7 @@ def _fake_app(fake: _FakeStore, bridge: ExternalContextBridge | None = None) -> 
 
 
 def test_spec_slot_literal_and_answer_schema_match_the_rules() -> None:
-    assert get_args(tools.SpecSlot) == SPEC_SLOTS
+    assert get_args(tools.SlotAnswerModel.model_fields["slot"].annotation) == SPEC_SLOTS
     schema = tools.TOOLS_BY_NAME["interview_answer"].tool.input_schema
     assert tuple(schema["properties"]["answers"]["items"]["properties"]["slot"]["enum"]) == (
         SPEC_SLOTS

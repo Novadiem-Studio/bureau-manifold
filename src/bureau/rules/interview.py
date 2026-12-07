@@ -1,4 +1,4 @@
-"""Pure rules for the optional spec intake interview (FR-11, run spec D-3..D-9, D-14).
+"""Pure rules for the optional spec intake interview (FR-11).
 
 Slot normalisation, deterministic `spec.md` rendering and validation, the grill transition, and
 the composition of the coder brief and cold `task.md`. No I/O; raises domain exceptions only.
@@ -10,17 +10,15 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 from bureau.exceptions import InvalidRequestError, SpecIncompleteError
 from bureau.models import RunStatus
 
-SPEC_SLOTS: tuple[str, ...] = (
-    "outcome",
-    "scope",
-    "non_goals",
-    "risk_surfaces",
-    "acceptance_criteria",
-)
+# The five slots in canonical order: the one list the MCP/REST argument types and the
+# `interview_answer` schema enum are built from.
+SpecSlot = Literal["outcome", "scope", "non_goals", "risk_surfaces", "acceptance_criteria"]
+SPEC_SLOTS: tuple[str, ...] = get_args(SpecSlot)
 SLOT_HEADINGS: Mapping[str, str] = {
     "outcome": "Outcome",
     "scope": "Scope",
@@ -47,10 +45,12 @@ HEADING_LINE = re.compile(r"^ {0,3}#{1,2}(?:\s|$)", re.MULTILINE)
 # A setext underline turns the previous paragraph line into an H1/H2. Rejected wherever it
 # appears, code fences included: the rule must not depend on a fence parser.
 SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$", re.MULTILINE)
-# shortcut: an unclosed ``` or ~~~ fence in a slot value, and headings nested in containers
-# ("- ## X", "> ## X"), are not refused. They only change how spec.md (and the issue body built
-# from the approved brief) renders, never the five-section structure. Upgrade with a separate
-# opener/closer fence scanner if rendering matters, not an odd-count rule (run spec D-24).
+# shortcut: headings inside an unclosed ``` or ~~~ fence, or nested in a container ("- ## X",
+# "> ## X"), are not refused. That is a render-only limit: it changes how spec.md (and the issue
+# body built from the approved brief) displays, never the five-section structure, because a bare
+# H1/H2 line is already refused by `normalize_slot_value` and the operator reads the rendered spec
+# before approving it. Upgrade with an opener/closer fence scanner if rendering starts to matter,
+# not an odd-count rule.
 
 
 def _normalize_newlines(value: str) -> str:
