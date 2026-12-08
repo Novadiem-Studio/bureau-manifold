@@ -44,9 +44,14 @@ from bureau.providers.external_context import (
     ExternalContextBridge,
     NullExternalContextBridge,
 )
+from bureau.providers.webhook_notifier import NullWebhookNotifier, WebhookNotifier
 from bureau.repositories.protocols import Store
 from bureau.rules.interview import SpecSlot
-from bureau.rules.webhooks import SIGNATURE_HEADER, signature_matches
+from bureau.rules.webhooks import (
+    SIGNATURE_HEADER,
+    WEBHOOK_SECRET_MIN_BYTES,
+    signature_matches,
+)
 from bureau.services import control_plane, interviews, webhooks
 
 
@@ -119,8 +124,6 @@ class CheckpointDecideBody(BaseModel):
 
 DELIVERY_KEY_PATTERN = r"^[A-Za-z0-9._:-]{1,128}$"
 WEBHOOK_ACTOR_PATTERN = r"^[A-Za-z0-9._@:-]{1,64}$"
-# Same floor as the env reader: a short (or empty) HMAC key is refused, never used.
-WEBHOOK_SECRET_MIN_BYTES = 32
 
 
 class WebhookCheckpointDecideBody(BaseModel):
@@ -190,14 +193,16 @@ def create_app(
     close_store_on_shutdown: bool = False,
     external_context: ExternalContextBridge | None = None,
     webhook_secret: bytes | None = None,
+    notifier: WebhookNotifier | None = None,
 ) -> FastAPI:
     if webhook_secret is not None and len(webhook_secret) < WEBHOOK_SECRET_MIN_BYTES:
         raise InvalidRequestError("webhook secret is too short")
-    # No env read here: the production entrypoint builds the bridge.
+    # No env read here: the production entrypoint builds the bridge and the notifier.
     bridge: ExternalContextBridge = (
         external_context if external_context is not None else NullExternalContextBridge()
     )
-    surface = build_mcp_surface(store, external_context=bridge)
+    cards: WebhookNotifier = notifier if notifier is not None else NullWebhookNotifier()
+    surface = build_mcp_surface(store, external_context=bridge, notifier=cards)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -304,7 +309,7 @@ def create_app(
 
     @app.post("/v1/interviews/{run_slug}/finish")
     def post_interview_finish(run_slug: str) -> dict[str, Any]:
-        finished = interviews.finish_interview(store, run_slug=run_slug)
+        finished = interviews.finish_interview(store, run_slug=run_slug, notifier=cards)
         return serialize_interview_finish(finished)
 
     @app.get("/v1/runs/{run_slug}")

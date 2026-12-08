@@ -11,8 +11,13 @@ import hmac
 import re
 from typing import Literal
 
+from bureau.models import Checkpoint
+
 SIGNATURE_HEADER = "x-bureau-signature"
 SIGNATURE_PREFIX = "sha256="
+# One floor for every reader of the webhook secret (`create_app` and the env reader): a short
+# (or empty) HMAC key is refused, never used.
+WEBHOOK_SECRET_MIN_BYTES = 32
 
 WebhookDirection = Literal["inbound", "outbound"]
 
@@ -39,3 +44,15 @@ def signature_matches(
     if _DIGEST_RE.fullmatch(header[len(SIGNATURE_PREFIX) :]) is None:
         return False
     return hmac.compare_digest(sign_body(secret, direction, body), header)
+
+
+def checkpoint_card(run_slug: str, checkpoint: Checkpoint) -> dict[str, object]:
+    """The outbound card for a newly opened checkpoint: exactly these six keys."""
+    return {
+        "event": "checkpoint_opened",
+        "run_slug": run_slug,
+        "checkpoint_id": checkpoint.id,
+        "kind": checkpoint.kind,
+        "question": checkpoint.question,
+        "options": [{"key": o.option_key, "label": o.label} for o in checkpoint.options],
+    }

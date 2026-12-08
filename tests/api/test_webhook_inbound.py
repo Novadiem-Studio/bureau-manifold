@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any, cast
 
+import httpx2
 import psycopg
 import pytest
 from fastapi import FastAPI
@@ -29,6 +30,7 @@ from fastapi.testclient import TestClient
 from bureau.api.app import create_app
 from bureau.exceptions import DuplicateDeliveryError, InvalidRequestError
 from bureau.models import Checkpoint, CheckpointOption, Command, Run
+from bureau.providers.webhook_notifier import HttpWebhookNotifier
 from bureau.repositories.postgres import PostgresStore
 from bureau.repositories.protocols import Store
 from bureau.rules.interview import SPEC_SLOTS
@@ -381,6 +383,30 @@ def test_signed_checkpoint_decide_reports_the_store_outcome(stub: _StubStore, st
     body = _decide_body(11)
     resp = _post(_client(stub), body, _signed(body))
     assert (resp.status_code, resp.json()) == (200, {"status": status})
+
+
+def test_outbound_card_replayed_at_the_inbound_route_is_401() -> None:
+    # The exact bytes and header the notifier sent, posted back with the same shared secret.
+    sent: list[httpx2.Request] = []
+
+    def capture(request: httpx2.Request) -> httpx2.Response:
+        request.read()
+        sent.append(request)
+        return httpx2.Response(200)
+
+    notifier = HttpWebhookNotifier(
+        "https://chat.thebureau.invalid/hooks", SECRET, transport=httpx2.MockTransport(capture)
+    )
+    notifier.checkpoint_opened(_run(), _checkpoint())
+    [card] = sent
+
+    stub = _StubStore()
+    headers = {
+        SIGNATURE_HEADER: card.headers[SIGNATURE_HEADER],
+        "content-type": card.headers["content-type"],
+    }
+    _assert_unauthorized(_post(_client(stub), card.content, headers))
+    assert stub.calls == []
 
 
 def test_signed_request_for_an_unknown_run_is_404() -> None:
