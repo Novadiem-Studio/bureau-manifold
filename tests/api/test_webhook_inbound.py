@@ -27,7 +27,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from bureau.api.app import create_app
-from bureau.exceptions import DuplicateDeliveryError
+from bureau.exceptions import DuplicateDeliveryError, InvalidRequestError
 from bureau.models import Checkpoint, CheckpointOption, Command, Run
 from bureau.repositories.postgres import PostgresStore
 from bureau.repositories.protocols import Store
@@ -310,6 +310,39 @@ def test_oversized_body_is_413_before_signature_work(secret: bytes | None) -> No
         resp = _post(_client(stub, secret=secret), body, headers)
         assert (resp.status_code, resp.content) == (413, b'{"error":"payload_too_large"}')
     assert stub.calls == []
+
+
+def test_boolean_checkpoint_id_is_400_and_reaches_no_store() -> None:
+    stub = _StubStore()
+    body = _body(
+        {
+            "action": "checkpoint_decide",
+            "delivery_key": "dlv-atlas-0001",
+            "checkpoint_id": True,
+            "decision": "approve",
+        }
+    )
+    resp = _post(_client(stub), body, _signed(body))
+    assert (resp.status_code, resp.content) == (400, b'{"error":"invalid_request"}')
+    assert stub.calls == []
+
+
+@pytest.mark.parametrize("secret", [b"", b"x" * 31])
+def test_short_webhook_secret_is_refused_at_app_creation(secret: bytes) -> None:
+    with pytest.raises(InvalidRequestError) as caught:
+        create_app(cast(Store, _StubStore()), webhook_secret=secret)
+    assert str(caught.value) == "webhook secret is too short"
+
+
+def test_webhook_secret_of_exactly_32_bytes_is_accepted() -> None:
+    secret = b"atlas-invented-secret-32-bytes!!"
+    assert len(secret) == 32
+    body = _message_body()
+    client = TestClient(
+        create_app(cast(Store, _StubStore()), webhook_secret=secret), base_url=BASE_URL
+    )
+    resp = _post(client, body, _signed(body, secret))
+    assert (resp.status_code, resp.json()) == (200, {"status": "applied"})
 
 
 def test_body_of_exactly_the_cap_is_accepted() -> None:

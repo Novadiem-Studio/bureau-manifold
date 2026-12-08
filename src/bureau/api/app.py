@@ -119,13 +119,16 @@ class CheckpointDecideBody(BaseModel):
 
 DELIVERY_KEY_PATTERN = r"^[A-Za-z0-9._:-]{1,128}$"
 WEBHOOK_ACTOR_PATTERN = r"^[A-Za-z0-9._@:-]{1,64}$"
+# Same floor as the env reader: a short (or empty) HMAC key is refused, never used.
+WEBHOOK_SECRET_MIN_BYTES = 32
 
 
 class WebhookCheckpointDecideBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["checkpoint_decide"]
     delivery_key: str = Field(pattern=DELIVERY_KEY_PATTERN)
-    checkpoint_id: int = Field(ge=1)
+    # strict: JSON `true` would otherwise coerce to checkpoint 1.
+    checkpoint_id: int = Field(ge=1, strict=True)
     decision: str = Field(min_length=1, max_length=2000)
     actor: str = Field(default="webhook", pattern=WEBHOOK_ACTOR_PATTERN)
 
@@ -188,6 +191,8 @@ def create_app(
     external_context: ExternalContextBridge | None = None,
     webhook_secret: bytes | None = None,
 ) -> FastAPI:
+    if webhook_secret is not None and len(webhook_secret) < WEBHOOK_SECRET_MIN_BYTES:
+        raise InvalidRequestError("webhook secret is too short")
     # No env read here: the production entrypoint builds the bridge.
     bridge: ExternalContextBridge = (
         external_context if external_context is not None else NullExternalContextBridge()
