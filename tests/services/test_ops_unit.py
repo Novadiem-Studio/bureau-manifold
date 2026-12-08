@@ -83,6 +83,8 @@ class _RecordingStore:
         self,
         probe_id: int,
         *,
+        checked_url: str,
+        checked_expected_status: int,
         outcome: ProbeOutcome,
         status: int | None,
         latency_ms: int | None,
@@ -91,6 +93,7 @@ class _RecordingStore:
         self.results.append(
             {
                 "probe_id": probe_id,
+                "checked": (checked_url, checked_expected_status),
                 "outcome": outcome,
                 "status": status,
                 "latency_ms": latency_ms,
@@ -291,6 +294,49 @@ def test_run_deadline_records_unfinished_checks_and_late_results_never_write() -
     assert client.slow_returning.wait(timeout=5)
     time.sleep(0.05)
     assert [r["probe_id"] for r in store.results].count(2) == 1
+
+
+class _GateClient:
+    """Every check blocks on one shared event; counts the checks started and returned."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.lock = threading.Lock()
+        self.started = 0
+        self.returned = 0
+
+    def check(self, url: str) -> ProbeObservation:
+        with self.lock:
+            self.started += 1
+        self.release.wait(timeout=5)
+        with self.lock:
+            self.returned += 1
+        return ProbeObservation(status=200, latency_ms=1, error_class=None)
+
+
+def test_checks_still_queued_at_the_deadline_never_start() -> None:
+    probes = [_probe(i, f"probe-{i:02d}") for i in range(1, 13)]
+    assert len(probes) > ops.PROBE_RUN_WORKERS
+    store = _RecordingStore(*probes)
+    client = _GateClient()
+    try:
+        ops.run_probes(_store(store), client, deadline_s=0.2)
+    finally:
+        client.release.set()
+
+    # Wait until the running checks drain, then give a queued one time to start if any could.
+    deadline = time.monotonic() + 5
+    while client.returned < ops.PROBE_RUN_WORKERS and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    assert client.started == ops.PROBE_RUN_WORKERS
+    assert [r["error_class"] for r in store.results] == [PROBE_DEADLINE_ERROR_CLASS] * 12
+
+
+def test_results_carry_the_url_and_expected_status_that_were_checked() -> None:
+    store = _RecordingStore(_probe(1, "atlas", url=SLOW_URL, expected_status=204))
+    ops.run_probes(_store(store), _FixedClient(204))
+    assert store.result_for(1)["checked"] == (SLOW_URL, 204)
 
 
 def test_run_lists_enabled_probes_up_to_200_and_relists() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
+from typing import Any
 
 import psycopg
 import pytest
@@ -78,8 +79,15 @@ def test_upsert_twice_keeps_one_row_and_updates_it(
 
 def _record_full_result(store: PostgresStore, probe_id: int) -> None:
     # Every last_* column non-null, so a reset that misses one column shows.
+    # Both callers create the probe on STATUS_URL with expected status 200.
     store.record_probe_result(
-        probe_id, outcome="down", status=503, latency_ms=41, error_class="HTTPStatusError"
+        probe_id,
+        checked_url=STATUS_URL,
+        checked_expected_status=200,
+        outcome="down",
+        status=503,
+        latency_ms=41,
+        error_class="HTTPStatusError",
     )
 
 
@@ -187,13 +195,21 @@ def test_record_probe_result_round_trip(store: PostgresStore) -> None:
         enabled=True,
     )
 
-    store.record_probe_result(up.id, outcome="up", status=200, latency_ms=12, error_class=None)
+    checked: dict[str, Any] = {"checked_url": STATUS_URL, "checked_expected_status": 200}
     store.record_probe_result(
-        down.id, outcome="error", status=None, latency_ms=None, error_class="ConnectTimeout"
+        up.id, **checked, outcome="up", status=200, latency_ms=12, error_class=None
+    )
+    store.record_probe_result(
+        down.id,
+        **checked,
+        outcome="error",
+        status=None,
+        latency_ms=None,
+        error_class="ConnectTimeout",
     )
     # A probe deleted mid-run: zero rows updated, no error.
     store.record_probe_result(
-        down.id + 1000, outcome="down", status=503, latency_ms=5, error_class=None
+        down.id + 1000, **checked, outcome="down", status=503, latency_ms=5, error_class=None
     )
 
     by_slug = {p.slug: p for p in store.list_health_probes()}
@@ -208,6 +224,50 @@ def test_record_probe_result_round_trip(store: PostgresStore) -> None:
     )
     assert beacon.last_error_class == "ConnectTimeout"
     assert beacon.last_checked_at is not None
+
+
+@pytest.mark.parametrize(
+    ("edit", "checked_url", "checked_status", "lands"),
+    [
+        pytest.param({"target_url": LIVEZ_URL}, STATUS_URL, 200, False, id="url-edited-mid-run"),
+        pytest.param({"expected_status": 204}, STATUS_URL, 200, False, id="status-edited-mid-run"),
+        pytest.param({"target_url": LIVEZ_URL}, LIVEZ_URL, 200, True, id="checked-the-new-url"),
+        pytest.param({}, STATUS_URL, 200, True, id="unedited"),
+    ],
+)
+def test_a_result_lands_only_on_the_target_it_checked(
+    store: PostgresStore,
+    edit: dict[str, Any],
+    checked_url: str,
+    checked_status: int,
+    lands: bool,
+) -> None:
+    base: dict[str, Any] = {
+        "slug": "atlas",
+        "display_name": "Atlas",
+        "target_url": STATUS_URL,
+        "expected_status": 200,
+        "enabled": True,
+    }
+    probe = store.upsert_health_probe(**base)
+    store.upsert_health_probe(**{**base, **edit})
+
+    store.record_probe_result(
+        probe.id,
+        checked_url=checked_url,
+        checked_expected_status=checked_status,
+        outcome="up",
+        status=200,
+        latency_ms=12,
+        error_class=None,
+    )
+
+    (stored,) = store.list_health_probes()
+    if lands:
+        assert (stored.last_outcome, stored.last_status, stored.last_latency_ms) == ("up", 200, 12)
+        assert stored.last_checked_at is not None
+    else:
+        assert _last(stored) == (None, None, None, None, None)
 
 
 def _run(store: PostgresStore, project_id: int, slug: str, *, enqueue: bool) -> Run:

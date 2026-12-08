@@ -88,6 +88,9 @@ def run_probes(
     deadline_s: float = PROBE_RUN_DEADLINE_SECONDS,
 ) -> list[HealthProbe]:
     probes = store.list_health_probes(enabled_only=True, limit=MAX_PROBES)
+    # shortcut: pool threads can outlive the deadline, because the httpx2 timeout bounds each
+    # phase (connect, read, ...) rather than the whole request; a whole-request bound in the
+    # probe client is a follow-up. Their late results are discarded either way.
     started = time.monotonic()
     # Not a `with` block: leaving one waits for every running check, which would void the
     # deadline. Shut down without waiting instead, in `finally` so a store error cannot leak it.
@@ -111,6 +114,8 @@ def run_probes(
                 latency_ms = deadline_ms
             store.record_probe_result(
                 probe.id,
+                checked_url=probe.target_url,
+                checked_expected_status=probe.expected_status,
                 outcome=outcome,
                 status=status,
                 latency_ms=latency_ms,

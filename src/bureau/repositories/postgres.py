@@ -1106,11 +1106,15 @@ class PostgresStore:
         self,
         probe_id: int,
         *,
+        checked_url: str,
+        checked_expected_status: int,
         outcome: ProbeOutcome,
         status: int | None,
         latency_ms: int | None,
         error_class: str | None,
     ) -> None:
+        # Match on what was checked: an upsert that edits the URL or expected status mid-run
+        # clears last_*, and a result for the old target must not land on the edited row.
         with self._tx() as conn:
             conn.execute(
                 """
@@ -1120,9 +1124,17 @@ class PostgresStore:
                        last_status = %s,
                        last_latency_ms = %s,
                        last_error_class = %s
-                 where id = %s
+                 where id = %s and target_url = %s and expected_status = %s
                 """,
-                (outcome, status, latency_ms, error_class, probe_id),
+                (
+                    outcome,
+                    status,
+                    latency_ms,
+                    error_class,
+                    probe_id,
+                    checked_url,
+                    checked_expected_status,
+                ),
             )
 
     def get_ops_snapshot(self) -> OpsSnapshot:

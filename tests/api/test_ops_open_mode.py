@@ -98,6 +98,8 @@ class _StubStore:
         self,
         probe_id: int,
         *,
+        checked_url: str,
+        checked_expected_status: int,
         outcome: ProbeOutcome,
         status: int | None,
         latency_ms: int | None,
@@ -105,7 +107,11 @@ class _StubStore:
     ) -> None:
         self.calls.append(("record_probe_result", {"probe_id": probe_id, "outcome": outcome}))
         for slug, p in self.probes.items():
-            if p.id == probe_id:
+            if (p.id, p.target_url, p.expected_status) == (
+                probe_id,
+                checked_url,
+                checked_expected_status,
+            ):
                 self.probes[slug] = replace(
                     p,
                     last_checked_at=NOW,

@@ -245,12 +245,15 @@ class Store(Protocol):
         self,
         probe_id: int,
         *,
+        checked_url: str,
+        checked_expected_status: int,
         outcome: ProbeOutcome,
         status: int | None,
         latency_ms: int | None,
         error_class: str | None,
     ) -> None:
-        """Write the latest result; a probe deleted mid-run is a silent no-op."""
+        """Write the latest result. A no-op when the probe was deleted mid-run, or when its
+        `target_url` / `expected_status` no longer match what was checked (edited mid-run)."""
         ...
 
     def get_ops_snapshot(self) -> OpsSnapshot: ...
