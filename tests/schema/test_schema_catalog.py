@@ -141,6 +141,28 @@ def test_webhook_deliveries_is_unique_keyed_and_insert_only_for_the_service(
         assert seq_usage == (True,)
 
 
+def test_health_probes_carry_the_latest_result_columns(
+    migrated_db_urls: dict[str, str],
+) -> None:
+    with psycopg.connect(migrated_db_urls["owner"]) as conn:
+        rows = conn.execute(
+            """
+            select column_name, data_type, is_nullable
+              from information_schema.columns
+             where table_schema = 'bureau'
+               and table_name = 'health_probes'
+               and starts_with(column_name, 'last_')
+            """
+        ).fetchall()
+    assert {(str(n), str(t), str(nl)) for n, t, nl in rows} == {
+        ("last_checked_at", "timestamp with time zone", "YES"),
+        ("last_outcome", "text", "YES"),
+        ("last_status", "integer", "YES"),
+        ("last_latency_ms", "integer", "YES"),
+        ("last_error_class", "text", "YES"),
+    }
+
+
 def test_migration_runner_refuses_superuser_and_checksum_tampering(
     migrated_db_urls: dict[str, str],
     tmp_path: Path,

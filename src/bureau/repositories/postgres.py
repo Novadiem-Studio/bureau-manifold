@@ -44,7 +44,10 @@ from bureau.models import (
     FindingSeverity,
     FindingStatus,
     GateRun,
+    HealthProbe,
     LeasedJob,
+    OpsSnapshot,
+    ProbeOutcome,
     Project,
     ProjectGate,
     ReviewMode,
@@ -116,6 +119,23 @@ def _row_to_spawn(row: tuple[Any, ...]) -> SpawnRecord:
         advisor_tokens=int(row[15]) if row[15] is not None else None,
         started_at=row[16],
         ended_at=row[17],
+    )
+
+
+def _row_to_probe(row: tuple[Any, ...]) -> HealthProbe:
+    return HealthProbe(
+        id=int(row[0]),
+        slug=str(row[1]),
+        display_name=str(row[2]),
+        target_url=str(row[3]),
+        expected_status=int(row[4]),
+        enabled=bool(row[5]),
+        created_at=row[6],
+        last_checked_at=row[7],
+        last_outcome=cast(ProbeOutcome, str(row[8])) if row[8] is not None else None,
+        last_status=int(row[9]) if row[9] is not None else None,
+        last_latency_ms=int(row[10]) if row[10] is not None else None,
+        last_error_class=str(row[11]) if row[11] is not None else None,
     )
 
 
@@ -1009,6 +1029,123 @@ class PostgresStore:
                 (run_id,),
             ).fetchall()
             return [_row_to_spawn(r) for r in rows]
+
+    def upsert_health_probe(
+        self,
+        *,
+        slug: str,
+        display_name: str,
+        target_url: str,
+        expected_status: int,
+        enabled: bool,
+    ) -> HealthProbe:
+        with self._tx() as conn:
+            row = _must_row(
+                conn.execute(
+                    """
+                    insert into bureau.health_probes (
+                        slug, display_name, target_url, expected_status, enabled
+                    ) values (%s, %s, %s, %s, %s)
+                    on conflict (slug) do update set
+                        display_name = excluded.display_name,
+                        target_url = excluded.target_url,
+                        expected_status = excluded.expected_status,
+                        enabled = excluded.enabled
+                    returning id, slug, display_name, target_url, expected_status, enabled,
+                              created_at, last_checked_at, last_outcome, last_status,
+                              last_latency_ms, last_error_class
+                    """,
+                    (slug, display_name, target_url, expected_status, enabled),
+                ).fetchone()
+            )
+            return _row_to_probe(row)
+
+    def list_health_probes(
+        self, *, enabled_only: bool = False, limit: int = 200
+    ) -> list[HealthProbe]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                select id, slug, display_name, target_url, expected_status, enabled,
+                       created_at, last_checked_at, last_outcome, last_status,
+                       last_latency_ms, last_error_class
+                  from bureau.health_probes
+                 where (not %s or enabled)
+                 order by slug
+                 limit %s
+                """,
+                (enabled_only, limit),
+            ).fetchall()
+            return [_row_to_probe(r) for r in rows]
+
+    def delete_health_probe(self, slug: str) -> bool:
+        with self._tx() as conn:
+            row = conn.execute(
+                "delete from bureau.health_probes where slug = %s returning id", (slug,)
+            ).fetchone()
+            return row is not None
+
+    def record_probe_result(
+        self,
+        probe_id: int,
+        *,
+        outcome: ProbeOutcome,
+        status: int | None,
+        latency_ms: int | None,
+        error_class: str | None,
+    ) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                """
+                update bureau.health_probes
+                   set last_checked_at = now(),
+                       last_outcome = %s,
+                       last_status = %s,
+                       last_latency_ms = %s,
+                       last_error_class = %s
+                 where id = %s
+                """,
+                (outcome, status, latency_ms, error_class, probe_id),
+            )
+
+    def get_ops_snapshot(self) -> OpsSnapshot:
+        with self._tx() as conn:
+            row = _must_row(
+                conn.execute(
+                    """
+                    select
+                        (select count(*) from bureau.worker_jobs where status = 'pending'),
+                        (select count(*) from bureau.worker_jobs
+                          where status = 'leased' and lease_expires_at > now()),
+                        (select count(*) from bureau.checkpoints where status = 'open'),
+                        (select count(*) from bureau.spawns where status = 'started'),
+                        coalesce(sum(s.turns), 0),
+                        coalesce(sum(s.input_tokens), 0),
+                        coalesce(sum(s.cache_create_tokens), 0),
+                        coalesce(sum(s.cache_read_tokens), 0),
+                        coalesce(sum(s.output_tokens), 0),
+                        coalesce(sum(s.advisor_tokens), 0)
+                      from bureau.spawns s
+                     where s.started_at >= now() - interval '24 hours'
+                    """
+                ).fetchone()
+            )
+            # sum() over bigint comes back as numeric (Decimal); every field is a plain int.
+            counts = [int(v) for v in row]
+            return OpsSnapshot(
+                pending_jobs=counts[0],
+                active_leases=counts[1],
+                open_checkpoints=counts[2],
+                open_spawns=counts[3],
+                tokens_24h=TokenUsage(
+                    turns=counts[4],
+                    input_tokens=counts[5],
+                    cache_create_tokens=counts[6],
+                    cache_read_tokens=counts[7],
+                    output_tokens=counts[8],
+                    advisor_tokens=counts[9],
+                ),
+            )
 
     def save_artifact(
         self,

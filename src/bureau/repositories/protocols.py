@@ -21,7 +21,10 @@ from bureau.models import (
     DecidedSource,
     FindingInput,
     GateRun,
+    HealthProbe,
     LeasedJob,
+    OpsSnapshot,
+    ProbeOutcome,
     Project,
     ProjectGate,
     ReviewMode,
@@ -216,6 +219,39 @@ class Store(Protocol):
     def terminate_open_spawns(self, run_id: int) -> int: ...
 
     def list_spawns(self, run_id: int) -> list[SpawnRecord]: ...
+
+    # Health probes & ops telemetry
+    def upsert_health_probe(
+        self,
+        *,
+        slug: str,
+        display_name: str,
+        target_url: str,
+        expected_status: int,
+        enabled: bool,
+    ) -> HealthProbe:
+        """Insert or update by slug. The latest result (`last_*`) is kept on update."""
+        ...
+
+    def list_health_probes(
+        self, *, enabled_only: bool = False, limit: int = 200
+    ) -> list[HealthProbe]: ...
+
+    def delete_health_probe(self, slug: str) -> bool: ...
+
+    def record_probe_result(
+        self,
+        probe_id: int,
+        *,
+        outcome: ProbeOutcome,
+        status: int | None,
+        latency_ms: int | None,
+        error_class: str | None,
+    ) -> None:
+        """Write the latest result; a probe deleted mid-run is a silent no-op."""
+        ...
+
+    def get_ops_snapshot(self) -> OpsSnapshot: ...
 
     # Immutable artifacts
     def save_artifact(
