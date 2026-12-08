@@ -12,9 +12,10 @@ from bureau.exceptions import InvalidRequestError
 from bureau.models import ProbeOutcome
 
 MAX_PROBE_URL_LENGTH = 2000
-# Scheme, a host part with no userinfo (`@`), then an optional path or query. `#` is refused
-# everywhere, so a fragment never reaches the column.
-PROBE_URL = re.compile(r"^https?://[^/@\s?#]+(?:[/?][^\s#]*)?$")
+# Scheme, a host part with no userinfo (`@`) that does not start with `:` (a port-only authority
+# has no host), then an optional path or query. `#` is refused everywhere, so a fragment never
+# reaches the column.
+PROBE_URL = re.compile(r"^https?://[^/@\s?#:][^/@\s?#]*(?:[/?][^\s#]*)?$")
 INVALID_PROBE_URL_MESSAGE = (
     "target_url must be an http(s) URL with a host, no credentials and no fragment"
 )

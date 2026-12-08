@@ -59,6 +59,8 @@ def _over_limit_url() -> str:
         pytest.param("ftp://status.atlas-service.invalid/healthz", id="ftp"),
         pytest.param("file:///etc/hostname", id="file"),
         pytest.param("https:///healthz", id="no-host"),
+        pytest.param("https://:443/healthz", id="port-only"),
+        pytest.param("http://:8080", id="port-only-no-path"),
         pytest.param("https://", id="empty-host"),
         pytest.param("status.atlas-service.invalid/healthz", id="no-scheme"),
         pytest.param("https://status atlas.invalid/", id="space-in-host"),

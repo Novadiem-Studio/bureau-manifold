@@ -1039,18 +1039,35 @@ class PostgresStore:
         expected_status: int,
         enabled: bool,
     ) -> HealthProbe:
+        # A result checked against another URL or expected status is stale, and the row has no
+        # updated_at to show it, so changing either clears last_*. SET reads the old row (`p`).
         with self._tx() as conn:
             row = _must_row(
                 conn.execute(
                     """
-                    insert into bureau.health_probes (
+                    insert into bureau.health_probes as p (
                         slug, display_name, target_url, expected_status, enabled
                     ) values (%s, %s, %s, %s, %s)
                     on conflict (slug) do update set
                         display_name = excluded.display_name,
                         target_url = excluded.target_url,
                         expected_status = excluded.expected_status,
-                        enabled = excluded.enabled
+                        enabled = excluded.enabled,
+                        last_checked_at = case when (p.target_url, p.expected_status)
+                            is distinct from (excluded.target_url, excluded.expected_status)
+                            then null else p.last_checked_at end,
+                        last_outcome = case when (p.target_url, p.expected_status)
+                            is distinct from (excluded.target_url, excluded.expected_status)
+                            then null else p.last_outcome end,
+                        last_status = case when (p.target_url, p.expected_status)
+                            is distinct from (excluded.target_url, excluded.expected_status)
+                            then null else p.last_status end,
+                        last_latency_ms = case when (p.target_url, p.expected_status)
+                            is distinct from (excluded.target_url, excluded.expected_status)
+                            then null else p.last_latency_ms end,
+                        last_error_class = case when (p.target_url, p.expected_status)
+                            is distinct from (excluded.target_url, excluded.expected_status)
+                            then null else p.last_error_class end
                     returning id, slug, display_name, target_url, expected_status, enabled,
                               created_at, last_checked_at, last_outcome, last_status,
                               last_latency_ms, last_error_class

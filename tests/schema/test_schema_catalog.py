@@ -154,6 +154,27 @@ def test_health_probes_carry_the_latest_result_columns(
                and starts_with(column_name, 'last_')
             """
         ).fetchall()
+        # 0004's telemetry indexes, as pg_get_indexdef renders them on Postgres 17.
+        spawn_indexes: dict[str, str] = dict(
+            conn.execute(
+                """
+                select indexname, indexdef
+                  from pg_indexes
+                 where schemaname = 'bureau'
+                   and tablename = 'spawns'
+                   and indexname in ('spawns_started_at_idx', 'spawns_open_idx')
+                """
+            ).fetchall()
+        )
+    assert spawn_indexes == {
+        "spawns_started_at_idx": (
+            "CREATE INDEX spawns_started_at_idx ON bureau.spawns USING btree (started_at)"
+        ),
+        "spawns_open_idx": (
+            "CREATE INDEX spawns_open_idx ON bureau.spawns USING btree (id)"
+            " WHERE (status = 'started'::text)"
+        ),
+    }
     assert {(str(n), str(t), str(nl)) for n, t, nl in rows} == {
         ("last_checked_at", "timestamp with time zone", "YES"),
         ("last_outcome", "text", "YES"),

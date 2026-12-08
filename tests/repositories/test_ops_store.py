@@ -7,7 +7,7 @@ from dataclasses import fields
 import psycopg
 import pytest
 
-from bureau.models import CheckpointOption, Run, TokenUsage
+from bureau.models import CheckpointOption, HealthProbe, Run, TokenUsage
 from bureau.repositories.postgres import PostgresStore
 
 pytestmark = pytest.mark.postgres
@@ -56,9 +56,7 @@ def test_upsert_twice_keeps_one_row_and_updates_it(
         enabled=True,
     )
     assert first.last_checked_at is None and first.last_outcome is None
-    store.record_probe_result(
-        first.id, outcome="up", status=200, latency_ms=41, error_class=None
-    )
+    _record_full_result(store, first.id)
 
     second = store.upsert_health_probe(
         slug="atlas-status",
@@ -73,10 +71,74 @@ def test_upsert_twice_keeps_one_row_and_updates_it(
     assert second.target_url == "https://status.atlas-service.invalid/livez"
     assert second.expected_status == 204
     assert second.enabled is False
-    # The latest result survives an edit; only a run rewrites it.
-    assert second.last_outcome == "up"
-    assert second.last_status == 200
+    # A new URL and expected status make the old result stale: every last_* is cleared.
+    assert _last(second) == (None, None, None, None, None)
     assert _probe_rows(migrated_db_urls["owner"]) == 1
+
+
+def _record_full_result(store: PostgresStore, probe_id: int) -> None:
+    # Every last_* column non-null, so a reset that misses one column shows.
+    store.record_probe_result(
+        probe_id, outcome="down", status=503, latency_ms=41, error_class="HTTPStatusError"
+    )
+
+
+def _last(probe: HealthProbe) -> tuple[object, ...]:
+    return (
+        probe.last_checked_at,
+        probe.last_outcome,
+        probe.last_status,
+        probe.last_latency_ms,
+        probe.last_error_class,
+    )
+
+
+LIVEZ_URL = "https://status.atlas-service.invalid/livez"
+
+
+@pytest.mark.parametrize(
+    ("display_name", "target_url", "expected_status", "enabled", "kept"),
+    [
+        pytest.param("Atlas status page", STATUS_URL, 200, True, True, id="display-name-keeps"),
+        pytest.param("Atlas status", STATUS_URL, 200, False, True, id="enabled-keeps"),
+        pytest.param("Renamed", STATUS_URL, 200, False, True, id="both-keep"),
+        pytest.param("Atlas status", STATUS_URL, 200, True, True, id="identical-repost-keeps"),
+        pytest.param("Atlas status", LIVEZ_URL, 200, True, False, id="url-clears"),
+        pytest.param("Atlas status", STATUS_URL, 204, True, False, id="expected-status-clears"),
+    ],
+)
+def test_upsert_keeps_or_clears_the_latest_result(
+    store: PostgresStore,
+    display_name: str,
+    target_url: str,
+    expected_status: int,
+    enabled: bool,
+    kept: bool,
+) -> None:
+    first = store.upsert_health_probe(
+        slug="atlas-status",
+        display_name="Atlas status",
+        target_url=STATUS_URL,
+        expected_status=200,
+        enabled=True,
+    )
+    _record_full_result(store, first.id)
+    (recorded,) = store.list_health_probes()
+    assert recorded.last_checked_at is not None
+
+    edited = store.upsert_health_probe(
+        slug="atlas-status",
+        display_name=display_name,
+        target_url=target_url,
+        expected_status=expected_status,
+        enabled=enabled,
+    )
+
+    assert edited.id == first.id
+    if kept:
+        assert _last(edited) == _last(recorded)
+    else:
+        assert _last(edited) == (None, None, None, None, None)
 
 
 def test_list_orders_by_slug_and_filters_enabled(store: PostgresStore) -> None:
@@ -159,7 +221,13 @@ def _run(store: PostgresStore, project_id: int, slug: str, *, enqueue: bool) -> 
 
 
 def _finished_spawn(
-    store: PostgresStore, owner_dsn: str, run_id: int, usage: TokenUsage, hours_ago: int
+    store: PostgresStore,
+    owner_dsn: str,
+    run_id: int,
+    usage: TokenUsage,
+    *,
+    started_hours_ago: int,
+    ended_hours_ago: int,
 ) -> None:
     spawn = store.start_spawn(
         run_id=run_id,
@@ -174,7 +242,7 @@ def _finished_spawn(
         owner_dsn,
         "update bureau.spawns set started_at = now() - make_interval(hours => %s),"
         " ended_at = now() - make_interval(hours => %s) where id = %s",
-        (hours_ago, hours_ago, spawn.id),
+        (started_hours_ago, ended_hours_ago, spawn.id),
     )
 
 
@@ -233,8 +301,14 @@ def test_ops_snapshot_counts_and_24_hour_tokens(
         actual_model="opus",
         attempt_no=1,
     )
-    _finished_spawn(store, owner, spawn_run.id, RECENT_USAGE, hours_ago=2)
-    _finished_spawn(store, owner, spawn_run.id, OLD_USAGE, hours_ago=30)
+    _finished_spawn(
+        store, owner, spawn_run.id, RECENT_USAGE, started_hours_ago=2, ended_hours_ago=1
+    )
+    # Started 30 hours ago but ended inside the window: the window is keyed on started_at, so a
+    # window keyed on ended_at would count it and go red.
+    _finished_spawn(
+        store, owner, spawn_run.id, OLD_USAGE, started_hours_ago=30, ended_hours_ago=1
+    )
 
     snapshot = store.get_ops_snapshot()
 

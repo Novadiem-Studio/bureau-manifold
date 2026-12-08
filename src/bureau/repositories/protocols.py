@@ -230,7 +230,9 @@ class Store(Protocol):
         expected_status: int,
         enabled: bool,
     ) -> HealthProbe:
-        """Insert or update by slug. The latest result (`last_*`) is kept on update."""
+        """Insert or update by slug. An update that changes `target_url` or `expected_status`
+        clears the latest result (`last_*`); one that changes only `display_name` or `enabled`
+        keeps it."""
         ...
 
     def list_health_probes(
