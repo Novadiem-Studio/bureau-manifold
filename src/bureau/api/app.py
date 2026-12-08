@@ -6,15 +6,16 @@ runtime. Serves:
 - REST JSON control-plane routes under `/v1/*`.
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from bureau.api.auth import AuthConfig
 from bureau.api.mcp_server.gate import McpGate, McpRoute
 from bureau.api.mcp_server.server import REQUEST_MAX_BYTES, build_mcp_surface
 from bureau.api.serializers import (
@@ -25,9 +26,11 @@ from bureau.api.serializers import (
     serialize_interview_finish,
     serialize_interview_start,
     serialize_interview_state,
+    serialize_probe,
     serialize_project,
     serialize_run,
     serialize_run_detail,
+    serialize_telemetry,
 )
 from bureau.exceptions import (
     BureauError,
@@ -36,14 +39,17 @@ from bureau.exceptions import (
     InvalidRequestError,
     NotFoundError,
     PacketIntegrityError,
+    ProbesDisabledError,
     StorageUnavailableError,
     UnauthenticatedError,
 )
-from bureau.models import ArtifactKind, ProjectGate, RunStatus, RuntimeId, WorkflowId
+from bureau.models import ArtifactKind, HostMetrics, ProjectGate, RunStatus, RuntimeId, WorkflowId
 from bureau.providers.external_context import (
     ExternalContextBridge,
     NullExternalContextBridge,
 )
+from bureau.providers.host_metrics import read_host_metrics
+from bureau.providers.http_probe import HttpProbeClient
 from bureau.providers.webhook_notifier import NullWebhookNotifier, WebhookNotifier
 from bureau.repositories.protocols import Store
 from bureau.rules.interview import SpecSlot
@@ -52,7 +58,7 @@ from bureau.rules.webhooks import (
     WEBHOOK_SECRET_MIN_BYTES,
     signature_matches,
 )
-from bureau.services import control_plane, interviews, webhooks
+from bureau.services import control_plane, interviews, ops, webhooks
 
 
 class GatePayload(BaseModel):
@@ -122,6 +128,15 @@ class CheckpointDecideBody(BaseModel):
     decision: str = Field(min_length=1, max_length=2000)
 
 
+class ProbeUpsertBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    slug: str = Field(min_length=1, max_length=63, pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+    display_name: str = Field(min_length=1, max_length=120)
+    target_url: str = Field(min_length=1, max_length=2000)
+    expected_status: int = Field(default=200, ge=100, le=599)
+    enabled: bool = True
+
+
 DELIVERY_KEY_PATTERN = r"^[A-Za-z0-9._:-]{1,128}$"
 WEBHOOK_ACTOR_PATTERN = r"^[A-Za-z0-9._@:-]{1,64}$"
 
@@ -176,6 +191,8 @@ def _inbound_action(
 def _http_status_for_error(exc: BureauError) -> int:
     if isinstance(exc, UnauthenticatedError):
         return 401
+    if isinstance(exc, ProbesDisabledError):
+        return 403
     if isinstance(exc, NotFoundError):
         return 404
     if isinstance(exc, ConflictError):
@@ -194,6 +211,9 @@ def create_app(
     external_context: ExternalContextBridge | None = None,
     webhook_secret: bytes | None = None,
     notifier: WebhookNotifier | None = None,
+    probe_client: HttpProbeClient | None = None,
+    host_reader: Callable[[], HostMetrics] | None = None,
+    auth: AuthConfig | None = None,
 ) -> FastAPI:
     if webhook_secret is not None and len(webhook_secret) < WEBHOOK_SECRET_MIN_BYTES:
         raise InvalidRequestError("webhook secret is too short")
@@ -203,6 +223,17 @@ def create_app(
     )
     cards: WebhookNotifier = notifier if notifier is not None else NullWebhookNotifier()
     surface = build_mcp_surface(store, external_context=bridge, notifier=cards)
+    prober: HttpProbeClient = probe_client if probe_client is not None else HttpProbeClient()
+    read_host: Callable[[], HostMetrics] = (
+        host_reader if host_reader is not None else read_host_metrics
+    )
+
+    # Open mode is exactly "no AuthConfig reached create_app" (R-12, D-13): anyone could then
+    # point the server at an internal address, so the two routes that make it fetch refuse.
+    # As a route dependency it runs before body validation, the store and any fetch.
+    def require_probe_fetch() -> None:
+        if auth is None:
+            raise ProbesDisabledError("probe fetches are disabled in open mode")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -385,6 +416,40 @@ def create_app(
             to_version=to_version,
         )
         return serialize_artifact_diff(diff)
+
+    @app.get("/v1/ops/probes")
+    def get_probes(limit: Annotated[int, Query(ge=1, le=200)] = 200) -> dict[str, Any]:
+        probes = ops.list_probes(store, limit=limit)
+        return {"probes": [serialize_probe(p) for p in probes]}
+
+    @app.post(
+        "/v1/ops/probes", status_code=201, dependencies=[Depends(require_probe_fetch)]
+    )
+    def post_probe(body: ProbeUpsertBody) -> dict[str, Any]:
+        probe = ops.upsert_probe(
+            store,
+            slug=body.slug,
+            display_name=body.display_name,
+            target_url=body.target_url,
+            expected_status=body.expected_status,
+            enabled=body.enabled,
+        )
+        return {"probe": serialize_probe(probe)}
+
+    @app.post("/v1/ops/probes/run", dependencies=[Depends(require_probe_fetch)])
+    def post_probes_run() -> dict[str, Any]:
+        probes = ops.run_probes(store, prober)
+        return {"probes": [serialize_probe(p) for p in probes]}
+
+    @app.delete("/v1/ops/probes/{slug}")
+    def delete_probe(slug: str) -> dict[str, Any]:
+        ops.delete_probe(store, slug)
+        return {"deleted": True}
+
+    @app.get("/v1/ops/telemetry")
+    def get_telemetry() -> dict[str, Any]:
+        snapshot, host = ops.telemetry(store, read_host)
+        return serialize_telemetry(snapshot, host)
 
     # Reads the raw body itself: the signature covers the exact bytes, and it is checked
     # before any parsing, so an unsigned caller never reaches the schema or the store.

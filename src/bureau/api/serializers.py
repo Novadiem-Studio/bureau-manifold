@@ -10,6 +10,9 @@ from bureau.models import (
     Checkpoint,
     Command,
     GateRun,
+    HealthProbe,
+    HostMetrics,
+    OpsSnapshot,
     Project,
     Run,
     RunDecision,
@@ -222,6 +225,54 @@ def serialize_interview_finish(finished: InterviewFinish) -> dict[str, Any]:
         "run": serialize_run(finished.run),
         "spec": serialize_artifact(finished.spec, include_content=True),
         "checkpoint": serialize_checkpoint(finished.checkpoint),
+    }
+
+
+def serialize_probe(probe: HealthProbe) -> dict[str, Any]:
+    return {
+        "id": probe.id,
+        "slug": probe.slug,
+        "display_name": probe.display_name,
+        "target_url": probe.target_url,
+        "expected_status": probe.expected_status,
+        "enabled": probe.enabled,
+        "created_at": probe.created_at.isoformat(),
+        "last_checked_at": (
+            probe.last_checked_at.isoformat() if probe.last_checked_at is not None else None
+        ),
+        "last_outcome": probe.last_outcome,
+        "last_status": probe.last_status,
+        "last_latency_ms": probe.last_latency_ms,
+        "last_error_class": probe.last_error_class,
+    }
+
+
+def serialize_telemetry(snapshot: OpsSnapshot, host: HostMetrics) -> dict[str, Any]:
+    tokens = snapshot.tokens_24h
+    return {
+        "queue": {
+            "pending_jobs": snapshot.pending_jobs,
+            "active_leases": snapshot.active_leases,
+            "open_checkpoints": snapshot.open_checkpoints,
+            "open_spawns": snapshot.open_spawns,
+        },
+        "tokens_24h": {
+            "turns": tokens.turns,
+            "input_tokens": tokens.input_tokens,
+            "cache_create_tokens": tokens.cache_create_tokens,
+            "cache_read_tokens": tokens.cache_read_tokens,
+            "output_tokens": tokens.output_tokens,
+            "advisor_tokens": tokens.advisor_tokens,
+        },
+        "host": {
+            "load_avg_1m": host.load_avg_1m,
+            "load_avg_5m": host.load_avg_5m,
+            "load_avg_15m": host.load_avg_15m,
+            "cpu_count": host.cpu_count,
+            "cgroup_memory_current_bytes": host.cgroup_memory_current_bytes,
+            "cgroup_memory_max_bytes": host.cgroup_memory_max_bytes,
+            "cgroup_cpu_quota_cores": host.cgroup_cpu_quota_cores,
+        },
     }
 
 

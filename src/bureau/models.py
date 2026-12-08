@@ -177,6 +177,19 @@ class OpsSnapshot:
 
 
 @dataclass(frozen=True)
+class HostMetrics:
+    """Host load and cgroup v2 limits; each field is `None` where it cannot be read."""
+
+    load_avg_1m: float | None
+    load_avg_5m: float | None
+    load_avg_15m: float | None
+    cpu_count: int | None
+    cgroup_memory_current_bytes: int | None
+    cgroup_memory_max_bytes: int | None
+    cgroup_cpu_quota_cores: float | None
+
+
+@dataclass(frozen=True)
 class HealthProbe:
     id: int
     slug: str
