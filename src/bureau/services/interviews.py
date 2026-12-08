@@ -210,6 +210,7 @@ def ratify_spec(
     decision: str,
     source: DecidedSource,
     actor: str = "operator",
+    delivery_key: str | None = None,
 ) -> tuple[Checkpoint, bool]:
     """Decide a `grill` checkpoint: approve enqueues the build, revise reopens the interview."""
     transition = grill_transition(decision)
@@ -224,4 +225,5 @@ def ratify_spec(
         require_run_phase=RATIFICATION_PHASE,
         set_run_status=transition.run_status,
         set_run_phase=transition.run_phase,
+        delivery_key=delivery_key,
     )

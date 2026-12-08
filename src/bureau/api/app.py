@@ -11,11 +11,12 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from bureau.api.mcp_server.gate import McpGate, McpRoute
-from bureau.api.mcp_server.server import build_mcp_surface
+from bureau.api.mcp_server.server import REQUEST_MAX_BYTES, build_mcp_surface
 from bureau.api.serializers import (
     serialize_artifact,
     serialize_artifact_diff,
@@ -36,6 +37,7 @@ from bureau.exceptions import (
     NotFoundError,
     PacketIntegrityError,
     StorageUnavailableError,
+    UnauthenticatedError,
 )
 from bureau.models import ArtifactKind, ProjectGate, RunStatus, RuntimeId, WorkflowId
 from bureau.providers.external_context import (
@@ -44,7 +46,8 @@ from bureau.providers.external_context import (
 )
 from bureau.repositories.protocols import Store
 from bureau.rules.interview import SpecSlot
-from bureau.services import control_plane, interviews
+from bureau.rules.webhooks import SIGNATURE_HEADER, signature_matches
+from bureau.services import control_plane, interviews, webhooks
 
 
 class GatePayload(BaseModel):
@@ -114,7 +117,59 @@ class CheckpointDecideBody(BaseModel):
     decision: str = Field(min_length=1, max_length=2000)
 
 
+DELIVERY_KEY_PATTERN = r"^[A-Za-z0-9._:-]{1,128}$"
+WEBHOOK_ACTOR_PATTERN = r"^[A-Za-z0-9._@:-]{1,64}$"
+
+
+class WebhookCheckpointDecideBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["checkpoint_decide"]
+    delivery_key: str = Field(pattern=DELIVERY_KEY_PATTERN)
+    checkpoint_id: int = Field(ge=1)
+    decision: str = Field(min_length=1, max_length=2000)
+    actor: str = Field(default="webhook", pattern=WEBHOOK_ACTOR_PATTERN)
+
+
+class WebhookRunMessageBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["run_message"]
+    delivery_key: str = Field(pattern=DELIVERY_KEY_PATTERN)
+    run_slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,94}$")
+    message: str = Field(min_length=1, max_length=10000)
+    actor: str = Field(default="webhook", pattern=WEBHOOK_ACTOR_PATTERN)
+
+
+WEBHOOK_INBOUND_BODY: TypeAdapter[WebhookCheckpointDecideBody | WebhookRunMessageBody] = (
+    TypeAdapter(
+        Annotated[
+            WebhookCheckpointDecideBody | WebhookRunMessageBody,
+            Field(discriminator="action"),
+        ]
+    )
+)
+
+
+def _inbound_action(
+    body: WebhookCheckpointDecideBody | WebhookRunMessageBody,
+) -> webhooks.InboundAction:
+    if isinstance(body, WebhookCheckpointDecideBody):
+        return webhooks.InboundCheckpointDecide(
+            delivery_key=body.delivery_key,
+            checkpoint_id=body.checkpoint_id,
+            decision=body.decision,
+            actor=body.actor,
+        )
+    return webhooks.InboundRunMessage(
+        delivery_key=body.delivery_key,
+        run_slug=body.run_slug,
+        message=body.message,
+        actor=body.actor,
+    )
+
+
 def _http_status_for_error(exc: BureauError) -> int:
+    if isinstance(exc, UnauthenticatedError):
+        return 401
     if isinstance(exc, NotFoundError):
         return 404
     if isinstance(exc, ConflictError):
@@ -131,6 +186,7 @@ def create_app(
     *,
     close_store_on_shutdown: bool = False,
     external_context: ExternalContextBridge | None = None,
+    webhook_secret: bytes | None = None,
 ) -> FastAPI:
     # No env read here: the production entrypoint builds the bridge.
     bridge: ExternalContextBridge = (
@@ -151,9 +207,11 @@ def create_app(
 
     @app.exception_handler(BureauError)
     async def handle_bureau_error(_req: Request, exc: BureauError) -> JSONResponse:
+        status_code = _http_status_for_error(exc)
         return JSONResponse(
-            status_code=_http_status_for_error(exc),
+            status_code=status_code,
             content={"error": exc.code},
+            headers={"www-authenticate": "Bearer"} if status_code == 401 else None,
         )
 
     @app.get("/v1/health")
@@ -317,6 +375,29 @@ def create_app(
             to_version=to_version,
         )
         return serialize_artifact_diff(diff)
+
+    # Reads the raw body itself: the signature covers the exact bytes, and it is checked
+    # before any parsing, so an unsigned caller never reaches the schema or the store.
+    @app.post("/v1/webhooks/inbound")
+    async def post_webhook_inbound(request: Request) -> JSONResponse:
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > REQUEST_MAX_BYTES:
+                return JSONResponse(status_code=413, content={"error": "payload_too_large"})
+        body = bytes(buf)
+        # No secret configured: every call is refused, never accepted unsigned.
+        if webhook_secret is None or not signature_matches(
+            webhook_secret, "inbound", body, request.headers.get(SIGNATURE_HEADER)
+        ):
+            raise UnauthenticatedError("signature missing or invalid")
+        try:
+            parsed = WEBHOOK_INBOUND_BODY.validate_json(body)
+        except ValidationError:
+            # `from None`: the validation detail holds caller input and must not travel.
+            raise InvalidRequestError("webhook body refused") from None
+        status = await run_in_threadpool(webhooks.apply_inbound, store, _inbound_action(parsed))
+        return JSONResponse(status_code=200, content={"status": status})
 
     mcp_gate = McpGate(surface)
     app.router.routes.append(McpRoute("/", endpoint=mcp_gate))

@@ -21,6 +21,10 @@ class InvalidRequestError(BureauError):
     code = "invalid_request"
 
 
+class UnauthenticatedError(BureauError):
+    code = "unauthorized"
+
+
 class WrongPhaseError(ConflictError):
     code = "wrong_phase"
 
