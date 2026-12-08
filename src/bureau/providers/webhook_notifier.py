@@ -98,16 +98,20 @@ class HttpWebhookNotifier:
                 "content-type": "application/json",
                 SIGNATURE_HEADER: sign_body(self._secret, "outbound", body),
             }
-            with httpx2.Client(
-                timeout=TIMEOUT_SECONDS,
-                follow_redirects=False,
-                trust_env=False,
-                transport=self._transport,
-            ) as client:
-                response = client.post(self._url, content=body, headers=headers)
-            if not response.is_success:
-                raise httpx2.HTTPStatusError(
-                    "card refused", request=response.request, response=response
-                )
+            # Streamed and closed unread: the answer body is untrusted and unbounded, and only
+            # the status matters.
+            with (
+                httpx2.Client(
+                    timeout=TIMEOUT_SECONDS,
+                    follow_redirects=False,
+                    trust_env=False,
+                    transport=self._transport,
+                ) as client,
+                client.stream("POST", self._url, content=body, headers=headers) as response,
+            ):
+                if not response.is_success:
+                    raise httpx2.HTTPStatusError(
+                        "card refused", request=response.request, response=response
+                    )
         except Exception as exc:
             _log.warning("checkpoint card not delivered: %s", type(exc).__name__)

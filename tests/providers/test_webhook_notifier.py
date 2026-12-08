@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterator
 from datetime import UTC, datetime
 
 import httpx2
@@ -137,6 +138,41 @@ def test_a_failed_delivery_returns_normally_and_logs_only_the_type(
     assert record.getMessage() == f"checkpoint card not delivered: {error_type}"
     assert "thebureau.invalid" not in caplog.text
     assert SECRET.decode() not in caplog.text
+
+
+class _UnreadableBody(httpx2.SyncByteStream):
+    """An answer body that must never be read: iterating it records the read and raises."""
+
+    def __init__(self) -> None:
+        self.read_attempts = 0
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        self.read_attempts += 1
+        raise AssertionError("the answer body was read")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    ("status_code", "logged"),
+    [
+        pytest.param(200, [], id="answer-200"),
+        pytest.param(500, ["checkpoint card not delivered: HTTPStatusError"], id="answer-500"),
+    ],
+)
+def test_the_answer_body_is_closed_unread(
+    status_code: int, logged: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    answer = _UnreadableBody()
+    transport = httpx2.MockTransport(lambda _req: httpx2.Response(status_code, stream=answer))
+    notifier = HttpWebhookNotifier(URL, SECRET, transport=transport)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        notifier.checkpoint_opened(_run(), _checkpoint())
+    assert answer.read_attempts == 0
+    assert answer.closed
+    assert [r.getMessage() for r in caplog.records if r.name == LOGGER] == logged
 
 
 # --- env (AC-10 webhook half) ------------------------------------------------------------------
