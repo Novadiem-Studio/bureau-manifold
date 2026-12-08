@@ -21,6 +21,7 @@ from psycopg_pool import ConnectionPool
 
 from bureau.exceptions import (
     ConflictError,
+    DuplicateDeliveryError,
     InvalidRequestError,
     NotFoundError,
     StorageUnavailableError,
@@ -313,6 +314,21 @@ class PostgresStore:
             (run_id,),
         ).fetchone()
         return row is not None
+
+    def _claim_delivery_tx(self, conn: psycopg.Connection[Any], delivery_key: str) -> None:
+        # A concurrent claimant blocks on the unique index until the first commits or rolls
+        # back, so exactly one transaction gets the row back.
+        row = conn.execute(
+            """
+            insert into bureau.webhook_deliveries (delivery_key)
+            values (%s)
+            on conflict (delivery_key) do nothing
+            returning id
+            """,
+            (delivery_key,),
+        ).fetchone()
+        if row is None:
+            raise DuplicateDeliveryError("delivery already applied")
 
     def _insert_run_tx(
         self,
@@ -668,8 +684,11 @@ class PostgresStore:
         body_text: str,
         actor: str = "operator",
         enqueue: bool = True,
+        delivery_key: str | None = None,
     ) -> Command:
         with self._tx() as conn:
+            if delivery_key is not None:
+                self._claim_delivery_tx(conn, delivery_key)
             row = _must_row(
                 conn.execute(
                     """
@@ -1305,10 +1324,15 @@ class PostgresStore:
         require_run_phase: str | None = None,
         set_run_status: RunStatus | None = None,
         set_run_phase: str | None = None,
+        delivery_key: str | None = None,
     ) -> tuple[Checkpoint, bool]:
         with self._tx() as conn:
-            # Lock order on every write path: run row, then checkpoint row. The run_id is
-            # read unlocked first; a checkpoint never moves to another run.
+            # Lock order on every write path: delivery key (when given), then run row, then
+            # checkpoint row. The run_id is read unlocked first; a checkpoint never moves to
+            # another run. The claim shares this transaction, so any failure below rolls it
+            # back and leaves the key free for a retry.
+            if delivery_key is not None:
+                self._claim_delivery_tx(conn, delivery_key)
             owner = conn.execute(
                 "select run_id from bureau.checkpoints where id = %s", (checkpoint_id,)
             ).fetchone()

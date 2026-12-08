@@ -25,6 +25,10 @@ class WrongPhaseError(ConflictError):
     code = "wrong_phase"
 
 
+class DuplicateDeliveryError(ConflictError):
+    code = "duplicate_delivery"
+
+
 class SpecIncompleteError(InvalidRequestError):
     code = "spec_incomplete"
 

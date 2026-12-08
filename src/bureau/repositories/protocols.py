@@ -165,7 +165,11 @@ class Store(Protocol):
         body_text: str,
         actor: str = "operator",
         enqueue: bool = True,
-    ) -> Command: ...
+        delivery_key: str | None = None,
+    ) -> Command:
+        """When set, the key is claimed first in the same transaction; a key already claimed
+        raises `DuplicateDeliveryError` and writes nothing."""
+        ...
 
     def list_commands(self, run_id: int, *, unprocessed_only: bool = False) -> list[Command]: ...
 
@@ -282,9 +286,13 @@ class Store(Protocol):
         require_run_phase: str | None = None,
         set_run_status: RunStatus | None = None,
         set_run_phase: str | None = None,
+        delivery_key: str | None = None,
     ) -> tuple[Checkpoint, bool]:
         """Locks the run row, then the checkpoint. A non-open checkpoint returns `(cp, False)`
-        and writes nothing; otherwise a phase mismatch raises `WrongPhaseError`."""
+        and writes nothing; otherwise a phase mismatch raises `WrongPhaseError`.
+
+        When set, the key is claimed first in the same transaction; a key already claimed
+        raises `DuplicateDeliveryError` and writes nothing."""
         ...
 
     # Gate runs & Verdicts

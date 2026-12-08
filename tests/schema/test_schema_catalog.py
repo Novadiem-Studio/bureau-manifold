@@ -96,6 +96,51 @@ def test_identity_primary_keys_and_no_searchable_jsonb(
         assert json_cols == [("commands", "raw_payload", "jsonb")]
 
 
+def test_webhook_deliveries_is_unique_keyed_and_insert_only_for_the_service(
+    migrated_db_urls: dict[str, str],
+) -> None:
+    with psycopg.connect(migrated_db_urls["owner"]) as conn:
+        indexes = conn.execute(
+            """
+            select indexdef
+              from pg_indexes
+             where schemaname = 'bureau'
+               and tablename = 'webhook_deliveries'
+            """
+        ).fetchall()
+        assert any(
+            "UNIQUE INDEX" in str(defn) and "(delivery_key)" in str(defn) for (defn,) in indexes
+        ), indexes
+
+        id_col = conn.execute(
+            """
+            select data_type, is_identity, identity_generation
+              from information_schema.columns
+             where table_schema = 'bureau'
+               and table_name = 'webhook_deliveries'
+               and column_name = 'id'
+            """
+        ).fetchone()
+        assert id_col == ("bigint", "YES", "ALWAYS")
+
+        grants = conn.execute(
+            """
+            select privilege_type
+              from information_schema.role_table_grants
+             where grantee = 'bureau_service'
+               and table_schema = 'bureau'
+               and table_name = 'webhook_deliveries'
+            """
+        ).fetchall()
+        assert {str(p) for (p,) in grants} == {"SELECT", "INSERT"}
+
+        seq_usage = conn.execute(
+            "select has_sequence_privilege("
+            "'bureau_service', 'bureau.webhook_deliveries_id_seq', 'USAGE')"
+        ).fetchone()
+        assert seq_usage == (True,)
+
+
 def test_migration_runner_refuses_superuser_and_checksum_tampering(
     migrated_db_urls: dict[str, str],
     tmp_path: Path,
