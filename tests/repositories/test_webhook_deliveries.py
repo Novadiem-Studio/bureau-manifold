@@ -193,3 +193,60 @@ def test_failed_decision_frees_the_delivery_key_for_retry(
     assert applied is True
     assert (decided.id, decided.status, decided.decision_text) == (cp.id, "resolved", "approve")
     assert _deliveries(dsn) == ["dlv-atlas-0002"]
+
+
+def test_failed_append_frees_the_delivery_key_for_retry(
+    store: PostgresStore, migrated_db_urls: dict[str, str]
+) -> None:
+    dsn = migrated_db_urls["service"]
+    # An unknown run_id fails the commands foreign key after the claim; _tx maps it to
+    # InvalidRequestError and the claim rolls back with it.
+    with pytest.raises(InvalidRequestError):
+        store.append_command(
+            run_id=987654,
+            source="webhook",
+            kind="message",
+            body_text="Please also cover the export edge case",
+            delivery_key="dlv-atlas-0005",
+        )
+    assert _deliveries(dsn) == []
+
+    run = _run(store, "20261207-dlv-append-retry", enqueue=False)
+    command = store.append_command(
+        run_id=run.id,
+        source="webhook",
+        kind="message",
+        body_text="Please also cover the export edge case",
+        delivery_key="dlv-atlas-0005",
+    )
+    assert command.run_id == run.id
+    assert _commands(dsn, run.id, "message") == 1
+    assert _deliveries(dsn) == ["dlv-atlas-0005"]
+
+
+def test_already_resolved_checkpoint_consumes_the_delivery_key(
+    store: PostgresStore, migrated_db_urls: dict[str, str]
+) -> None:
+    dsn = migrated_db_urls["service"]
+    run = _run(store, "20261207-dlv-resolved", enqueue=False)
+    cp = store.create_checkpoint(
+        run_id=run.id, kind="routine", question="Ship it?", options=OPTIONS
+    )
+    store.decide_checkpoint(cp.id, decision_text="approve", source="web")
+    decides_before = _commands(dsn, run.id, "checkpoint_decide")
+    jobs_before = _jobs(dsn, run.id)
+
+    resolved, applied = store.decide_checkpoint(
+        cp.id, decision_text="hold", source="webhook", delivery_key="dlv-atlas-0006"
+    )
+    assert applied is False
+    assert (resolved.status, resolved.decision_text) == ("resolved", "approve")
+    assert _deliveries(dsn) == ["dlv-atlas-0006"]
+
+    with pytest.raises(DuplicateDeliveryError):
+        store.decide_checkpoint(
+            cp.id, decision_text="hold", source="webhook", delivery_key="dlv-atlas-0006"
+        )
+    assert _deliveries(dsn) == ["dlv-atlas-0006"]
+    assert _commands(dsn, run.id, "checkpoint_decide") == decides_before
+    assert _jobs(dsn, run.id) == jobs_before

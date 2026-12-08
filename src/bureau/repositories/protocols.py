@@ -289,10 +289,13 @@ class Store(Protocol):
         delivery_key: str | None = None,
     ) -> tuple[Checkpoint, bool]:
         """Locks the run row, then the checkpoint. A non-open checkpoint returns `(cp, False)`
-        and writes nothing; otherwise a phase mismatch raises `WrongPhaseError`.
+        and changes no checkpoint, command or job; otherwise a phase mismatch raises
+        `WrongPhaseError`.
 
         When set, the key is claimed first in the same transaction; a key already claimed
-        raises `DuplicateDeliveryError` and writes nothing."""
+        raises `DuplicateDeliveryError` and writes nothing. A `(cp, False)` return still
+        commits the claim: the delivery is consumed as already resolved. A raised error
+        rolls the claim back, leaving the key free for retry."""
         ...
 
     # Gate runs & Verdicts
