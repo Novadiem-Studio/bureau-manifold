@@ -6,12 +6,13 @@ runtime. Serves:
 - REST JSON control-plane routes under `/v1/*`.
 """
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from jwt import PyJWKClient
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -205,6 +206,15 @@ def _http_status_for_error(exc: BureauError) -> int:
     return 500
 
 
+def _sanitized_field(error: Mapping[str, Any]) -> dict[str, Any]:
+    """Only `loc` and `msg` leave: pydantic's `input`, `ctx` and `url` can carry caller values."""
+    loc = [part if type(part) is int else str(part) for part in error.get("loc", ())]
+    # The last element of an unknown key's loc is the caller's own key name.
+    if error.get("type") == "extra_forbidden" and loc:
+        loc = loc[:-1]
+    return {"loc": loc, "msg": str(error.get("msg", ""))}
+
+
 def create_app(
     store: Store,
     *,
@@ -261,6 +271,17 @@ def create_app(
             status_code=status_code,
             content={"error": exc.code},
             headers={"www-authenticate": "Bearer"} if status_code == 401 else None,
+        )
+
+    # Body (malformed JSON included), query and path errors on every route (issue #8).
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(_req: Request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "invalid_request",
+                "fields": [_sanitized_field(error) for error in exc.errors()],
+            },
         )
 
     @app.get("/v1/health")
