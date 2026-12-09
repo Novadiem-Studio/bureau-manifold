@@ -215,6 +215,38 @@ def _sanitized_field(error: Mapping[str, Any]) -> dict[str, Any]:
     return {"loc": loc, "msg": str(error.get("msg", ""))}
 
 
+# Every route's generated 422 response refers to these two component schemas; replacing them
+# once makes the published schema match the sanitized body instead of FastAPI's default.
+SANITIZED_422_SCHEMAS: dict[str, dict[str, Any]] = {
+    "HTTPValidationError": {
+        "title": "HTTPValidationError",
+        "type": "object",
+        "properties": {
+            "error": {"type": "string", "enum": ["invalid_request"], "title": "Error"},
+            "fields": {
+                "type": "array",
+                "items": {"$ref": "#/components/schemas/ValidationError"},
+                "title": "Fields",
+            },
+        },
+        "required": ["error", "fields"],
+    },
+    "ValidationError": {
+        "title": "ValidationError",
+        "type": "object",
+        "properties": {
+            "loc": {
+                "type": "array",
+                "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                "title": "Location",
+            },
+            "msg": {"type": "string", "title": "Message"},
+        },
+        "required": ["loc", "msg"],
+    },
+}
+
+
 def create_app(
     store: Store,
     *,
@@ -272,6 +304,20 @@ def create_app(
             content={"error": exc.code},
             headers={"www-authenticate": "Bearer"} if status_code == 401 else None,
         )
+
+    default_openapi = app.openapi
+
+    def openapi_with_sanitized_422() -> dict[str, Any]:
+        # FastAPI caches the generated dict, so the swap lands once and stays.
+        schema = default_openapi()
+        schemas = schema.get("components", {}).get("schemas", {})
+        for name, replacement in SANITIZED_422_SCHEMAS.items():
+            if name in schemas:
+                schemas[name] = replacement
+        return schema
+
+    # Safe: FastAPI documents replacing `app.openapi` as the way to customise the schema.
+    app.openapi = openapi_with_sanitized_422  # type: ignore[method-assign]
 
     # Body (malformed JSON included), query and path errors on every route (issue #8).
     @app.exception_handler(RequestValidationError)

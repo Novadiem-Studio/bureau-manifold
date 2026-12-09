@@ -124,6 +124,20 @@ def test_bad_query_parameter_is_sanitized() -> None:
     assert stub.calls == []
 
 
+def test_published_422_schema_matches_the_sanitized_body() -> None:
+    stub = _NoCallStore()
+    resp = _client(stub).get("/openapi.json")
+    assert resp.status_code == 200
+    doc = resp.json()
+    schemas = doc["components"]["schemas"]
+    assert set(schemas["HTTPValidationError"]["properties"]) == {"error", "fields"}
+    assert set(schemas["ValidationError"]["properties"]) == {"loc", "msg"}
+    run_422 = doc["paths"]["/v1/runs"]["post"]["responses"]["422"]
+    ref = run_422["content"]["application/json"]["schema"]["$ref"]
+    assert ref == "#/components/schemas/HTTPValidationError"
+    assert stub.calls == []
+
+
 def test_open_mode_non_json_probe_upsert_gets_the_sanitized_body() -> None:
     # FastAPI decodes a JSON body before the open-mode 403 dependency runs (prompt 05), so
     # non-JSON reaches the 422 handler; this pins that it is the sanitized one.
