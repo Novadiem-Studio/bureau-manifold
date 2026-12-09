@@ -12,6 +12,7 @@
   1. **100% of runs** record spawn-by-spawn token accounting and immutable per-round artifact snapshots in Postgres, including aborted or quota-paused runs.
   2. **Parked runs consume 0 processes and 0 tokens**; the worker exits at every human gate and resumes when a command arrives from the Web Console, bare-root MCP server, or chat webhook.
   3. **Conductor token share drops below 5%** of run tokens by moving workflow routing, packet staging, risk-surface scanning, and gate execution into deterministic code.
+  4. **Runs can be evaluated from the database alone**: review rounds and verdicts, findings by severity, gate timings, spawn timings and token costs per role and model are queryable in Postgres without reading log files, so runs and framework changes can be compared directly.
 
 ---
 

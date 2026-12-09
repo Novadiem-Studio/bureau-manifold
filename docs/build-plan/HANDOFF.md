@@ -3,7 +3,7 @@
 Cross-run baton for The Envoy. At adopt, read **only the last `##` section**.
 
 ## Standing Policy
-- One product run at a time unless `INDEX.md` explicitly marks product parallelism (`2b || 3a` after `2a` merges, if quota `< 50%`; sequential `2a -> 2b -> 2c -> 3a -> 3b -> 4a -> 4b` by default).
+- One product run at a time unless `INDEX.md` explicitly marks product parallelism (`2b || 3a` after `2a` merges, if quota `< 50%`; sequential `2a -> 2b -> 2d -> 3a -> 2c -> 3b -> 4a -> 4b` by default).
 - Fresh Delegate and fresh Conductor per run; fresh cold Challenger at every PR gate paired with green GitHub Actions CI on the exact head SHA.
 - Merge PRs strictly with `gh pr merge --merge` (merge commit, two parents). Never `--squash` or `--rebase`.
 - Public-repo cleanroom: zero private hostnames, IPs, credentials, or session URLs in tracked files.
