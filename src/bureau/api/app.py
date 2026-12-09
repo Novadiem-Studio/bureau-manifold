@@ -6,16 +6,19 @@ runtime. Serves:
 - REST JSON control-plane routes under `/v1/*`.
 """
 
+import json
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from jwt import PyJWKClient
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bureau.api.auth import AuthConfig, BearerAuthMiddleware, TokenVerifier
 from bureau.api.mcp_server.gate import McpGate, McpRoute
@@ -206,45 +209,60 @@ def _http_status_for_error(exc: BureauError) -> int:
     return 500
 
 
-def _sanitized_field(error: Mapping[str, Any]) -> dict[str, Any]:
+class ValidationErrorField(BaseModel):
+    """One entry of a sanitized 422: where the problem is and pydantic's message, nothing else."""
+
+    model_config = ConfigDict(extra="forbid")
+    loc: list[str | int]
+    msg: str
+
+
+class ValidationErrorBody(BaseModel):
+    """The one 422 shape on every route; it builds the response and the published schema."""
+
+    model_config = ConfigDict(extra="forbid")
+    error: Literal["invalid_request"]
+    fields: list[ValidationErrorField]
+
+
+OPENAPI_REF_TEMPLATE = "#/components/schemas/{model}"
+# FastAPI 0.165 (`fastapi/routing.py`) answers any body-parse failure other than a JSON decode
+# error (invalid UTF-8, nesting past the recursion limit) with this fixed 400 detail.
+FASTAPI_BODY_PARSE_DETAIL = "There was an error parsing the body"
+BODY_PARSE_FAILED_MSG = "Body could not be parsed"
+
+
+def _sanitized_field(error: Mapping[str, Any]) -> ValidationErrorField:
     """Only `loc` and `msg` leave: pydantic's `input`, `ctx` and `url` can carry caller values."""
     loc = [part if type(part) is int else str(part) for part in error.get("loc", ())]
     # The last element of an unknown key's loc is the caller's own key name.
     if error.get("type") == "extra_forbidden" and loc:
         loc = loc[:-1]
-    return {"loc": loc, "msg": str(error.get("msg", ""))}
+    return ValidationErrorField(loc=loc, msg=str(error.get("msg", "")))
 
 
-# Every route's generated 422 response refers to these two component schemas; replacing them
-# once makes the published schema match the sanitized body instead of FastAPI's default.
-SANITIZED_422_SCHEMAS: dict[str, dict[str, Any]] = {
-    "HTTPValidationError": {
-        "title": "HTTPValidationError",
-        "type": "object",
-        "properties": {
-            "error": {"type": "string", "enum": ["invalid_request"], "title": "Error"},
-            "fields": {
-                "type": "array",
-                "items": {"$ref": "#/components/schemas/ValidationError"},
-                "title": "Fields",
-            },
-        },
-        "required": ["error", "fields"],
-    },
-    "ValidationError": {
-        "title": "ValidationError",
-        "type": "object",
-        "properties": {
-            "loc": {
-                "type": "array",
-                "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
-                "title": "Location",
-            },
-            "msg": {"type": "string", "title": "Message"},
-        },
-        "required": ["loc", "msg"],
-    },
-}
+def _invalid_request_response(fields: list[ValidationErrorField]) -> JSONResponse:
+    body = ValidationErrorBody(error="invalid_request", fields=fields)
+    return JSONResponse(status_code=422, content=body.model_dump(mode="json"))
+
+
+def _sanitize_422_schemas(schema: dict[str, Any]) -> None:
+    """Point the shared 422 component at `ValidationErrorBody`'s own schema, in place.
+
+    Every route's generated 422 response refers to `HTTPValidationError`, so replacing that one
+    component covers them all. The model's `$defs` become sibling components, and FastAPI's
+    default `ValidationError` component is dropped once nothing refers to it any more.
+    """
+    schemas = schema.get("components", {}).get("schemas")
+    if not schemas or "HTTPValidationError" not in schemas:
+        return
+    body = ValidationErrorBody.model_json_schema(
+        ref_template=OPENAPI_REF_TEMPLATE, mode="serialization"
+    )
+    schemas.update(body.pop("$defs", {}))
+    schemas["HTTPValidationError"] = body
+    if '"#/components/schemas/ValidationError"' not in json.dumps(schema):
+        schemas.pop("ValidationError", None)
 
 
 def create_app(
@@ -310,10 +328,7 @@ def create_app(
     def openapi_with_sanitized_422() -> dict[str, Any]:
         # FastAPI caches the generated dict, so the swap lands once and stays.
         schema = default_openapi()
-        schemas = schema.get("components", {}).get("schemas", {})
-        for name, replacement in SANITIZED_422_SCHEMAS.items():
-            if name in schemas:
-                schemas[name] = replacement
+        _sanitize_422_schemas(schema)
         return schema
 
     # Safe: FastAPI documents replacing `app.openapi` as the way to customise the schema.
@@ -322,13 +337,18 @@ def create_app(
     # Body (malformed JSON included), query and path errors on every route (issue #8).
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_req: Request, exc: RequestValidationError) -> JSONResponse:
-        return JSONResponse(
-            status_code=422,
-            content={
-                "error": "invalid_request",
-                "fields": [_sanitized_field(error) for error in exc.errors()],
-            },
-        )
+        return _invalid_request_response([_sanitized_field(error) for error in exc.errors()])
+
+    # FastAPI raises its body-parse 400 as Starlette's HTTPException, so this replaces FastAPI's
+    # default handler for that class. Only the body-parse 400 becomes the sanitized 422; every
+    # other HTTPException (404, 405, any route's own) goes to FastAPI's default unchanged.
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(req: Request, exc: StarletteHTTPException) -> Response:
+        if exc.status_code == 400 and exc.detail == FASTAPI_BODY_PARSE_DETAIL:
+            return _invalid_request_response(
+                [ValidationErrorField(loc=["body"], msg=BODY_PARSE_FAILED_MSG)]
+            )
+        return await http_exception_handler(req, exc)
 
     @app.get("/v1/health")
     def health() -> dict[str, str]:
