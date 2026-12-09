@@ -7,14 +7,16 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # Our own CI box (self-hosted, label ci-box), the same box lineage.dog's repos use (#18).
+    runs-on: [self-hosted, ci-box]
     services:
       postgres:
         image: postgres:17-alpine
         env:
           POSTGRES_PASSWORD: postgres
+        # A dynamic host port: several jobs share the box, so a fixed 5432 would collide.
         ports:
-          - 5432:5432
+          - 5432
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
@@ -41,5 +43,5 @@ jobs:
       - name: Run full pytest suite against Postgres 17
         env:
           CI: "true"
-          BUREAU_TEST_ADMIN_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          BUREAU_TEST_ADMIN_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
         run: uv run pytest -v
