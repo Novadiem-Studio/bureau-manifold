@@ -12,18 +12,24 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, cast
 
+import anyio
+import anyio.to_thread
 import httpx2
 import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
+from fastapi import WebSocket
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from bureau.api.app import create_app
-from bureau.api.auth import AuthConfig
+from bureau.api.auth import AUTH_VERIFY_THREADS, AuthConfig
 from bureau.models import Command, HealthProbe, ProbeOutcome, Run
 from bureau.providers.http_probe import HttpProbeClient
 from bureau.repositories.protocols import Store
@@ -242,6 +248,7 @@ def _assert_fixed_401(resp: httpx2.Response | Any) -> None:
     assert resp.status_code == 401
     assert resp.content == UNAUTHORIZED
     assert resp.headers["www-authenticate"] == "Bearer"
+    assert resp.headers["content-type"] == "application/json"
     shown = [resp.text, *(f"{k}: {v}" for k, v in resp.headers.items())]
     for value in SECRETS_SHOWN:
         assert not any(value in part for part in shown)
@@ -359,3 +366,84 @@ def test_without_a_token_probe_upsert_and_run_are_401_and_fetch_nothing() -> Non
     _assert_fixed_401(client.post("/v1/ops/probes/run"))
     assert counter.requests == []
     assert stub.calls == []
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [pytest.param({}, id="no-token"), pytest.param(bearer_headers(HS_AUTH), id="valid-token")],
+)
+def test_a_websocket_never_reaches_the_app(headers: dict[str, str]) -> None:
+    # Fail-closed tightening of "non-http scopes pass through": a websocket route added later
+    # must not skip the gate, so every websocket is closed before the app sees it.
+    reached: list[str] = []
+    app = create_app(cast(Store, _StubStore()), auth=HS_AUTH)
+
+    @app.websocket("/v1/ws-probe")
+    async def ws_probe(websocket: WebSocket) -> None:
+        reached.append("handler")
+        await websocket.accept()
+        await websocket.send_text("atlas")
+        await websocket.close()
+
+    client = TestClient(app, base_url=BASE_URL)
+    with (
+        pytest.raises(WebSocketDisconnect) as caught,
+        client.websocket_connect("/v1/ws-probe", headers=headers) as ws,
+    ):
+        ws.receive_text()
+    assert caught.value.code == 1008
+    assert reached == []
+
+
+@pytest.mark.parametrize(
+    ("auth", "token", "jwks"),
+    [
+        pytest.param(JWKS_AUTH, rsa_token(kid="kid-junk-log-0001"), True, id="jwks-unknown-kid"),
+        pytest.param(
+            HS_AUTH, _hs(iss="https://idp-other.thebureau.invalid/"), False, id="hs-wrong-iss"
+        ),
+    ],
+)
+def test_a_refusal_logs_only_the_exception_class_name(
+    auth: AuthConfig, token: str, jwks: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    # A clock that jumps past the throttle on every read, so the refresh runs and pyjwt raises
+    # its own "Unable to find a signing key that matches: <kid>" (a message that names the kid).
+    ticks = iter(range(0, 10**6, 31))
+    jwks_client = CountingJwksClient(clock=lambda: float(next(ticks))) if jwks else None
+    client = _client(_StubStore(), auth, jwks_client=jwks_client)
+    _assert_fixed_401(client.get("/v1/projects", headers={"authorization": f"Bearer {token}"}))
+
+    ours = [r for r in caplog.records if r.name == "bureau.api.auth"]
+    assert ours, "a refusal is logged"
+    forbidden = (*SECRETS_SHOWN, "kid-junk-log-0001", "idp-other", token)
+    for record in caplog.records:
+        text = record.getMessage()
+        assert record.exc_info is None
+        for value in forbidden:
+            assert value not in text
+    assert all(r.getMessage().startswith("bearer token refused: ") for r in ours)
+
+
+def test_verification_runs_on_the_middlewares_own_limiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = anyio.to_thread.run_sync
+    limiters: list[Any] = []
+
+    async def spy(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if getattr(func, "__name__", "") == "verify":
+            limiters.append(kwargs.get("limiter"))
+        return await real(func, *args, **kwargs)
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", spy)
+    client = _client(_StubStore(), HS_AUTH)
+    for _ in range(2):
+        assert client.get("/v1/projects", headers=bearer_headers(HS_AUTH)).status_code == 200
+
+    assert len(limiters) == 2
+    first, second = limiters
+    assert first is second  # one limiter, owned by the middleware
+    assert isinstance(first, anyio.CapacityLimiter)
+    assert first.total_tokens == AUTH_VERIFY_THREADS

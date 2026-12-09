@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from jwt import PyJWKClientConnectionError
 
 from bureau.api.app import create_app
-from bureau.api.auth import JWKS_MIN_REFETCH_SECONDS, TokenVerifier
+from bureau.api.auth import JWKS_MIN_REFETCH_SECONDS, ThrottledJwksClient, TokenVerifier
 from bureau.repositories.protocols import Store
 from tests.api._auth_tokens import (
     JWKS,
@@ -130,3 +130,30 @@ def test_the_throttle_holds_through_the_middleware() -> None:
         assert resp.headers["www-authenticate"] == "Bearer"
     assert calls == []
     assert client.fetches <= 1
+
+
+def test_with_no_injected_client_the_verifier_builds_a_throttled_one_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built: list[ThrottledJwksClient] = []
+
+    def no_network(self: ThrottledJwksClient) -> Any:
+        built.append(self)
+        raise PyJWKClientConnectionError("offline in tests")
+
+    monkeypatch.setattr(ThrottledJwksClient, "_fetch_jwks", no_network)
+    verifier = TokenVerifier(JWKS_AUTH)
+    for _ in range(BURST):
+        with pytest.raises(PyJWKClientConnectionError):
+            verifier.verify(rsa_token())
+
+    # One client, built lazily on the first verify, and the 30 s window held the rest back.
+    assert len(built) == 1
+    [client] = built
+    assert type(client) is ThrottledJwksClient
+    assert client.uri == JWKS_AUTH.jwks_url
+    assert client.timeout == 5
+    assert client.jwk_set_cache is not None
+    assert client.jwk_set_cache.lifespan == 300
+    # cache_keys=False: pyjwt leaves get_signing_key unwrapped (an lru_cache has cache_info).
+    assert not hasattr(client.get_signing_key, "cache_info")

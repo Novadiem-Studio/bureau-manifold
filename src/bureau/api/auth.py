@@ -3,6 +3,12 @@
 Passing an `AuthConfig` to `create_app` is what turns open mode off (R-12) and installs
 `BearerAuthMiddleware`, which refuses every path outside `EXEMPT_PATHS` without a valid token.
 
+Scope types: only `lifespan` passes through untouched. A `websocket` scope is closed with 1008
+before the app sees it, and any other non-http type never reaches the app. This deliberately
+tightens the spec's "non-http scopes pass through": a websocket route added later must not
+skip the gate. Verification runs on its own `AUTH_VERIFY_THREADS` limiter, so a slow JWKS fetch
+cannot park the shared default threadpool that sync handlers and the exempt webhook use.
+
 JWKS refetch throttle (D-14d), read against the installed pyjwt 2.15.1 `jwt/jwks_client.py`:
 - pyjwt's own `cooldown_duration` (default 30 s) is measured from `_last_successful_fetch`,
   which is set only after a fetch succeeds (lines 127, 187, 290) and checked only on the
@@ -25,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+import anyio
 import anyio.to_thread
 import jwt
 from jwt import PyJWKClient, PyJWKClientConnectionError
@@ -44,11 +51,17 @@ OPEN_MODE = "open"
 
 HS256_SECRET_MIN_BYTES = 32
 JWKS_MIN_REFETCH_SECONDS = 30.0
+JWKS_CACHE_LIFESPAN_SECONDS = 300
+JWKS_FETCH_TIMEOUT_SECONDS = 5
 JWT_LEEWAY_SECONDS = 30
 TOKEN_MAX_BYTES = 8192
 HS_ALGORITHMS = ("HS256",)
 JWKS_ALGORITHMS = ("RS256", "ES256")
 REQUIRED_CLAIMS = ("exp", "iss", "aud")
+# Threads token verification may hold at once. A JWKS fetch can block up to its 5 s timeout;
+# with its own limiter, a burst of those waits here instead of in anyio's default pool (40).
+AUTH_VERIFY_THREADS = 8
+WS_POLICY_VIOLATION = 1008
 
 EXEMPT_PATHS = frozenset({"/v1/health", "/v1/webhooks/inbound"})
 # Must stay byte-identical to the 401 the app's BureauError handler emits (prompt 02).
@@ -114,20 +127,13 @@ class AuthConfig:
 class ThrottledJwksClient(PyJWKClient):
     """`PyJWKClient` whose network fetch attempts are at least `JWKS_MIN_REFETCH_SECONDS` apart."""
 
-    def __init__(
-        self,
-        jwks_url: str,
-        *,
-        clock: Callable[[], float] = time.monotonic,
-        headers: dict[str, Any] | None = None,
-    ) -> None:
+    def __init__(self, jwks_url: str, *, clock: Callable[[], float] = time.monotonic) -> None:
         super().__init__(
             jwks_url,
             cache_keys=False,
             cache_jwk_set=True,
-            lifespan=300,
-            headers=headers,
-            timeout=5,
+            lifespan=JWKS_CACHE_LIFESPAN_SECONDS,
+            timeout=JWKS_FETCH_TIMEOUT_SECONDS,
         )
         self._clock = clock
         self._last_attempt: float | None = None
@@ -218,14 +224,28 @@ async def _unauthorized(send: Send) -> None:
 
 
 class BearerAuthMiddleware:
-    """Pure ASGI, default-deny: every http path outside `EXEMPT_PATHS` needs a valid token."""
+    """Pure ASGI, default-deny: every http path outside `EXEMPT_PATHS` needs a valid token.
+
+    Only `lifespan` passes through; websockets are closed unseen (see the module docstring).
+    """
 
     def __init__(self, app: ASGIApp, verifier: TokenVerifier) -> None:
         self.app = app
         self.verifier = verifier
+        # Built outside a loop, anyio returns an adapter that binds on first use.
+        self.limiter = anyio.CapacityLimiter(AUTH_VERIFY_THREADS)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["path"] in EXEMPT_PATHS:
+        kind = scope["type"]
+        if kind == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        if kind == "websocket":
+            await send({"type": "websocket.close", "code": WS_POLICY_VIOLATION})
+            return
+        if kind != "http":
+            return
+        if scope["path"] in EXEMPT_PATHS:
             await self.app(scope, receive, send)
             return
         token = _bearer_token(scope)
@@ -234,7 +254,7 @@ class BearerAuthMiddleware:
             return
         try:
             # A JWKS fetch blocks, so verification never runs on the event loop.
-            await anyio.to_thread.run_sync(self.verifier.verify, token)
+            await anyio.to_thread.run_sync(self.verifier.verify, token, limiter=self.limiter)
         except Exception as exc:
             # Class name only: an exception message can carry the kid, issuer or URL.
             _log.info("bearer token refused: %s", type(exc).__name__)
