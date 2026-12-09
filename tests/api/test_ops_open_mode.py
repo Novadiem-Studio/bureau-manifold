@@ -2,8 +2,8 @@
 
 Open mode is exactly `create_app(..., auth=None)`. The probe upsert and the probe run refuse
 with 403 `{"error":"probes_disabled"}` before body validation, any store call or any fetch;
-listing, delete and telemetry stay open. With an `AuthConfig` passed (no bearer middleware until
-prompt 06) both answer and the run fetches once per enabled probe.
+listing, delete and telemetry stay open. With an `AuthConfig` passed, every request carries a
+valid bearer token; both then answer and the run fetches once per enabled probe.
 
 Every case uses a recording stub store and a counting `httpx2.MockTransport`; nothing leaves
 the process and no database is needed.
@@ -24,6 +24,7 @@ from bureau.api.auth import AuthConfig
 from bureau.models import HealthProbe, HostMetrics, OpsSnapshot, ProbeOutcome, TokenUsage
 from bureau.providers.http_probe import HttpProbeClient
 from bureau.repositories.protocols import Store
+from tests.api._auth_tokens import bearer_headers
 
 BASE_URL = "https://api.thebureau.invalid"
 STATUS_URL = "https://status.atlas-service.invalid/healthz"
@@ -156,7 +157,8 @@ def _client(
         host_reader=lambda: HOST,
         auth=auth,
     )
-    return TestClient(app, base_url=BASE_URL)
+    headers = bearer_headers(auth) if auth is not None else None
+    return TestClient(app, base_url=BASE_URL, headers=headers)
 
 
 def _upsert(slug: str = "atlas", url: str = STATUS_URL) -> dict[str, Any]:

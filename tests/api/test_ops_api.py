@@ -1,6 +1,6 @@
 """Ops REST routes on Postgres (AC-7 REST half, AC-8 DB half, AC-15(a) DB half).
 
-The app is built with an `AuthConfig` (prompt 06 adds bearer tokens to these requests) and an
+The app is built with an `AuthConfig` (every request carries a valid bearer token) and an
 `HttpProbeClient` over a counting `httpx2.MockTransport`, so probe targets never touch the
 network. Runs only with Postgres 17 (PR CI).
 """
@@ -19,6 +19,7 @@ from bureau.api.auth import AuthConfig
 from bureau.models import CheckpointOption, HostMetrics, Run, TokenUsage
 from bureau.providers.http_probe import HttpProbeClient
 from bureau.repositories.postgres import PostgresStore
+from tests.api._auth_tokens import bearer_headers
 
 pytestmark = pytest.mark.postgres
 
@@ -82,7 +83,8 @@ def _client(
         host_reader=lambda: HOST,
         auth=auth,
     )
-    return TestClient(app, base_url=BASE_URL)
+    headers = bearer_headers(auth) if auth is not None else None
+    return TestClient(app, base_url=BASE_URL, headers=headers)
 
 
 def _scalar(dsn: str, sql: str, params: tuple[object, ...] = ()) -> Any:

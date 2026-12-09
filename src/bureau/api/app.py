@@ -13,9 +13,10 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from jwt import PyJWKClient
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from bureau.api.auth import AuthConfig
+from bureau.api.auth import AuthConfig, BearerAuthMiddleware, TokenVerifier
 from bureau.api.mcp_server.gate import McpGate, McpRoute
 from bureau.api.mcp_server.server import REQUEST_MAX_BYTES, build_mcp_surface
 from bureau.api.serializers import (
@@ -214,6 +215,7 @@ def create_app(
     probe_client: HttpProbeClient | None = None,
     host_reader: Callable[[], HostMetrics] | None = None,
     auth: AuthConfig | None = None,
+    jwks_client: PyJWKClient | None = None,
 ) -> FastAPI:
     if webhook_secret is not None and len(webhook_secret) < WEBHOOK_SECRET_MIN_BYTES:
         raise InvalidRequestError("webhook secret is too short")
@@ -245,6 +247,12 @@ def create_app(
                 store.close()
 
     app = FastAPI(title="The Bureau: Manifold", version="2.0.0a1", lifespan=lifespan)
+    if auth is not None:
+        # Wraps every route, `/`, `/mcp` and the docs included; only EXEMPT_PATHS pass bare.
+        # `jwks_client` is the only JWKS seam and is ignored in open mode.
+        app.add_middleware(
+            BearerAuthMiddleware, verifier=TokenVerifier(auth, jwks_client=jwks_client)
+        )
 
     @app.exception_handler(BureauError)
     async def handle_bureau_error(_req: Request, exc: BureauError) -> JSONResponse:
