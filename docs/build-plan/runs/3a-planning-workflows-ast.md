@@ -3,7 +3,7 @@
 Phase: Milestone 3 — Full Engineering Workflows
 Status: pending
 Size: M (3 chunks)
-Depends on: 2a (scheduled sequentially after 2c by default)
+Depends on: 2a (scheduled sequentially after 2d, before 2c, by default)
 Workflow & Plan: `execute-plan` on `docs/plans/todo/05-planning-workflows-and-ast-preflight.md`
 
 ## Why this run exists

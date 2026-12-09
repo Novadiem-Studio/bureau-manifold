@@ -2,7 +2,7 @@
 
 - **Campaign Run:** `4b`
 - **Milestone / Criteria:** Milestone 4 (`AC-14`)
-- **Depends on:** `2c` and `4a`
+- **Depends on:** `2c`, `2d` and `4a`
 - **Primary Owner Domain:** Ops / Infrastructure (`The Mechanic`)
 
 ## 1. Objective
@@ -10,7 +10,7 @@ Package The Bureau: Manifold (2.0) for self-hosted and dedicated Linux server de
 
 ## 2. Scope & Chunks
 1. **C1 — Unified Backend Image, Worker CLI Loop & Compose Templates (`Mechanic`):**
-   - Add `src/bureau/worker/main.py` (graceful `SIGTERM`-aware polling/listen loop with heartbeat file probe for container healthchecks) and `src/bureau/api/main.py` (production `uvicorn` entrypoint reading `BUREAU_DATABASE_URL`).
+   - Extend the entrypoints added by plan 09: give `src/bureau/worker/main.py` a graceful `SIGTERM`-aware polling/listen loop with heartbeat file probe for container healthchecks, and give `src/bureau/api/main.py` the remaining production env wiring (webhook secret, notifier with log redaction and an overall timeout, external-context bridge per issue 9, Host allowlist, proxied bind).
    - Add root `Dockerfile`, `web/Dockerfile`, `deploy/compose.yaml` (`pgvector/pgvector:pg17`, `api`, `worker`, `web`, named `0700` data/worktree volumes, healthchecks), and `.env.example` using invented placeholder hostnames (`console.example.test`, `mcp.example.test`).
 2. **C2 — Nightly Encrypted Offsite Backup & Scratch Restore Verification (`Mechanic`):**
    - Add `deploy/backup/pg-backup.sh` and `deploy/backup/restore-check.sh` (dumps `bureau` database + roles manifest, verifies non-shrinking dump size, encrypts archive with `age` / AES-256-GCM before S3/R2 upload when configured, and proves round-trip restore into a throwaway database).
