@@ -96,6 +96,94 @@ def test_identity_primary_keys_and_no_searchable_jsonb(
         assert json_cols == [("commands", "raw_payload", "jsonb")]
 
 
+def test_webhook_deliveries_is_unique_keyed_and_insert_only_for_the_service(
+    migrated_db_urls: dict[str, str],
+) -> None:
+    with psycopg.connect(migrated_db_urls["owner"]) as conn:
+        indexes = conn.execute(
+            """
+            select indexdef
+              from pg_indexes
+             where schemaname = 'bureau'
+               and tablename = 'webhook_deliveries'
+            """
+        ).fetchall()
+        assert any(
+            "UNIQUE INDEX" in str(defn) and "(delivery_key)" in str(defn) for (defn,) in indexes
+        ), indexes
+
+        id_col = conn.execute(
+            """
+            select data_type, is_identity, identity_generation
+              from information_schema.columns
+             where table_schema = 'bureau'
+               and table_name = 'webhook_deliveries'
+               and column_name = 'id'
+            """
+        ).fetchone()
+        assert id_col == ("bigint", "YES", "ALWAYS")
+
+        grants = conn.execute(
+            """
+            select privilege_type
+              from information_schema.role_table_grants
+             where grantee = 'bureau_service'
+               and table_schema = 'bureau'
+               and table_name = 'webhook_deliveries'
+            """
+        ).fetchall()
+        assert {str(p) for (p,) in grants} == {"SELECT", "INSERT"}
+
+        seq_usage = conn.execute(
+            "select has_sequence_privilege("
+            "'bureau_service', 'bureau.webhook_deliveries_id_seq', 'USAGE')"
+        ).fetchone()
+        assert seq_usage == (True,)
+
+
+def test_health_probes_carry_the_latest_result_columns(
+    migrated_db_urls: dict[str, str],
+) -> None:
+    with psycopg.connect(migrated_db_urls["owner"]) as conn:
+        rows = conn.execute(
+            """
+            select column_name, data_type, is_nullable
+              from information_schema.columns
+             where table_schema = 'bureau'
+               and table_name = 'health_probes'
+               and starts_with(column_name, 'last_')
+            """
+        ).fetchall()
+        # 0004's telemetry indexes, as pg_get_indexdef renders them on Postgres 17.
+        spawn_indexes: dict[str, str] = dict(
+            conn.execute(
+                """
+                select indexname, indexdef
+                  from pg_indexes
+                 where schemaname = 'bureau'
+                   and tablename = 'spawns'
+                   and indexname in ('spawns_started_at_idx', 'spawns_open_idx')
+                """
+            ).fetchall()
+        )
+    assert spawn_indexes == {
+        "spawns_started_at_idx": (
+            "CREATE INDEX spawns_started_at_idx ON bureau.spawns USING btree (started_at)"
+        ),
+        "spawns_open_idx": (
+            "CREATE INDEX spawns_open_idx ON bureau.spawns USING btree (id)"
+            " WHERE (status = 'started'::text)"
+        ),
+    }
+    assert {(str(n), str(t), str(nl)) for n, t, nl in rows} == {
+        ("last_checked_at", "timestamp with time zone", "YES"),
+        ("last_outcome", "text", "YES"),
+        ("last_status", "integer", "YES"),
+        ("last_latency_ms", "integer", "YES"),
+        ("last_error_class", "text", "YES"),
+    }
+
+
 def test_migration_runner_refuses_superuser_and_checksum_tampering(
     migrated_db_urls: dict[str, str],
     tmp_path: Path,

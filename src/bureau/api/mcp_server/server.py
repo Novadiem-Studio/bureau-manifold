@@ -67,6 +67,7 @@ from bureau.providers.external_context import (
     ExternalContextBridge,
     NullExternalContextBridge,
 )
+from bureau.providers.webhook_notifier import NullWebhookNotifier, WebhookNotifier
 from bureau.repositories.protocols import Store
 from bureau.services import control_plane, interviews
 
@@ -135,7 +136,7 @@ def _parse_arguments(params: types.CallToolRequestParams) -> ToolArguments | str
 
 
 def _dispatch_sync(
-    store: Store, bridge: ExternalContextBridge, args: ToolArguments
+    store: Store, bridge: ExternalContextBridge, notifier: WebhookNotifier, args: ToolArguments
 ) -> dict[str, Any]:
     # Runs in an `anyio.to_thread` worker: the bridge drives its own `anyio.run`.
     match args:
@@ -182,7 +183,9 @@ def _dispatch_sync(
             )
             return serialize_interview_state(state)
         case InterviewFinishArgs():
-            finished = interviews.finish_interview(store, run_slug=args.run_slug)
+            finished = interviews.finish_interview(
+                store, run_slug=args.run_slug, notifier=notifier
+            )
             return serialize_interview_finish(finished)
         case RunCreateArgs():
             run = control_plane.create_run(
@@ -266,6 +269,7 @@ class McpSurface:
     server: Server[Any]
     store: Store
     external_context: ExternalContextBridge = field(default_factory=NullExternalContextBridge)
+    notifier: WebhookNotifier = field(default_factory=NullWebhookNotifier)
     waiting: int = 0
     _slots: anyio.Semaphore | None = field(default=None, repr=False)
     _manager: StreamableHTTPSessionManager | None = field(default=None, repr=False)
@@ -328,7 +332,7 @@ class McpSurface:
 
         try:
             payload = await anyio.to_thread.run_sync(
-                _dispatch_sync, self.store, self.external_context, parsed
+                _dispatch_sync, self.store, self.external_context, self.notifier, parsed
             )
         except Exception as exc:
             return tool_error(_error_code(exc))
@@ -338,7 +342,10 @@ class McpSurface:
 
 
 def build_mcp_surface(
-    store: Store, *, external_context: ExternalContextBridge | None = None
+    store: Store,
+    *,
+    external_context: ExternalContextBridge | None = None,
+    notifier: WebhookNotifier | None = None,
 ) -> McpSurface:
     listing = types.ListToolsResult(tools=[d.tool for d in TOOLS])
 
@@ -373,5 +380,6 @@ def build_mcp_surface(
         external_context=(
             external_context if external_context is not None else NullExternalContextBridge()
         ),
+        notifier=notifier if notifier is not None else NullWebhookNotifier(),
     )
     return surface

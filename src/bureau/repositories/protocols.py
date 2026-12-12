@@ -21,7 +21,10 @@ from bureau.models import (
     DecidedSource,
     FindingInput,
     GateRun,
+    HealthProbe,
     LeasedJob,
+    OpsSnapshot,
+    ProbeOutcome,
     Project,
     ProjectGate,
     ReviewMode,
@@ -165,7 +168,11 @@ class Store(Protocol):
         body_text: str,
         actor: str = "operator",
         enqueue: bool = True,
-    ) -> Command: ...
+        delivery_key: str | None = None,
+    ) -> Command:
+        """When set, the key is claimed first in the same transaction; a key already claimed
+        raises `DuplicateDeliveryError` and writes nothing."""
+        ...
 
     def list_commands(self, run_id: int, *, unprocessed_only: bool = False) -> list[Command]: ...
 
@@ -212,6 +219,44 @@ class Store(Protocol):
     def terminate_open_spawns(self, run_id: int) -> int: ...
 
     def list_spawns(self, run_id: int) -> list[SpawnRecord]: ...
+
+    # Health probes & ops telemetry
+    def upsert_health_probe(
+        self,
+        *,
+        slug: str,
+        display_name: str,
+        target_url: str,
+        expected_status: int,
+        enabled: bool,
+    ) -> HealthProbe:
+        """Insert or update by slug. An update that changes `target_url` or `expected_status`
+        clears the latest result (`last_*`); one that changes only `display_name` or `enabled`
+        keeps it."""
+        ...
+
+    def list_health_probes(
+        self, *, enabled_only: bool = False, limit: int = 200
+    ) -> list[HealthProbe]: ...
+
+    def delete_health_probe(self, slug: str) -> bool: ...
+
+    def record_probe_result(
+        self,
+        probe_id: int,
+        *,
+        checked_url: str,
+        checked_expected_status: int,
+        outcome: ProbeOutcome,
+        status: int | None,
+        latency_ms: int | None,
+        error_class: str | None,
+    ) -> None:
+        """Write the latest result. A no-op when the probe was deleted mid-run, or when its
+        `target_url` / `expected_status` no longer match what was checked (edited mid-run)."""
+        ...
+
+    def get_ops_snapshot(self) -> OpsSnapshot: ...
 
     # Immutable artifacts
     def save_artifact(
@@ -282,9 +327,16 @@ class Store(Protocol):
         require_run_phase: str | None = None,
         set_run_status: RunStatus | None = None,
         set_run_phase: str | None = None,
+        delivery_key: str | None = None,
     ) -> tuple[Checkpoint, bool]:
         """Locks the run row, then the checkpoint. A non-open checkpoint returns `(cp, False)`
-        and writes nothing; otherwise a phase mismatch raises `WrongPhaseError`."""
+        and changes no checkpoint, command or job; otherwise a phase mismatch raises
+        `WrongPhaseError`.
+
+        When set, the key is claimed first in the same transaction; a key already claimed
+        raises `DuplicateDeliveryError` and writes nothing. A `(cp, False)` return still
+        commits the claim: the delivery is consumed as already resolved. A raised error
+        rolls the claim back, leaving the key free for retry."""
         ...
 
     # Gate runs & Verdicts

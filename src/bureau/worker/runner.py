@@ -28,14 +28,24 @@ from __future__ import annotations
 
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 
 from bureau.exceptions import BureauError, ConflictError, InvalidRequestError
-from bureau.models import CheckpointOption, Command, Project, Run, WorkflowId
+from bureau.models import (
+    Checkpoint,
+    CheckpointKind,
+    CheckpointOption,
+    Command,
+    Project,
+    Run,
+    RunStatus,
+    WorkflowId,
+)
 from bureau.providers.base import GuaranteedSpawnRunner, RuntimeProvider, SpawnSpec
+from bureau.providers.webhook_notifier import NullWebhookNotifier, WebhookNotifier
 from bureau.repositories.protocols import Store
 from bureau.rules.interview import INTAKE_PHASES, compose_cold_task_md, compose_task_brief
 from bureau.rules.pairing import verify_terminal_pairing
@@ -133,9 +143,13 @@ class StepWorker:
         stage_root: Path | None = None,
         lease_seconds: int = 300,
         sandbox: ExecutionSandbox | None = None,
+        notifier: WebhookNotifier | None = None,
     ) -> None:
         self._worker_id = worker_id
         self._store = store
+        self._notifier: WebhookNotifier = (
+            notifier if notifier is not None else NullWebhookNotifier()
+        )
         self._sandbox: ExecutionSandbox = (
             sandbox if sandbox is not None else LocalSubprocessSandbox(git_manager)
         )
@@ -431,8 +445,8 @@ class StepWorker:
                 assert_wt, github_repo=project.github_repo, branch=assert_branch
             )
             diff_art = self._store.get_artifact(current.id, kind="diff", name="diff.patch")
-            self._store.create_checkpoint(
-                run_id=current.id,
+            self._open_checkpoint(
+                current,
                 kind="external_action",
                 artifact_version_id=diff_art.id if diff_art is not None else None,
                 question=(
@@ -451,9 +465,6 @@ class StepWorker:
                         label="Hold PR open without merging",
                     ),
                 ),
-            )
-            self._store.update_run_state(
-                current.id,
                 status="awaiting_human",
                 phase="awaiting_merge_approval",
             )
@@ -705,9 +716,35 @@ class StepWorker:
         )
         return False, summary
 
-    def _park_for_human_escalation(self, run: Run, *, question: str) -> None:
-        self._store.create_checkpoint(
+    def _open_checkpoint(
+        self,
+        run: Run,
+        *,
+        kind: CheckpointKind,
+        question: str,
+        options: Sequence[CheckpointOption] = (),
+        signals: Sequence[int] = (),
+        artifact_version_id: int | None = None,
+        status: RunStatus,
+        phase: str,
+    ) -> Checkpoint:
+        """Open a checkpoint, park the run, then send the card. The card goes out only once the
+        run reads `status` / `phase`, so a chat answer never races the state write."""
+        cp = self._store.create_checkpoint(
             run_id=run.id,
+            kind=kind,
+            question=question,
+            options=options,
+            signals=signals,
+            artifact_version_id=artifact_version_id,
+        )
+        updated = self._store.update_run_state(run.id, status=status, phase=phase)
+        self._notifier.checkpoint_opened(updated, cp)
+        return cp
+
+    def _park_for_human_escalation(self, run: Run, *, question: str) -> None:
+        self._open_checkpoint(
+            run,
             kind="genuine_fork",
             question=question,
             options=(
@@ -715,9 +752,8 @@ class StepWorker:
                 CheckpointOption(ordinal=2, option_key="cancel", label="Cancel run"),
             ),
             signals=(1,),
-        )
-        self._store.update_run_state(
-            run.id, status="awaiting_human", phase="awaiting_adjudication"
+            status="awaiting_human",
+            phase="awaiting_adjudication",
         )
 
     def _handle_merge_decision(
@@ -738,14 +774,15 @@ class StepWorker:
         decision = (latest_cp.decision_text or "").strip().lower()
         if decision != "approve":
             # Create a fresh open checkpoint so a later `resume` can still approve merge
-            self._store.create_checkpoint(
-                run_id=run.id,
+            self._open_checkpoint(
+                run,
                 kind="external_action",
                 artifact_version_id=latest_cp.artifact_version_id,
                 question=latest_cp.question,
                 options=latest_cp.options,
+                status="paused",
+                phase="held_before_merge",
             )
-            self._store.update_run_state(run.id, status="paused", phase="held_before_merge")
             return
 
         if run.head_sha is None or run.pr_number is None or run.branch is None:

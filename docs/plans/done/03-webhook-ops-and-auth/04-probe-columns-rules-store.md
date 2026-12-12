@@ -1,0 +1,37 @@
+# 04 — bureau-manifold: probe result columns, telemetry indexes, models, rules and store methods (C2a)
+
+Coder: The Systemsmith
+Model tier: strong (opus), the Systemsmith role default
+Execution-profile: role-default
+Repo plan doc: `../03-webhook-ops-and-auth.md` (Phase 2 / C2a; where it differs from this prompt, this prompt wins, see 00-index). Run design spec (not in this repo; every contract you need is written out in this prompt, and the spec IDs below are labels only): § Data models (`bureau.health_probes`, Indexes, Python models), R-5, R-6, R-10, D-4, AC-7 (unit rules half), AC-8 (unit parsers + snapshot), AC-13 (second half). Analog to mirror: `upsert_project` / `list_projects` (`src/bureau/repositories/postgres.py:199-271`) and `src/bureau/rules/interview.py` for pure validation helpers.
+Reviewability: primary files one migration, `models.py`, `rules/probes.py`, `rules/telemetry.py`, `protocols.py`, `postgres.py` (five methods) and four test files; no generated files. Stop before any HTTP client, service, route or host reader (prompt 05).
+
+Context: `bureau.health_probes` already exists (`migrations/0001_initial.sql:369-377`: `id, slug, display_name, target_url, expected_status, enabled, created_at`) and `Store` has no probe methods yet. Existing 0001 grants already cover it for `bureau_service` (select/insert/update/delete), so 0004 adds no table and no grants. Public repo: invented slugs/hosts only (`https://status.atlas-service.invalid/healthz`). 0003 is applied: never edit it.
+
+## Do
+
+1. `migrations/0004_probe_last_result_and_telemetry_indexes.sql` (new). Header says it adds no new table, so no grants (as 0002 does). `alter table bureau.health_probes add column` for: `last_checked_at timestamptz`; `last_outcome text check (last_outcome is null or last_outcome in ('up','down','error'))`; `last_status integer check (last_status is null or last_status between 100 and 599)`; `last_latency_ms integer check (last_latency_ms is null or last_latency_ms >= 0)`; `last_error_class text check (last_error_class is null or last_error_class ~ '^[A-Za-z_][A-Za-z0-9_]{0,63}$')`. Then `create index spawns_started_at_idx on bureau.spawns (started_at);` and `create index spawns_open_idx on bureau.spawns (id) where status = 'started';`. Plain DDL only.
+2. `src/bureau/models.py`: `ProbeOutcome = Literal["up","down","error"]`; `HealthProbe` (all 12 columns: the 7 existing plus the 5 `last_*`); `OpsSnapshot(pending_jobs, active_leases, open_checkpoints, open_spawns, tokens_24h: TokenUsage)` reusing `TokenUsage` (`models.py:160-166`; `turns` summed too). Follow the dataclass/pydantic style of the neighbouring models. (`HostMetrics` is prompt 05's.)
+3. `src/bureau/rules/probes.py` (new, pure; `urllib.parse` is forbidden in `rules/`, `tests/test_layering.py:25`):
+   - `classify_probe(expected_status: int, observed_status: int | None) -> ProbeOutcome`: `up` when equal, `down` for any other status, `error` with no status.
+   - `validate_probe_url(url: str) -> str`: strip, then require regex `^https?://[^/@\s?#]+(?:[/?][^\s#]*)?$` and at most 2,000 characters; refuse userinfo, a fragment, a non-http(s) scheme, a missing host; raise `InvalidRequestError` with one fixed message that never echoes the URL.
+   - `PROBE_DEADLINE_ERROR_CLASS = "ProbeRunDeadlineExceeded"`.
+   - `probe_error_class(name: str) -> str`: replace every char outside `[A-Za-z0-9_]` with `_`, prefix `_` when the result is empty or starts with a digit, truncate to 64 characters; the result always matches `^[A-Za-z_][A-Za-z0-9_]{0,63}$`.
+4. `src/bureau/rules/telemetry.py` (new, pure): `parse_cgroup_memory(text) -> int | None` (`"max\n"` -> `None`, `"1048576\n"` -> 1048576, garbage -> `None`); `parse_cgroup_cpu_max(text) -> float | None` (`"max 100000"` -> `None`, `"200000 100000"` -> 2.0, garbage or zero period -> `None`).
+5. `src/bureau/repositories/protocols.py` + `postgres.py`: `upsert_health_probe(*, slug, display_name, target_url, expected_status, enabled) -> HealthProbe` (`insert ... on conflict (slug) do update`); `list_health_probes(*, enabled_only: bool = False, limit: int = 200) -> list[HealthProbe]` ordered by slug; `delete_health_probe(slug) -> bool`; `record_probe_result(probe_id, *, outcome, status, latency_ms, error_class) -> None` (update by id, sets `last_checked_at = now()`; zero rows is fine, the probe was deleted mid-run); `get_ops_snapshot() -> OpsSnapshot`: one statement of scalar subqueries: pending jobs, leased jobs with `lease_expires_at > now()`, open checkpoints, `status = 'started'` spawns, and `coalesce(sum(...), 0)` of the six `TokenUsage` fields over `started_at >= now() - interval '24 hours'`. Read the real `jobs`/`checkpoints`/`spawns` column and status names in `0001_initial.sql` before writing the SQL (do not guess "open").
+6. Tests (new unless noted):
+   - `tests/rules/test_probe_rules.py` (unit): `classify_probe` cases; `validate_probe_url` refusals (`https://u:p@x.invalid/`, a fragment, `ftp://`, no host, 2,001 chars) and an accepted URL; `probe_error_class`: 100-char name -> 64 chars, non-ASCII and digit-leading names give results matching the 0004 regex, `ConnectTimeout` unchanged.
+   - `tests/rules/test_telemetry_rules.py` (unit): the parser cases above.
+   - `tests/repositories/test_ops_store.py` (DB): upsert twice keeps one row (second post updates); list and `enabled_only`; delete; record-result round trip; `get_ops_snapshot` with spec AC-8's seeded rows: one pending job, one leased job with a future lease, one expired lease, two open checkpoints, one `started` spawn, one complete spawn 2 hours ago with known token counts, one 30 hours ago. Use one run per job state (`worker_jobs_active_run_idx` allows one active job per run) and set `lease_expires_at` / `started_at` with direct SQL through the test's `psycopg` connection. Expect `pending_jobs=1`, `active_leases=1`, `open_checkpoints=2`, `open_spawns=1`, `tokens_24h` equal to the 2-hour-old spawn's counts only.
+   - `tests/schema/test_schema_catalog.py` (edit): assert the five `last_*` columns exist on `bureau.health_probes`; keep every existing assertion.
+
+## Checkpoint (green before 05)
+
+Seams under test: `rules.probes` (`classify_probe`, `validate_probe_url`, `probe_error_class`), `rules.telemetry` parsers, and `Store.get_ops_snapshot` / probe CRUD. Seam discipline: test through the public seam (endpoint, service or store call), never private helpers, with no assertion that merely repeats the implementation. Then mutation-verify those seam tests before handoff: break or invert the guarded behavior in a throwaway edit, confirm the seam test fails, restore, rerun green; if a mutation cannot be applied safely, say why in the handoff and treat the seam as unverified. Mutations to try (e.g. drop the 64-char truncation, accept userinfo, widen the 24-hour window, count expired leases, and confirm red).
+
+- `uv run ruff check .`
+- `uv run mypy src ops tests`
+- `uv run pytest -v` (DB-free subset green; the store and schema tests run in CI: AC-13, AC-8 snapshot)
+- All 16 guard tests green and unedited.
+- Staging: `git add` explicit paths only (never `git add -A` or `git add .`), and never stage `docs/plans/todo/03-webhook-ops-and-auth/` (the Conductor commits the prompt folder).
+- Commit: one commit ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Do not modify `docs/build-plan/HANDOFF.md`, `docs/build-plan/SUPERVISOR-STATE.md` or `docs/build-plan/runs/2b-webhook-ops-auth.md`.

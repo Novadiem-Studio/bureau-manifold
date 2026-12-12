@@ -167,6 +167,7 @@ def test_non_grill_checkpoint_takes_todays_path() -> None:
         "source": "web",
         "actor": "robot",
         "enqueue": True,
+        "delivery_key": None,
     }
 
 

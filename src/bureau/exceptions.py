@@ -21,8 +21,20 @@ class InvalidRequestError(BureauError):
     code = "invalid_request"
 
 
+class UnauthenticatedError(BureauError):
+    code = "unauthorized"
+
+
+class ProbesDisabledError(BureauError):
+    code = "probes_disabled"
+
+
 class WrongPhaseError(ConflictError):
     code = "wrong_phase"
+
+
+class DuplicateDeliveryError(ConflictError):
+    code = "duplicate_delivery"
 
 
 class SpecIncompleteError(InvalidRequestError):

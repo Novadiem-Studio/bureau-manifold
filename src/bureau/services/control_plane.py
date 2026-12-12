@@ -142,6 +142,7 @@ def send_run_message(
     message: str,
     source: CommandSource,
     actor: str = "operator",
+    delivery_key: str | None = None,
 ) -> Command:
     run = store.get_run_by_slug(run_slug)
     if run is None:
@@ -156,6 +157,7 @@ def send_run_message(
         body_text=message.strip(),
         actor=actor,
         enqueue=run.phase not in INTAKE_PHASES,
+        delivery_key=delivery_key,
     )
 
 
@@ -241,6 +243,7 @@ def decide_checkpoint(
     decision: str,
     source: DecidedSource,
     actor: str = "operator",
+    delivery_key: str | None = None,
 ) -> tuple[Checkpoint, bool]:
     cleaned = decision.strip()
     if not cleaned:
@@ -250,7 +253,12 @@ def decide_checkpoint(
         raise NotFoundError("checkpoint not found")
     if checkpoint.kind == "grill":
         return interviews.ratify_spec(
-            store, checkpoint=checkpoint, decision=decision, source=source, actor=actor
+            store,
+            checkpoint=checkpoint,
+            decision=decision,
+            source=source,
+            actor=actor,
+            delivery_key=delivery_key,
         )
     return store.decide_checkpoint(
         checkpoint_id,
@@ -258,6 +266,7 @@ def decide_checkpoint(
         source=source,
         actor=actor,
         enqueue=True,
+        delivery_key=delivery_key,
     )
 
 

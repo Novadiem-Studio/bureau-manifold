@@ -28,6 +28,7 @@ from bureau.models import (
     WorkflowId,
 )
 from bureau.providers.external_context import ExternalContext, ExternalContextBridge
+from bureau.providers.webhook_notifier import WebhookNotifier
 from bureau.repositories.protocols import Store
 from bureau.rules.interview import (
     GRILL_OPTIONS,
@@ -171,8 +172,14 @@ def answer_interview(
     return _state(run, decisions)
 
 
-def finish_interview(store: Store, *, run_slug: str) -> InterviewFinish:
-    """Render `spec.md` vN from the slots and open its `grill` checkpoint, atomically."""
+def finish_interview(
+    store: Store, *, run_slug: str, notifier: WebhookNotifier | None = None
+) -> InterviewFinish:
+    """Render `spec.md` vN from the slots and open its `grill` checkpoint, atomically.
+
+    The card goes out after the store has moved the run to ratification; it adds a best-effort
+    notice only and never changes what is enqueued (nothing is, until the grill is approved).
+    """
     run = _run_by_slug(store, run_slug)
     # Early read for a clear error; the store re-checks the phase under the run lock.
     if run.phase != INTERVIEW_PHASE:
@@ -200,6 +207,8 @@ def finish_interview(store: Store, *, run_slug: str) -> InterviewFinish:
     updated = store.get_run_by_id(run.id)
     if updated is None:
         raise NotFoundError("run not found")
+    if notifier is not None:
+        notifier.checkpoint_opened(updated, checkpoint)
     return InterviewFinish(run=updated, spec=spec, checkpoint=checkpoint)
 
 
@@ -210,6 +219,7 @@ def ratify_spec(
     decision: str,
     source: DecidedSource,
     actor: str = "operator",
+    delivery_key: str | None = None,
 ) -> tuple[Checkpoint, bool]:
     """Decide a `grill` checkpoint: approve enqueues the build, revise reopens the interview."""
     transition = grill_transition(decision)
@@ -224,4 +234,5 @@ def ratify_spec(
         require_run_phase=RATIFICATION_PHASE,
         set_run_status=transition.run_status,
         set_run_phase=transition.run_phase,
+        delivery_key=delivery_key,
     )

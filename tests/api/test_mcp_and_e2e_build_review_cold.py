@@ -33,7 +33,7 @@ from fastapi.testclient import TestClient
 from bureau.api.app import create_app
 from bureau.api.mcp_server import guide, tools
 from bureau.exceptions import InvalidRequestError
-from bureau.models import TokenUsage
+from bureau.models import Checkpoint, Run, TokenUsage
 from bureau.providers.base import ProviderResult, RuntimeProvider, SpawnSpec
 from bureau.repositories.postgres import PostgresStore
 from bureau.worker.git_ops import (
@@ -609,3 +609,96 @@ def test_bare_root_mcp_and_build_review_cold_end_to_end(
         )["result"]["structuredContent"]
         assert cancelled_detail["run"]["status"] == "cancelled"
         assert cancelled_detail["run"]["worktree_path"] is None
+
+
+class _RecordingNotifier:
+    """Project AC-6: records every checkpoint card the worker sends."""
+
+    def __init__(self) -> None:
+        self.cards: list[tuple[Run, Checkpoint]] = []
+
+    def checkpoint_opened(self, run: Run, checkpoint: Checkpoint) -> None:
+        self.cards.append((run, checkpoint))
+
+
+@pytest.mark.postgres
+def test_merge_gate_park_sends_one_checkpoint_card(
+    store: PostgresStore,
+    tmp_path: Path,
+) -> None:
+    """Project AC-6, merge-gate site: one card, after the run reads awaiting_merge_approval."""
+    bare_repo = _init_bare_repo_with_seed_code(tmp_path)
+    github_repo = "acme-org/atlas-service"
+    run_slug = "20261207-merge-gate-card"
+
+    git_manager = GitWorktreeManager(
+        mirrors_root=tmp_path / "mirrors",
+        worktrees_root=tmp_path / "worktrees",
+        repo_url_resolver={github_repo: str(bare_repo)},
+    )
+    stage_root = tmp_path / "cold_stage"
+    stage_root.mkdir()
+    notifier = _RecordingNotifier()
+    worker = StepWorker(
+        worker_id="worker-e2e-card",
+        store=store,
+        provider=_ScriptedBuildAndColdReviewProvider(),
+        git_manager=git_manager,
+        delivery=LocalBareRepoDeliveryTransport({github_repo: bare_repo}),
+        stage_root=stage_root,
+        notifier=notifier,
+    )
+
+    with TestClient(create_app(store), base_url="https://mcp.thebureau.invalid") as client:
+        proj_res = _mcp_call(
+            client,
+            "tools/call",
+            {
+                "name": "project_upsert",
+                "arguments": {
+                    "slug": "atlas-service",
+                    "github_repo": github_repo,
+                    "default_base_branch": "main",
+                    "gates": [{"name": "unittest", "command": "python3 -m unittest"}],
+                    "stack_tags": ["python"],
+                },
+            },
+        )
+        assert proj_res["result"]["isError"] is not True
+        run_res = _mcp_call(
+            client,
+            "tools/call",
+            {
+                "name": "run_create",
+                "arguments": {
+                    "slug": run_slug,
+                    "project_slug": "atlas-service",
+                    "title": "Add multiply helper and unit test",
+                    "workflow": "build-review-cold",
+                    "initial_prompt": "Add multiply(a, b) to calc.py with unit test coverage.",
+                },
+            },
+        )
+        assert run_res["result"]["structuredContent"]["run"]["status"] == "queued"
+
+        assert notifier.cards == []
+        assert worker.step_once() is True
+
+    [(carded_run, carded_cp)] = notifier.cards
+    assert carded_run.slug == run_slug
+    assert (carded_run.status, carded_run.phase) == ("awaiting_human", "awaiting_merge_approval")
+    assert carded_run.pr_number == 1
+
+    stored = store.get_run_by_id(carded_run.id)
+    assert stored is not None
+    assert (stored.status, stored.phase, stored.head_sha) == (
+        carded_run.status,
+        carded_run.phase,
+        carded_run.head_sha,
+    )
+
+    [open_cp] = store.list_checkpoints(carded_run.id, open_only=True)
+    assert (carded_cp.id, carded_cp.status) == (open_cp.id, "open")
+    assert carded_cp.kind == "external_action"
+    assert [o.option_key for o in carded_cp.options] == ["approve", "hold"]
+    assert carded_cp.question.startswith("Approve merge commit (--merge) for PR #1")

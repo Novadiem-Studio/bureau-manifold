@@ -80,6 +80,7 @@ FindingSeverity = Literal["blocker", "warning"]
 FindingDomain = Literal["requirements", "architecture", "prompts", "code"]
 FindingStatus = Literal["raised", "closed", "overruled"]
 SurfaceCode = Literal["S1", "S2", "S3", "S4", "S5"]
+ProbeOutcome = Literal["up", "down", "error"]
 
 
 @dataclass(frozen=True)
@@ -164,6 +165,44 @@ class TokenUsage:
     cache_read_tokens: int = 0
     output_tokens: int = 0
     advisor_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class OpsSnapshot:
+    pending_jobs: int
+    active_leases: int
+    open_checkpoints: int
+    open_spawns: int
+    tokens_24h: TokenUsage
+
+
+@dataclass(frozen=True)
+class HostMetrics:
+    """Host load and cgroup v2 limits; each field is `None` where it cannot be read."""
+
+    load_avg_1m: float | None
+    load_avg_5m: float | None
+    load_avg_15m: float | None
+    cpu_count: int | None
+    cgroup_memory_current_bytes: int | None
+    cgroup_memory_max_bytes: int | None
+    cgroup_cpu_quota_cores: float | None
+
+
+@dataclass(frozen=True)
+class HealthProbe:
+    id: int
+    slug: str
+    display_name: str
+    target_url: str
+    expected_status: int
+    enabled: bool
+    created_at: datetime
+    last_checked_at: datetime | None
+    last_outcome: ProbeOutcome | None
+    last_status: int | None
+    last_latency_ms: int | None
+    last_error_class: str | None
 
 
 @dataclass(frozen=True)
