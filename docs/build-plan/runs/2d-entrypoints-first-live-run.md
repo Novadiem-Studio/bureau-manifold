@@ -2,9 +2,9 @@
 
 
 Phase: Milestone 2 — Intake, External Bridge, Web Console & Ops
-Status: pending
+Status: next — unblocked (2b merged `3283459`)
 Size: S to M (2 chunks + 1 operator-gated live step). The real `GitWorktreeManager` and `GhCliDeliveryTransport` exist but have only been exercised through fakes and a local bare repo, so the live step may surface work.
-Depends on: 2b (merged; this run touches `src/bureau/api/`, which 2b prompts 06 and 07 are still changing)
+Depends on: 2b ✓ (merged `3283459`, including prompts 06 and 07 in `src/bureau/api/`)
 Workflow & Plan: `execute-plan` on `docs/plans/todo/09-entrypoints-and-first-live-run.md`
 
 ## Why this run exists
