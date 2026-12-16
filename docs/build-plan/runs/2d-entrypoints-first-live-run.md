@@ -2,7 +2,7 @@
 
 
 Phase: Milestone 2 — Intake, External Bridge, Web Console & Ops
-Status: next — unblocked (2b merged `3283459`)
+Status: done 2026-12-16 — PR #30 merged (`ae3be48`), Issue #29 closed
 Size: S to M (2 chunks + 1 operator-gated live step). The real `GitWorktreeManager` and `GhCliDeliveryTransport` exist but have only been exercised through fakes and a local bare repo, so the live step may surface work.
 Depends on: 2b ✓ (merged `3283459`, including prompts 06 and 07 in `src/bureau/api/`)
 Workflow & Plan: `execute-plan` on `docs/plans/todo/09-entrypoints-and-first-live-run.md`
@@ -54,4 +54,24 @@ All are state checks, not printed output:
 Two short spawns (one coder, one cold reviewer) on a one-function task, each under the provider's subprocess timeout. The token cost is unmeasured today; recording it is half the purpose. The Delegate states the session and weekly usage readings before asking for the go, and the usual stop rule (80%) applies.
 
 ## Run log
-_(Populated by The Envoy and the run's Delegate at adoption and close-out.)_
+- **Adopted** 2026-12-14 21:15 MST by the Envoy; Delegate spawned as a subagent. Branch `bureau/20261214-2d-entrypoints-first-live-run` from `41d8d16`, issue #29, PR #30.
+- **Checkpoint 01 (design):** 01-1 PROCEED. The Host allowlist (#21) stays in `4b`: with the entrypoint, only `GET /v1/health` answers without a bearer.
+- **Paused** 2026-12-14 22:07 MST at the checkpoint 02 boundary (5-hour usage 83%); resumed 2026-12-15 18:00 MST on the operator's word.
+- **Checkpoint 02 (prompt folder):** Challenger r1 0 blockers, 11 warnings fixed; r2 1 blocker (G1 gate tag) and 12 warnings fixed; 02-1 PROCEED. 10 prompts, G1 as prompt 10.
+- **Checkpoints 03 and 04 (phases 1 and 2):** CI-mode gate green on `843eb55` and `7770ca0` (812 passed, 1 live test deselected); 03-1 and 04-1 PROCEED.
+- **Checkpoint 05 (G1):** parked for the operator. Go given 2026-12-15 21:12 MST ("go after the reset", new throwaway private repository); run 2026-12-16 09:04 MST, one drain, no retry.
+- **G1 result:** `first_live_check` 7 of 7 PASS (run state, no started spawns, spawn tokens, verdict head, verdict diff, no leased job, no leftover process); `pytest -m live` passed; worker exit 0; run parked at `awaiting_merge_approval` with its external-action checkpoint open.
+- **G1 spawns (3 against 2 expected, 6 ceiling):**
+
+  | Spawn | Role | Configured / actual model | Attempt | Rework | Turns | Input | Cache create | Cache read | Output | Wall time |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | 1 | coder (`mage`) | sonnet / sonnet | 1 | no | 6 | 10 | 74,511 | 343,275 | 1,124 | 16.6 s |
+  | 2 | coder (`mage`) | sonnet / opus (bounce escalation) | 2 | yes | 4 | 8 | 74,538 | 257,959 | 830 | 16.2 s |
+  | 3 | cold reviewer | opus / opus | 1 | no | 5 | 4 | 5,356 | 4,004 | 604 | 6.6 s |
+
+  Totals: 15 turns; 22 input, 154,405 cache-create, 605,238 cache-read, 2,558 output, 0 advisor tokens; 39.4 s spawn time, 1 min 15 s run elapsed. Attempt 1 ended with no commit and was bounced; the schema does not record why (#37). Cold review APPROVED with 0 findings; one `unittest` gate, exit 0, 165 ms.
+- **Quota change:** 5-hour 3% to 27%, weekly 45% to 49% (09:03 to 09:19 MST). An upper bound: the window also covers the final gate, two cold reviews and issue filing.
+- **Report gaps** (what `ops/run_report.sql` cannot answer from the database), each filed: dollar cost #31; usage readings #32; spawn to phase, prompt or plan unit #33; worker active time #34; actual model id #35; gate `outcome_tag` #36; bounce reason #37; time per phase #38; `elapsed` keeps counting after park #39. Tokens of timed-out or terminated spawns are lost (tracked with #40).
+- **Checkpoint 06 (final):** 06-1 REVISE (plan move outside declared scope; scope widened, no new head); CI final gate green on `eab8dd4`; 06-2 PROCEED. Envoy second-pass cold Challenger (opus, fresh context) PROCEED, 0 blockers, route sweep confirmed; paired with the green final gate by `terminal-pairing.sh` (exit 0). Merged 2026-12-16 09:22 MST as `ae3be48` (merge commit).
+- **Follow-ups filed:** #31 to #44 by the run; #45 (`--report` free text), #46 (leftover-process fingerprint tied to provider argv), #47 (worker temp-dir root) from the Envoy's second pass; a note on #20 about the bearer-exempt webhook route.
+- **Not fixed:** stale wording in the done prompt folder (spec and prompt 10 say "eleven" gaps; prompts 01 and 08 show superseded defaults). The spec records the amendments.
