@@ -34,3 +34,19 @@ Cross-run baton for The Envoy. At adopt, read **only the last `##` section**.
 - **Follow-ups filed:** #20 (production entrypoint wiring), #21 (Host allowlist), #22 (signed timestamp before retention), #23 (MCP auth discovery), #24 (keep webhook URLs out of the httpx2 log), #25 (overall request deadline), #26 (outbox for outbound cards). #7, #10, #11 still open; #9 stays with plan 08.
 - **Not done:** regression fixtures from `2b` not promoted (no standing suite; absolute paths).
 - **Active / next run:** **`2d`** (`runs/2d-entrypoints-first-live-run.md` -> `docs/plans/todo/09-entrypoints-and-first-live-run.md`). Not launched; the next Envoy adopts and launches it. Its live `build-review-cold` step is gated on the operator.
+
+## Run `2d` Adoption
+- **Adopted by:** Envoy session (bureau install), 2026-12-14 21:15 MST. Usage at adopt (the account the run spends): weekly 17%, 5-hour 25%, under the 50% band, full speed.
+- **Watch set:** product run `2d` only. Eval gate `E1` stays parked.
+- **Carried into the `2d` Delegate brief:** the standing operator rule (intake interview optional; `run_create` enqueues directly, no `grill` gate); lessons from 2a and 2b (create each spawn's context dir before the spawn, write `delegate-state.json` right after spawning the Conductor, integration results under `RUN_DIR/checkpoints/NN-gate-sources/`); G1 parks by write-and-stop for the operator's go; #9, #20, #21, #24 and #25 stay with plan 08 unless the run's cold review finds an open route (then the Host allowlist, #21, moves here per the run card).
+- **Noted for the operator:** CI runs on the self-hosted CI box (PR #19), not on GitHub-hosted runners.
+
+## Run `2d` Close-out & Next Baton (`3a`)
+- **Completed:** Run `2d` (minimal loopback API entrypoint, drain-and-exit worker, `ops/dev_token.py`, `ops/first_live_check.py`, `ops/run_report.sql`, and the first live `build-review-cold` job) merged on `main` (`ae3be48`, PR `#30`, Issue `#29` closed) at 2026-12-16 09:22 MST. CI `verify` green on head `eab8dd4` (812 passed, the live test deselected).
+- **Gate record:** Delegate cold reviews PROCEED at 01 to 04 and 06-2 (06-1 REVISE on scope, cleared without a new head). The Envoy's fresh second-pass Challenger (opus) PROCEED with 0 blockers and 5 warnings, and confirmed the route sweep: with the entrypoint, every route rejects a request without a bearer apart from the constant health response, so the Host allowlist stays in `4b`. `terminal-pairing.sh` paired it with the green final gate (exit 0).
+- **Live proof:** G1 ran once on the operator's go against a throwaway private repository. 7 of 7 checks PASS, 3 spawns (one coder bounce), 39.4 s of spawn time. Figures are in the run card's Run log. This is the first real run recorded in Manifold's own database.
+- **Usage pauses:** the 5-hour trigger paused the run once (83% at checkpoint 02). G1 waited for the 5-hour reset after the operator's go.
+- **Follow-ups filed:** #31 to #44 by the run (report gaps, `step_once` window, store connect timeout, pool logging, shared store open, child-process env), #45 to #47 by the Envoy's second pass, and a note on #20.
+- **Left for the operator:** whether to delete the throwaway private repository (kept). CI still runs on the self-hosted CI box although the repo is public; that is the operator's call. The repo has no `.coderabbit.yaml`.
+- **Fable advisor trial:** configured through `2d`; review it at this close-out (the operator's call).
+- **Active / next run:** **`3a`** (`runs/3a-planning-workflows-ast.md` -> `docs/plans/todo/05-planning-workflows-and-ast-preflight.md`). Not launched; the next Envoy adopts and launches it.
