@@ -36,9 +36,10 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "--tb=short --strict-markers"
+addopts = "--tb=short --strict-markers -m \"not live\""
 markers = [
     "postgres: integration tests that run against a live Postgres 17 instance",
+    "live: runs against a real claude job; selected only with -m live, never in CI",
 ]
 
 [tool.ruff]
