@@ -26,6 +26,7 @@ from bureau.api.auth import (
     ENV_AUTH_MODE,
     ENV_JWKS_URL,
     ENV_JWT_SECRET,
+    EXEMPT_PATHS,
     BearerAuthMiddleware,
 )
 from bureau.api.main import (
@@ -386,7 +387,11 @@ _PATH_PARAM = re.compile(r"\{[^}]+\}")
 
 
 class _RecordingStore:
-    """Records every store method call by name; any attribute is a callable that logs itself."""
+    """Records every store method call by name; any attribute is a callable that logs itself.
+
+    Trade-off: every attribute appears present, which catches any store call for the zero-call
+    check, but a `getattr(store, "x", None)` branch in `create_app` would take the present path.
+    """
 
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -446,5 +451,40 @@ def test_entrypoint_app_refuses_every_route_without_a_bearer(environ: dict[str, 
             assert resp.content == b"", where
         else:
             assert resp.content == UNAUTHORIZED_BODY, where
+
+    assert store.calls == []
+
+
+SWEEP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE")
+HEALTH_BODY = {"status": "ok", "release": "manifold"}
+
+
+@pytest.mark.parametrize("environ", [HS_ENV, JWKS_ENV], ids=["hs256", "jwks"])
+def test_exempt_paths_answer_no_other_method_without_a_bearer(environ: dict[str, str]) -> None:
+    # AC-4 sends only declared methods; this sweeps every method over the bearer-exempt paths,
+    # so a handler added later under an exempt path with another method cannot run bare.
+    store = _RecordingStore()
+    app = build_app(cast(Store, store), load_auth(environ))
+    # No `with`: the context manager runs the lifespan, whose shutdown calls `store.close()`.
+    client = TestClient(app, base_url=GATE_BASE_URL)
+    assert EXEMPT_PATHS, "nothing to sweep"
+
+    for path in sorted(EXEMPT_PATHS):
+        for method in SWEEP_METHODS:
+            body = b"{}" if method == "POST" else None
+            resp = client.request(
+                method, path, content=body, headers={"content-type": "application/json"}
+            )
+            where = f"{method} {path}"
+            if (path, method) == (HEALTH_PATH, "GET"):
+                assert resp.status_code == 200, where
+                assert resp.json() == HEALTH_BODY, where
+            elif resp.status_code == 405:
+                continue
+            else:
+                assert resp.status_code == 401, where
+                assert resp.headers["www-authenticate"] == "Bearer", where
+                expected = b"" if method == "HEAD" else UNAUTHORIZED_BODY
+                assert resp.content == expected, where
 
     assert store.calls == []
