@@ -22,6 +22,9 @@ Reviewability: new `src/bureau/worker/main.py` and new `tests/worker/test_worker
    - `test_store_factory_error_prints_class_name_only` (AC-24 worker): injected factory raises `psycopg.ProgrammingError("bad conninfo password=leak-canary host=db.atlas-service.invalid")`; return 1, stderr exactly `Could not open the database (ProgrammingError).`, neither `leak-canary` nor the host in either stream, `drain_fn` never called.
 3. Cleanroom (AC-20): no IP literals are needed here; use `*.invalid` hosts only.
 
+
+> **Amendment (Conductor, after the build review of prompt 01; binding, supersedes `_default_store_factory` above).** Mirror `open_store` in `src/bureau/api/main.py` without importing from `bureau.api`: the worker's `_default_store_factory(dsn)` silences the `psycopg.pool` logger (NullHandler, `propagate=False`), builds `PostgresStore(dsn, min_size=1, max_size=4)`, then calls `get_routing_snapshot()` once; on any exception it closes the store and re-raises, so `main` prints `STORE_FAILED_MESSAGE` with the class name only and returns 1. Add a test that runs the real default factory against a malformed DSN and asserts exit 1, the fixed message, and no DSN fragment in stdout, stderr or captured logging; mutation-verify dropping the round trip and dropping the logger silencing. If `src/bureau/api/main.py` fails fast on a malformed DSN before building the pool, mirror that too.
+
 ## Checkpoint (green before 05)
 
 Seams under test: `bureau.worker.main.drain` (exit-code map, signal handling, handler restore) and `main` (refusal and store-failure output). Load `docs/conventions/tdd-seams.md` and mutation-verify before handoff (for example: return 0 on a signal, skip the handler restore, or print the exception text, and confirm a test goes red).
