@@ -1,7 +1,9 @@
 """The one live test: checks a real finished run against the first-live-run criteria.
 
 Deselected by default (`addopts` in pyproject.toml adds `-m "not live"`), so a plain
-`uv run pytest` and CI never collect it. Run it on purpose with `uv run pytest -m live`
+`uv run pytest` and CI collect it but never select it. Any explicit `-m` on the command line
+replaces that addopts filter; the test then fails loudly without its environment, making no
+connection. Run it on purpose with `uv run pytest -m live`
 after a live job, with BUREAU_LIVE_RUN_SLUG and BUREAU_DATABASE_URL set. Missing either
 is a failure, not a skip: someone selected this test, so a silent skip would read as a pass.
 """
