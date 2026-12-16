@@ -8,6 +8,7 @@ mid-gate in a subprocess.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shlex
@@ -446,6 +447,20 @@ def _sigterm(proc: subprocess.Popen[bytes]) -> int:
         pytest.fail("drain subprocess did not exit after SIGTERM")
 
 
+def _kill_leftovers(proc: subprocess.Popen[bytes], pid_file: Path) -> None:
+    """On any exit from a SIGTERM test, leave nothing running on a shared CI box."""
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return
+    for kill in (os.killpg, os.kill):
+        with contextlib.suppress(ProcessLookupError):
+            kill(pid, signal.SIGKILL)
+
+
 def _gone_within(probe: Callable[[], None], seconds: float = 2.0) -> bool:
     """True once `probe` raises `ProcessLookupError` (process or group gone)."""
     deadline = time.monotonic() + seconds
@@ -543,18 +558,21 @@ def test_sigterm_mid_spawn_leaves_no_started_spawn_and_no_lease(
         started = [s for s in store.list_spawns(run.id) if s.status == "started"]
         return bool(started) and cli_pid_file.exists() and cli_pid_file.read_text() != ""
 
-    _wait_until(spawn_running, proc, tmp_path, "a started spawn with the fake CLI running")
-    cli_pid = int(cli_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        _wait_until(spawn_running, proc, tmp_path, "a started spawn with the fake CLI running")
+        cli_pid = int(cli_pid_file.read_text(encoding="utf-8").strip())
 
-    assert _sigterm(proc) == 143
+        assert _sigterm(proc) == 143
 
-    spawns = store.list_spawns(run.id)
-    assert spawns
-    assert [s for s in spawns if s.status == "started"] == []
-    assert spawns[-1].status == "terminated"
-    assert spawns[-1].ended_at is not None
-    assert _jobs(dsn, run.id) == [("pending", 1, None)]
-    assert _gone_within(lambda: os.kill(cli_pid, 0)), "fake claude survived SIGTERM"
+        spawns = store.list_spawns(run.id)
+        assert spawns
+        assert [s for s in spawns if s.status == "started"] == []
+        assert spawns[-1].status == "terminated"
+        assert spawns[-1].ended_at is not None
+        assert _jobs(dsn, run.id) == [("pending", 1, None)]
+        assert _gone_within(lambda: os.kill(cli_pid, 0)), "fake claude survived SIGTERM"
+    finally:
+        _kill_leftovers(proc, cli_pid_file)
 
 
 @pytest.mark.postgres
@@ -583,12 +601,18 @@ def test_sigterm_during_a_gate_leaves_no_started_spawn_and_no_lease(
     def gate_running() -> bool:
         return gate_pid_file.exists() and gate_pid_file.read_text().strip() != ""
 
-    _wait_until(gate_running, proc, tmp_path, "the gate command")
-    gate_pid = int(gate_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        _wait_until(gate_running, proc, tmp_path, "the gate command")
+        gate_pid = int(gate_pid_file.read_text(encoding="utf-8").strip())
+        # Without its own group, killpg(gate_pid, 0) would pass vacuously after the signal.
+        assert os.getpgid(gate_pid) == gate_pid, "gate does not lead its own process group"
 
-    assert _sigterm(proc) == 143
+        assert _sigterm(proc) == 143
 
-    spawns = store.list_spawns(run.id)
-    assert [(s.role, s.status) for s in spawns] == [("mage", "complete")]
-    assert _jobs(dsn, run.id) == [("pending", 1, None)]
-    assert _gone_within(lambda: os.killpg(gate_pid, 0)), "gate process group survived SIGTERM"
+        spawns = store.list_spawns(run.id)
+        assert [(s.role, s.status) for s in spawns] == [("mage", "complete")]
+        assert _jobs(dsn, run.id) == [("pending", 1, None)]
+        assert _gone_within(lambda: os.kill(gate_pid, 0)), "gate process survived SIGTERM"
+        assert _gone_within(lambda: os.killpg(gate_pid, 0)), "gate process group survived"
+    finally:
+        _kill_leftovers(proc, gate_pid_file)
