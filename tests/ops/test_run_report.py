@@ -234,6 +234,15 @@ def test_report_returns_six_sections_for_one_run_only(
     seeded_a = _seed_run(store, slug="20261214-report-run-a", project_id=project.id)
     seeded_b = _seed_run(store, slug="20261214-report-run-b", project_id=project.id)
     run_a = seeded_a["run"]
+    # No store method closes a finding yet, so close run A's warning directly as the owner role
+    # (setup only); the report must then count it in warnings but not in findings_open.
+    with psycopg.connect(migrated_db_urls["owner"], autocommit=True) as owner_conn:
+        closed = owner_conn.execute(
+            "update bureau.findings set status = 'closed'"
+            " where verdict_id = %s and code = 'loose-name'",
+            (seeded_a["verdict"].id,),
+        )
+        assert closed.rowcount == 1
     b_ids = {
         "run": {seeded_b["run"].id},
         "spawns": {s.id for s in seeded_b["spawns"]},
@@ -315,11 +324,13 @@ def test_report_returns_six_sections_for_one_run_only(
     assert verdict_row["spawn_id"] == seeded_a["spawns"][1].id
     assert verdict_row["git_head_sha"] == HEAD_SHA
     assert verdict_row["diff_sha"] == DIFF_SHA
+    # Two findings, the warning closed in setup: findings_open is one below the total.
     assert (verdict_row["blockers"], verdict_row["warnings"], verdict_row["findings_open"]) == (
         1,
         1,
-        2,
+        1,
     )
+    assert verdict_row["findings_open"] == verdict_row["blockers"] + verdict_row["warnings"] - 1
 
     # 5. gate_runs: duration reported, outcome_tag null (nothing writes it yet)
     assert len(gate_rows) == 1
