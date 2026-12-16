@@ -1,0 +1,303 @@
+"""`bureau.api.main`: loopback-only, bearer-gated entrypoint (AC-1, AC-2, AC-3, AC-5, AC-24 API).
+
+Pure unit: `serve` and `store_factory` are injected, so no port is bound and no pool opens.
+"""
+
+from __future__ import annotations
+
+import ast
+import subprocess
+import sys
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Any, cast
+
+import psycopg
+import pytest
+from fastapi import FastAPI
+
+from bureau.api.auth import (
+    ENV_AUTH_AUDIENCE,
+    ENV_AUTH_ISSUER,
+    ENV_AUTH_MODE,
+    ENV_JWKS_URL,
+    ENV_JWT_SECRET,
+    BearerAuthMiddleware,
+)
+from bureau.api.main import (
+    AUTH_REFUSED_MESSAGE,
+    BIND_REFUSED_MESSAGE,
+    DB_URL_REFUSED_MESSAGE,
+    ENV_DATABASE_URL,
+    is_loopback_literal,
+    main,
+)
+from bureau.repositories import Store
+from tests.api._auth_tokens import AUDIENCE, HS_SECRET, ISSUER, JWKS_URL
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+APP_SOURCE = REPO_ROOT / "src" / "bureau" / "api" / "app.py"
+
+DSN = "postgresql://atlas:atlas-pass-canary@db.atlas-service.invalid/bureau"
+HS_ENV: dict[str, str] = {
+    ENV_DATABASE_URL: DSN,
+    ENV_AUTH_ISSUER: ISSUER,
+    ENV_AUTH_AUDIENCE: AUDIENCE,
+    ENV_JWT_SECRET: HS_SECRET.decode("ascii"),
+}
+SHORT_SECRET = "s" * 31
+
+
+class _SpyEnviron(Mapping[str, str]):
+    """A mapping that records every read, so a test can assert none happened."""
+
+    def __init__(self, data: Mapping[str, str]) -> None:
+        self._data = dict(data)
+        self.reads: list[str] = []
+
+    def __getitem__(self, key: str) -> str:
+        self.reads.append(f"getitem:{key}")
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        self.reads.append("iter")
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        self.reads.append("len")
+        return len(self._data)
+
+    def __contains__(self, key: object) -> bool:
+        self.reads.append(f"contains:{key}")
+        return key in self._data
+
+    def get(self, key: str, default: Any = None) -> Any:
+        self.reads.append(f"get:{key}")
+        return self._data.get(key, default)
+
+
+class _Recorder:
+    """Stands in for both `serve` and `store_factory`, recording each call."""
+
+    def __init__(self) -> None:
+        self.serve_calls: list[tuple[Any, dict[str, Any]]] = []
+        self.factory_calls: list[str] = []
+        self.store = cast(Store, object())
+
+    def serve(self, app: Any, **kwargs: Any) -> None:
+        self.serve_calls.append((app, kwargs))
+
+    def factory(self, dsn: str) -> Store:
+        self.factory_calls.append(dsn)
+        return self.store
+
+
+def _run(
+    argv: list[str], environ: Mapping[str, str], recorder: _Recorder
+) -> int:
+    return main(argv, environ, serve=recorder.serve, store_factory=recorder.factory)
+
+
+def _assert_no_env_value_shown(text: str, environ: Mapping[str, str]) -> None:
+    # The mode value `open` is skipped: the fixed refusal names open mode as a word.
+    for key, value in environ.items():
+        if value.strip() and key != ENV_AUTH_MODE:
+            assert value not in text
+
+
+AUTH_CASES: dict[str, dict[str, str]] = {
+    "no_auth_variable": {},
+    "open_mode": {ENV_AUTH_MODE: "open"},
+    "open_plus_issuer": {ENV_AUTH_MODE: "open", ENV_AUTH_ISSUER: ISSUER},
+    "open_plus_secret": {ENV_AUTH_MODE: "open", ENV_JWT_SECRET: HS_SECRET.decode("ascii")},
+    "hs256_secret_31_bytes": {
+        ENV_AUTH_ISSUER: ISSUER,
+        ENV_AUTH_AUDIENCE: AUDIENCE,
+        ENV_JWT_SECRET: SHORT_SECRET,
+    },
+    "secret_and_jwks_both_set": {
+        ENV_AUTH_ISSUER: ISSUER,
+        ENV_AUTH_AUDIENCE: AUDIENCE,
+        ENV_JWT_SECRET: HS_SECRET.decode("ascii"),
+        ENV_JWKS_URL: JWKS_URL,
+    },
+    "http_jwks_url": {
+        ENV_AUTH_ISSUER: ISSUER,
+        ENV_AUTH_AUDIENCE: AUDIENCE,
+        ENV_JWKS_URL: "http://idp-7f3a.thebureau.invalid/.well-known/jwks.json",
+    },
+    "issuer_missing": {
+        ENV_AUTH_AUDIENCE: AUDIENCE,
+        ENV_JWT_SECRET: HS_SECRET.decode("ascii"),
+    },
+}
+
+
+@pytest.mark.parametrize("auth_env", list(AUTH_CASES.values()), ids=list(AUTH_CASES))
+def test_refuses_without_a_usable_auth_config(
+    auth_env: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    environ = {ENV_DATABASE_URL: DSN, **auth_env}
+    recorder = _Recorder()
+
+    assert _run([], environ, recorder) == 2
+
+    out, err = capsys.readouterr()
+    assert err == AUTH_REFUSED_MESSAGE + "\n"
+    assert out == ""
+    assert recorder.factory_calls == []
+    assert recorder.serve_calls == []
+    _assert_no_env_value_shown(out + err, environ)
+
+
+REFUSED_HOSTS = [
+    "0.0.0.0",  # noqa: S104 - a refused test input, never bound
+    "::",
+    "192.0.2.10",
+    "localhost",
+    "LOCALHOST",
+    "api.atlas-service.invalid",
+    "",
+    "[::1]",
+    "::ffff:127.0.0.1",
+    "::1%lo0",
+    "0:0:0:0:0:0:0:1",
+    "127.1",
+    "127.000.000.001",
+]
+
+
+@pytest.mark.parametrize("host", REFUSED_HOSTS)
+def test_refuses_a_non_loopback_bind(host: str, capsys: pytest.CaptureFixture[str]) -> None:
+    spy = _SpyEnviron(HS_ENV)
+    recorder = _Recorder()
+
+    assert _run(["--host", host], spy, recorder) == 2
+
+    out, err = capsys.readouterr()
+    assert err == BIND_REFUSED_MESSAGE + "\n"
+    assert out == ""
+    assert spy.reads == []
+    assert recorder.factory_calls == []
+    assert recorder.serve_calls == []
+    assert is_loopback_literal(host) is False
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "::1"])
+def test_accepts_loopback_literals(host: str, capsys: pytest.CaptureFixture[str]) -> None:
+    recorder = _Recorder()
+
+    assert _run(["--host", host], HS_ENV, recorder) == 0
+
+    assert capsys.readouterr().err == ""
+    assert len(recorder.serve_calls) == 1
+    assert recorder.serve_calls[0][1]["host"] == host
+    assert is_loopback_literal(host) is True
+
+
+def test_serves_an_authenticated_app_on_the_given_loopback_address(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    recorder = _Recorder()
+
+    assert _run(["--host", "127.0.0.2", "--port", "8123"], HS_ENV, recorder) == 0
+
+    assert recorder.factory_calls == [DSN]
+    assert len(recorder.serve_calls) == 1
+    app, kwargs = recorder.serve_calls[0]
+    assert kwargs == {"host": "127.0.0.2", "port": 8123}
+    assert isinstance(app, FastAPI)
+    installed: list[object] = [m.cls for m in app.user_middleware]
+    assert BearerAuthMiddleware in installed
+    out, err = capsys.readouterr()
+    assert out == "" and err == ""
+
+
+def test_default_bind_is_loopback_port_8000() -> None:
+    recorder = _Recorder()
+
+    assert _run([], HS_ENV, recorder) == 0
+
+    assert recorder.serve_calls[0][1] == {"host": "127.0.0.1", "port": 8000}
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "-1", "eighty"])
+def test_out_of_range_port_exits_2_through_argparse(port: str) -> None:
+    recorder = _Recorder()
+    spy = _SpyEnviron(HS_ENV)
+
+    with pytest.raises(SystemExit) as raised:
+        _run(["--port", port], spy, recorder)
+
+    assert raised.value.code == 2
+    assert spy.reads == []
+    assert recorder.factory_calls == [] and recorder.serve_calls == []
+
+
+@pytest.mark.parametrize("dsn", [None, "", "   "], ids=["unset", "empty", "blank"])
+def test_refuses_without_database_url(
+    dsn: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    environ = {k: v for k, v in HS_ENV.items() if k != ENV_DATABASE_URL}
+    if dsn is not None:
+        environ[ENV_DATABASE_URL] = dsn
+    recorder = _Recorder()
+
+    assert _run([], environ, recorder) == 2
+
+    out, err = capsys.readouterr()
+    assert err == DB_URL_REFUSED_MESSAGE + "\n"
+    assert out == ""
+    assert recorder.factory_calls == [] and recorder.serve_calls == []
+    _assert_no_env_value_shown(out + err, environ)
+
+
+def test_store_factory_error_prints_class_name_only(capsys: pytest.CaptureFixture[str]) -> None:
+    recorder = _Recorder()
+
+    def failing_factory(dsn: str) -> Store:
+        raise psycopg.ProgrammingError(
+            "bad conninfo password=leak-canary host=db.atlas-service.invalid"
+        )
+
+    code = main([], HS_ENV, serve=recorder.serve, store_factory=failing_factory)
+
+    assert code == 1
+    out, err = capsys.readouterr()
+    assert err == "Could not open the database (ProgrammingError).\n"
+    for leaked in ("leak-canary", "db.atlas-service.invalid", "Traceback"):
+        assert leaked not in out and leaked not in err
+    assert recorder.serve_calls == []
+
+
+_ENV_NAMES = frozenset({"environ", "getenv", "environb", "getenvb"})
+
+
+def test_app_factory_reads_no_environment() -> None:
+    tree = ast.parse(APP_SOURCE.read_text(encoding="utf-8"), filename=str(APP_SOURCE))
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in _ENV_NAMES:
+            found.append(f"line {node.lineno}: .{node.attr}")
+        elif isinstance(node, ast.Name) and node.id in _ENV_NAMES:
+            found.append(f"line {node.lineno}: {node.id}")
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
+            names = {alias.name for alias in node.names}
+            if names & _ENV_NAMES:
+                found.append(f"line {node.lineno}: from os import {sorted(names & _ENV_NAMES)}")
+    assert found == []
+
+
+def test_module_entrypoint_refuses_with_an_empty_environment() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "bureau.api.main"],
+        cwd=REPO_ROOT,
+        env={},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 2
+    assert result.stderr == DB_URL_REFUSED_MESSAGE + "\n"
+    assert result.stdout == ""
