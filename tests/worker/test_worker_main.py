@@ -20,6 +20,7 @@ import psycopg
 import pytest
 
 from bureau.repositories import Store
+from bureau.worker import main as worker_main
 from bureau.worker.main import (
     DB_URL_REFUSED_MESSAGE,
     ENV_DATABASE_URL,
@@ -210,6 +211,35 @@ def test_main_drains_a_built_worker_and_closes_the_store(
     assert (tmp_path / WORKER_DIR_NAME / "mirrors").is_dir()
     assert (tmp_path / WORKER_DIR_NAME / "worktrees").is_dir()
     assert capsys.readouterr() == ("", "")
+
+
+def test_a_worker_build_error_prints_the_class_name_only_and_closes_the_store(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    leaked_path = "/srv/atlas-service/worker-canary/mirrors"
+
+    def failing_manager(**kwargs: object) -> object:
+        raise OSError(f"[Errno 13] Permission denied: '{leaked_path}'")
+
+    monkeypatch.setattr(worker_main, "GitWorktreeManager", failing_manager)
+    store = _ClosingStore()
+    drain_fn = _DrainRecorder()
+
+    code = main(
+        [],
+        {ENV_DATABASE_URL: DSN},
+        store_factory=lambda dsn: cast(Store, store),
+        drain_fn=drain_fn,
+    )
+
+    assert code == 1
+    out, err = capsys.readouterr()
+    assert err == "Worker stopped: OSError.\n"
+    assert out == ""
+    for leaked in (leaked_path, "worker-canary", "Permission denied", "Traceback"):
+        assert leaked not in out and leaked not in err
+    assert drain_fn.workers == []
+    assert store.closed == 1
 
 
 @pytest.fixture()
