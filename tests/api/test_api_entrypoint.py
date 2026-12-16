@@ -6,6 +6,7 @@ Pure unit: `serve` and `store_factory` are injected, so no port is bound and no 
 from __future__ import annotations
 
 import ast
+import logging
 import subprocess
 import sys
 from collections.abc import Iterator, Mapping
@@ -15,6 +16,7 @@ from typing import Any, cast
 import psycopg
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from bureau.api.auth import (
     ENV_AUTH_AUDIENCE,
@@ -268,6 +270,63 @@ def test_store_factory_error_prints_class_name_only(capsys: pytest.CaptureFixtur
     for leaked in ("leak-canary", "db.atlas-service.invalid", "Traceback"):
         assert leaked not in out and leaked not in err
     assert recorder.serve_calls == []
+
+
+@pytest.fixture()
+def _pool_logger_restored() -> Iterator[None]:
+    """`open_store` silences `psycopg.pool` process-wide; undo it so other tests see its logs."""
+    pool_log = logging.getLogger("psycopg.pool")
+    handlers, propagate = list(pool_log.handlers), pool_log.propagate
+    try:
+        yield
+    finally:
+        pool_log.handlers[:] = handlers
+        pool_log.propagate = propagate
+
+
+# Fails conninfo parsing with no network; psycopg's error quotes the stray token.
+MALFORMED_DSN = "host=db.atlas-service.invalid leak-canary"
+
+
+@pytest.mark.usefixtures("_pool_logger_restored")
+def test_default_store_factory_refuses_a_malformed_dsn_without_leaking_it(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    recorder = _Recorder()
+    environ = {**HS_ENV, ENV_DATABASE_URL: MALFORMED_DSN}
+
+    # Real default factory: the pool never raises on construction, only the round trip does.
+    code = main([], environ, serve=recorder.serve)
+
+    assert code == 1
+    out, err = capsys.readouterr()
+    assert err == "Could not open the database (StorageUnavailableError).\n"
+    assert out == ""
+    logged = caplog.text + "".join(str(r.args) for r in caplog.records)
+    for fragment in ("leak-canary", "db.atlas-service.invalid", "connection info"):
+        assert fragment not in out and fragment not in err and fragment not in logged
+    assert recorder.serve_calls == []
+
+
+@pytest.mark.postgres
+@pytest.mark.usefixtures("_pool_logger_restored")
+def test_default_store_factory_serves_against_a_migrated_database(
+    migrated_db_urls: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    served: list[dict[str, Any]] = []
+
+    def serve(app: FastAPI, **kwargs: Any) -> None:
+        # Startup and shutdown run the lifespan, which closes the store's pool.
+        with TestClient(app):
+            served.append(kwargs)
+
+    environ = {**HS_ENV, ENV_DATABASE_URL: migrated_db_urls["service"]}
+
+    assert main([], environ, serve=serve) == 0
+
+    assert served == [{"host": "127.0.0.1", "port": 8000}]
+    assert capsys.readouterr().err == ""
 
 
 _ENV_NAMES = frozenset({"environ", "getenv", "environb", "getenvb"})

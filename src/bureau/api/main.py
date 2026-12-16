@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import logging
 import os
 import sys
 from collections.abc import Callable, Mapping
@@ -37,6 +38,7 @@ ENV_DATABASE_URL = "BUREAU_DATABASE_URL"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 _OPEN_MODE_REFUSED = "open mode is not served by the entrypoint"
+_POOL_LOGGER = "psycopg.pool"
 
 
 def is_loopback_literal(host: str) -> bool:
@@ -66,6 +68,28 @@ def build_app(store: Store, auth: AuthConfig) -> FastAPI:
     return create_app(store, auth=auth, close_store_on_shutdown=True)
 
 
+def open_store(dsn: str) -> Store:
+    """The default store factory: build the pool, then prove it with one read (D-10 amended).
+
+    `PostgresStore` opens its pool without waiting for a connection, so a bad or unreachable
+    DSN never raises on construction; the round trip makes it raise here instead (after the
+    pool's 30 s checkout timeout), and the half-built store is closed. The pool's retry
+    warnings quote the conninfo error, which can carry DSN fragments, so its logger is
+    silenced first; with no handler it would reach stderr via logging's last-resort handler.
+    """
+    pool_log = logging.getLogger(_POOL_LOGGER)
+    if not any(isinstance(h, logging.NullHandler) for h in pool_log.handlers):
+        pool_log.addHandler(logging.NullHandler())
+    pool_log.propagate = False
+    store = PostgresStore(dsn)
+    try:
+        store.get_routing_snapshot()
+    except BaseException:
+        store.close()
+        raise
+    return store
+
+
 def _port(value: str) -> int:
     try:
         port = int(value)
@@ -81,7 +105,7 @@ def main(
     environ: Mapping[str, str] | None = None,
     *,
     serve: Callable[..., None] = uvicorn.run,
-    store_factory: Callable[[str], Store] = PostgresStore,
+    store_factory: Callable[[str], Store] = open_store,
 ) -> int:
     parser = argparse.ArgumentParser(description="Serve the Manifold API on a loopback address.")
     parser.add_argument("--host", default=DEFAULT_HOST)
