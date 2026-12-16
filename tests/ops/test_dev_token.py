@@ -58,6 +58,9 @@ def test_mints_a_token_the_entrypoint_app_accepts(capsys: pytest.CaptureFixture[
     payload = jwt.decode(
         token, HS_SECRET, algorithms=["HS256"], audience=AUDIENCE, issuer=ISSUER
     )
+    assert set(payload) == {"iss", "aud", "sub", "iat", "exp"}
+    assert payload["iss"] == ISSUER
+    assert payload["aud"] == AUDIENCE
     assert payload["sub"] == DEV_SUBJECT
     assert payload["iat"] == int(issued)
     assert payload["exp"] - payload["iat"] == TOKEN_TTL_SECONDS == 900
