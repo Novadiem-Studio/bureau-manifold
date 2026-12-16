@@ -75,6 +75,7 @@ DIFF_HASH_DIFFERS = "diff hash differs"
 ARTIFACT_HASH_DIFFERS = "artifact hash differs"
 LEASED_JOBS = "leased jobs"
 LEFTOVER_PROCESSES = "leftover processes"
+PROCESS_TABLE_UNREADABLE = "process table unreadable"
 CHECK_ERROR = "check error ({name})"
 
 KIND_WORKER = "worker"
@@ -102,7 +103,8 @@ class CriterionFailed(Exception):
 def read_process_table() -> str:
     # check=True: a failing `ps` must not read as an empty, all-clear process table.
     completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        ["ps", "-A", "-o", "pid=,command="],  # noqa: S607 - fixed argv, no shell
+        # -ww: an unwidened COMMAND is cut at the terminal width and can hide a fingerprint.
+        ["ps", "-A", "-ww", "-o", "pid=,command="],  # noqa: S607 - fixed argv, no shell
         capture_output=True,
         text=True,
         timeout=PS_TIMEOUT_SECONDS,
@@ -122,6 +124,15 @@ def run_git(args: list[str], *, cwd: str | None = None) -> subprocess.CompletedP
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         check=False,
     )
+
+
+def lists_pid(ps_text: str, pid: int) -> bool:
+    """True if `pid` leads one line of `ps_text`; a table missing it is not the whole host."""
+    for line in ps_text.splitlines():
+        parts = line.strip().split(None, 1)
+        if parts and parts[0].isdigit() and int(parts[0]) == pid:
+            return True
+    return False
 
 
 def find_leftover_processes(ps_text: str, self_pid: int) -> list[tuple[int, str]]:
@@ -370,7 +381,12 @@ class _Checker:
             raise CriterionFailed(_ids(LEASED_JOBS, [int(r[0]) for r in rows]))
 
     def no_leftover_process(self) -> None:
-        leftovers = find_leftover_processes(self._ps_reader(), os.getpid())
+        ps_text = self._ps_reader()
+        self_pid = os.getpid()
+        # A sandboxed or filtered `ps` that cannot see this process must not read as all-clear.
+        if not lists_pid(ps_text, self_pid):
+            raise CriterionFailed(PROCESS_TABLE_UNREADABLE)
+        leftovers = find_leftover_processes(ps_text, self_pid)
         if leftovers:
             listed = ", ".join(f"{pid} {kind}" for pid, kind in leftovers)
             raise CriterionFailed(f"{LEFTOVER_PROCESSES} {len(leftovers)} ({listed})")

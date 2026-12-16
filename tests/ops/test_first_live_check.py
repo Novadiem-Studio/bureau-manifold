@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 import psycopg
 import pytest
+from psycopg import sql
 
 from bureau.repositories.postgres import PostgresStore
 from ops import first_live_check
@@ -25,8 +26,10 @@ from ops.first_live_check import (
     DB_URL_REFUSED_MESSAGE,
     KIND_CLAUDE,
     KIND_WORKER,
+    PROCESS_TABLE_UNREADABLE,
     REPORT_SECTIONS,
     find_leftover_processes,
+    lists_pid,
     main,
 )
 from tests.ops.test_run_report import SECTION_COLUMNS
@@ -68,6 +71,15 @@ def test_process_fingerprints() -> None:
         pid, kind = entry
         assert isinstance(pid, int)
         assert kind in (KIND_WORKER, KIND_CLAUDE)
+
+
+def test_lists_pid_needs_the_pid_to_lead_a_line() -> None:
+    ps_text = f"  101 python -m bureau.worker.main\n  102 sleep {SELF_PID}\n"
+
+    assert not lists_pid(ps_text, SELF_PID)
+    assert not lists_pid("", SELF_PID)
+    assert lists_pid(ps_text + f" {SELF_PID} python -m ops.first_live_check\n", SELF_PID)
+    assert PROCESS_TABLE_UNREADABLE == "process table unreadable"
 
 
 def test_bad_dsn_prints_class_name_only(capsys: pytest.CaptureFixture[str]) -> None:
@@ -184,16 +196,25 @@ def _check(
     capsys: pytest.CaptureFixture[str],
     *,
     remote_url: str | None = None,
-    ps_reader: Callable[[], str] = lambda: "",
+    ps_reader: Callable[[], str] | None = None,
 ) -> tuple[int, str, str]:
     remote = str(parked.bare_repo) if remote_url is None else remote_url
     code = main(
         ["--run-slug", parked.slug, "--remote-url", remote],
         environ={"BUREAU_DATABASE_URL": dsn},
-        ps_reader=ps_reader,
+        ps_reader=_self_only_ps if ps_reader is None else ps_reader,
     )
     out, err = capsys.readouterr()
     return code, out, err
+
+
+def _fixed_ps(text: str) -> Callable[[], str]:
+    return lambda: text
+
+
+def _self_only_ps() -> str:
+    """A clean host as `ps` shows it to the checker: its own line and nothing to report."""
+    return f"  {os.getpid()} python -m ops.first_live_check --run-slug x\n"
 
 
 def _assert_no_leak(
@@ -224,39 +245,35 @@ def _expected(failures: dict[str, str]) -> str:
 
 @contextlib.contextmanager
 def _tampered(
-    owner_dsn: str,
-    sql: str,
-    params: tuple[object, ...],
-    restore: str,
-    restore_params: tuple[object, ...] | None = None,
+    owner_dsn: str, table: str, column: str, row_ids: list[int], value: object
 ) -> Iterator[None]:
-    """Apply one owner-role write, then put the row back whatever the assertions did."""
+    """Set one column on some rows as the owner role, then put back each row's prior value."""
+    assert row_ids
+    target = sql.Identifier("bureau", table)
+    name = sql.Identifier(column)
     with psycopg.connect(owner_dsn, autocommit=True) as conn:
-        conn.execute(sql, params)
+        prior = conn.execute(
+            sql.SQL("select id, {} from {} where id = any(%s)").format(name, target), (row_ids,)
+        ).fetchall()
+        assert sorted(int(r[0]) for r in prior) == sorted(row_ids)
+        conn.execute(
+            sql.SQL("update {} set {} = %s where id = any(%s)").format(target, name),
+            (value, row_ids),
+        )
     try:
         yield
     finally:
         with psycopg.connect(owner_dsn, autocommit=True) as conn:
-            conn.execute(restore, params if restore_params is None else restore_params)
+            for row_id, old in prior:
+                conn.execute(
+                    sql.SQL("update {} set {} = %s where id = %s").format(target, name),
+                    (old, row_id),
+                )
 
 
-def _first_spawn(owner_dsn: str, run_id: int) -> tuple[int, int]:
+def _ids(owner_dsn: str, query: str, run_id: int) -> list[int]:
     with psycopg.connect(owner_dsn) as conn:
-        row = conn.execute(
-            "select id, output_tokens from bureau.spawns where run_id = %s order by id limit 1",
-            (run_id,),
-        ).fetchone()
-    assert row is not None
-    return int(row[0]), int(row[1])
-
-
-def _only_job(owner_dsn: str, run_id: int) -> int:
-    with psycopg.connect(owner_dsn) as conn:
-        rows = conn.execute(
-            "select id, status from bureau.worker_jobs where run_id = %s", (run_id,)
-        ).fetchall()
-    assert [r[1] for r in rows] == ["done"]
-    return int(rows[0][0])
+        return [int(r[0]) for r in conn.execute(query, (run_id,)).fetchall()]
 
 
 def _bare_git(bare_repo: Path, *args: str) -> str:
@@ -292,6 +309,16 @@ def _branch_moved(parked: _Parked) -> Iterator[str]:
         _bare_git(parked.bare_repo, "update-ref", ref, parked.head_sha)
 
 
+@contextlib.contextmanager
+def _branch_deleted(parked: _Parked) -> Iterator[None]:
+    ref = f"refs/heads/{parked.branch}"
+    _bare_git(parked.bare_repo, "update-ref", "-d", ref, parked.head_sha)
+    try:
+        yield
+    finally:
+        _bare_git(parked.bare_repo, "update-ref", ref, parked.head_sha)
+
+
 @pytest.mark.postgres
 def test_passes_on_a_parked_scripted_run_and_fails_each_tampered_criterion(
     migrated_db_urls: dict[str, str],
@@ -303,6 +330,7 @@ def test_passes_on_a_parked_scripted_run_and_fails_each_tampered_criterion(
     dsn = migrated_db_urls["service"]
     owner_dsn = migrated_db_urls["owner"]
     parked = _park_scripted_run(store, tmp_path)
+    run_id = parked.run_id
     capsys.readouterr()
 
     def check_once(failures: dict[str, str], **kwargs: Any) -> None:
@@ -315,29 +343,49 @@ def test_passes_on_a_parked_scripted_run_and_fails_each_tampered_criterion(
     # Untouched: seven PASS lines, exit 0.
     check_once({})
 
-    spawn_id, output_tokens = _first_spawn(owner_dsn, parked.run_id)
-    assert output_tokens > 0
-    with _tampered(
-        owner_dsn,
-        "update bureau.spawns set output_tokens = 0 where id = %s",
-        (spawn_id,),
-        "update bureau.spawns set output_tokens = %s where id = %s",
-        (output_tokens, spawn_id),
-    ):
+    spawn_ids = _ids(
+        owner_dsn, "select id from bureau.spawns where run_id = %s order by id", run_id
+    )
+    spawn_id = spawn_ids[0]
+    with _tampered(owner_dsn, "spawns", "output_tokens", [spawn_id], 0):
         check_once({"spawn_tokens": f"missing or zero token counts 1 ({spawn_id})"})
 
-    with _tampered(
-        owner_dsn,
-        "update bureau.spawns set status = 'started' where id = %s",
-        (spawn_id,),
-        "update bureau.spawns set status = 'complete' where id = %s",
-    ):
+    with _tampered(owner_dsn, "spawns", "status", [spawn_id], "started"):
         check_once({"no_started_spawns": f"started spawns 1 ({spawn_id})"})
 
+    mage_ids = _ids(
+        owner_dsn, "select id from bureau.spawns where run_id = %s and role = 'mage'", run_id
+    )
+    with _tampered(owner_dsn, "spawns", "role", mage_ids, "systemsmith"):
+        check_once({"spawn_tokens": "no mage spawn"})
+
+    verdict_ids = _ids(
+        owner_dsn,
+        "select id from bureau.verdicts where run_id = %s and review_mode = 'build_diff'"
+        " order by id desc limit 1",
+        run_id,
+    )
+    with _tampered(owner_dsn, "verdicts", "diff_sha", verdict_ids, "0" * 64):
+        check_once({"verdict_diff": "diff hash differs"})
+
+    artifact_ids = _ids(
+        owner_dsn,
+        "select artifact_version_id from bureau.verdicts where run_id = %s"
+        " and review_mode = 'build_diff' and artifact_version_id is not null"
+        " order by id desc limit 1",
+        run_id,
+    )
+    with _tampered(owner_dsn, "artifact_versions", "sha256", artifact_ids, "0" * 64):
+        check_once({"verdict_diff": "artifact hash differs"})
+
+    with _tampered(owner_dsn, "runs", "head_sha", [run_id], "0" * 40):
+        check_once({"verdict_head": "verdict head differs from run head"})
+
     with _branch_moved(parked):
-        check_once(
-            {"verdict_head": "pushed head differs", "verdict_diff": "diff unavailable"}
-        )
+        check_once({"verdict_head": "pushed head differs", "verdict_diff": "diff unavailable"})
+
+    with _branch_deleted(parked):
+        check_once({"verdict_head": "branch not on remote", "verdict_diff": "no pushed head"})
 
     git_spy = _GitSpy()
     monkeypatch.setattr(first_live_check, "run_git", git_spy)
@@ -348,20 +396,24 @@ def test_passes_on_a_parked_scripted_run_and_fails_each_tampered_criterion(
     assert [call[0] for call in git_spy.calls] == ["ls-remote"]
     monkeypatch.undo()
 
-    job_id = _only_job(owner_dsn, parked.run_id)
-    with _tampered(
-        owner_dsn,
-        "update bureau.worker_jobs set status = 'leased' where id = %s",
-        (job_id,),
-        "update bureau.worker_jobs set status = 'done' where id = %s",
-    ):
-        check_once({"no_leased_job": f"leased jobs 1 ({job_id})"})
+    job_ids = _ids(owner_dsn, "select id from bureau.worker_jobs where run_id = %s", run_id)
+    assert len(job_ids) == 1
+    with _tampered(owner_dsn, "worker_jobs", "status", job_ids, "leased"):
+        check_once({"no_leased_job": f"leased jobs 1 ({job_ids[0]})"})
 
     worker_pid = os.getpid() + 1
     check_once(
         {"no_leftover_process": f"leftover processes 1 ({worker_pid} worker)"},
-        ps_reader=lambda: f"  {worker_pid} /opt/venv/bin/python -m bureau.worker.main\n",
+        ps_reader=lambda: _self_only_ps()
+        + f"  {worker_pid} /opt/venv/bin/python -m bureau.worker.main\n",
     )
+
+    # A `ps` that cannot see the checker itself (sandboxed, filtered) is not an all-clear.
+    for unreadable in ("", f"  {worker_pid} /usr/libexec/logd\n"):
+        check_once(
+            {"no_leftover_process": "process table unreadable"},
+            ps_reader=_fixed_ps(unreadable),
+        )
 
     # Every tamper restored: the run passes again.
     check_once({})
