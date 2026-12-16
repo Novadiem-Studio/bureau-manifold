@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import ast
 import logging
+import re
 import subprocess
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -17,6 +18,7 @@ import psycopg
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.routing import Route
 
 from bureau.api.auth import (
     ENV_AUTH_AUDIENCE,
@@ -31,9 +33,12 @@ from bureau.api.main import (
     BIND_REFUSED_MESSAGE,
     DB_URL_REFUSED_MESSAGE,
     ENV_DATABASE_URL,
+    build_app,
     is_loopback_literal,
+    load_auth,
     main,
 )
+from bureau.api.mcp_server.gate import McpRoute
 from bureau.repositories import Store
 from tests.api._auth_tokens import AUDIENCE, HS_SECRET, ISSUER, JWKS_URL
 
@@ -360,3 +365,86 @@ def test_module_entrypoint_refuses_with_an_empty_environment() -> None:
     assert result.returncode == 2
     assert result.stderr == DB_URL_REFUSED_MESSAGE + "\n"
     assert result.stdout == ""
+
+
+# --- AC-4: the entrypoint-built app refuses every route without a bearer -------------------
+
+GATE_BASE_URL = "https://api.thebureau.invalid"
+UNAUTHORIZED_BODY = b'{"error":"unauthorized"}'
+HEALTH_PATH = "/v1/health"
+UNREGISTERED_PATH = "/v1/nope"
+MCP_METHODS = ("GET", "POST", "DELETE")
+REQUIRED_PATHS = frozenset({"/", "/mcp", "/openapi.json", "/docs"})
+MIN_PAIRS = 25
+JWKS_ENV: dict[str, str] = {
+    ENV_DATABASE_URL: DSN,
+    ENV_AUTH_ISSUER: ISSUER,
+    ENV_AUTH_AUDIENCE: AUDIENCE,
+    ENV_JWKS_URL: JWKS_URL,
+}
+_PATH_PARAM = re.compile(r"\{[^}]+\}")
+
+
+class _RecordingStore:
+    """Records every store method call by name; any attribute is a callable that logs itself."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def __getattr__(self, name: str) -> Callable[..., None]:
+        def record(*_args: Any, **_kwargs: Any) -> None:
+            self.calls.append(name)
+
+        return record
+
+
+def _route_pairs(app: FastAPI) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for route in app.routes:
+        # Anything that is not an http Route (a Mount, a WebSocketRoute) fails here, so a new
+        # kind of route can never be skipped silently.
+        assert isinstance(route, Route), f"unenumerated route type {type(route).__name__}"
+        path = _PATH_PARAM.sub("1", route.path)
+        methods = MCP_METHODS if isinstance(route, McpRoute) else sorted(route.methods or ())
+        assert methods, f"route {route.path} has no methods"
+        pairs.extend((path, method) for method in methods)
+    pairs.extend((UNREGISTERED_PATH, method) for method in ("GET", "POST"))
+    return pairs
+
+
+@pytest.mark.parametrize("environ", [HS_ENV, JWKS_ENV], ids=["hs256", "jwks"])
+def test_entrypoint_app_refuses_every_route_without_a_bearer(environ: dict[str, str]) -> None:
+    store = _RecordingStore()
+    app = build_app(cast(Store, store), load_auth(environ))
+    health_route = next(r for r in app.routes if isinstance(r, Route) and r.path == HEALTH_PATH)
+    health_pairs = {(HEALTH_PATH, m) for m in health_route.methods or ()}
+    assert health_pairs, "the health route lost its methods"
+    # No `with`: the context manager runs the lifespan, whose shutdown calls `store.close()`.
+    client = TestClient(app, base_url=GATE_BASE_URL)
+
+    pairs = _route_pairs(app)
+    assert {path for path, _ in pairs} >= REQUIRED_PATHS
+    assert len(pairs) >= MIN_PAIRS
+
+    for path, method in pairs:
+        body = b"{}" if method == "POST" else None
+        resp = client.request(
+            method, path, content=body, headers={"content-type": "application/json"}
+        )
+        where = f"{method} {path}"
+        if (path, method) in health_pairs:
+            assert resp.status_code == 200, where
+            if method == "HEAD":
+                assert resp.content == b"", where
+            else:
+                assert resp.json() == {"status": "ok", "release": "manifold"}, where
+            continue
+        assert resp.status_code == 401, where
+        assert resp.headers["www-authenticate"] == "Bearer", where
+        if method == "HEAD":
+            # The only relaxation: the HTTP client drops a HEAD response's body.
+            assert resp.content == b"", where
+        else:
+            assert resp.content == UNAUTHORIZED_BODY, where
+
+    assert store.calls == []
