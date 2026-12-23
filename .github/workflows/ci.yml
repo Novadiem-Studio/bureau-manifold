@@ -17,7 +17,9 @@ jobs:
         # A dynamic host port: several jobs share the box, so a fixed 5432 would collide.
         ports:
           - 5432
+        # Data in memory: a volume would be left on the box after the job.
         options: >-
+          --tmpfs /var/lib/postgresql/data
           --health-cmd pg_isready
           --health-interval 5s
           --health-timeout 3s
