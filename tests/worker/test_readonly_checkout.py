@@ -6,6 +6,7 @@ commit and no push, and `remove_worktree` cleans it up.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -102,3 +103,26 @@ def test_checkout_replaces_a_stale_path_and_remove_worktree_cleans_it(tmp_path: 
     assert not second.exists()
     assert resolved not in _git(["worktree", "list", "--porcelain"], mirror)
     assert not any(ref.startswith("refs/heads/") and "plan-run" in ref for ref in _refs(mirror))
+
+
+def test_checkout_recreates_a_registered_worktree_whose_directory_is_gone(
+    tmp_path: Path,
+) -> None:
+    bare, main_sha = _init_bare_repo(tmp_path)
+    manager = _manager(tmp_path, bare)
+
+    first, _ = manager.create_readonly_checkout(
+        github_repo=GITHUB_REPO, base_branch="main", run_slug="plan-run-3"
+    )
+    # The directory goes, but the mirror still lists the worktree.
+    shutil.rmtree(first)
+    mirror = manager.ensure_mirror(GITHUB_REPO)
+    assert str(first.resolve()) in _git(["worktree", "list", "--porcelain"], mirror)
+
+    second, base_sha = manager.create_readonly_checkout(
+        github_repo=GITHUB_REPO, base_branch="main", run_slug="plan-run-3"
+    )
+    assert second == first
+    assert base_sha == main_sha
+    assert _git(["rev-parse", "HEAD"], second).strip() == main_sha
+    assert (second / "README.md").is_file()

@@ -185,7 +185,8 @@ class GitWorktreeManager:
         worktree_path = self._worktrees_root / run_slug
         if worktree_path.exists():
             shutil.rmtree(worktree_path)
-            _git(["worktree", "prune"], cwd=mirror_path)
+        # Unconditional: a registered worktree whose directory is already gone blocks `add`.
+        _git(["worktree", "prune"], cwd=mirror_path)
 
         base_sha = _git(
             ["rev-parse", f"refs/remotes/origin/{base_branch}"], cwd=mirror_path

@@ -213,6 +213,24 @@ def test_parser_refuses_bad_shapes_without_echoing_the_reply(
         assert secret not in str(caught.value)
 
 
+@pytest.mark.parametrize(("schema_text", "model", "parser", "keys"), REPLY_CASES, ids=REPLY_IDS)
+def test_parser_refuses_deep_nesting_with_the_fixed_message(
+    schema_text: str,
+    model: type[BaseModel],
+    parser: Callable[[str], BaseModel],
+    keys: tuple[str, ...],
+) -> None:
+    # Deep enough that the decoder raises RecursionError instead of a ValueError.
+    depth = 200_000
+    secret = "SECRET-REPLY-TEXT"
+    nested = "[" * depth + json.dumps(secret) + "]" * depth
+    inside_field = "{" + ", ".join(f"{json.dumps(key)}: {nested}" for key in keys) + "}"
+    for raw in (nested, inside_field, f"```json\n{inside_field}\n```"):
+        with pytest.raises(ProducerOutputError, match="reply is not valid JSON") as caught:
+            parser(raw)
+        assert secret not in str(caught.value)
+
+
 # --- builders ------------------------------------------------------------------------------------
 
 

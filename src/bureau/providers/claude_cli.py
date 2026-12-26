@@ -107,6 +107,8 @@ def build_claude_argv(claude_bin: str, spec: SpawnSpec) -> list[str]:
         # Warm read-only planning producer: cwd is the detached checkout, so no `--add-dir`.
         # Residual exposure: context the CLI loads outside these flags (such as a checkout
         # `CLAUDE.md`) can still reach the producer, which holds no write, edit or shell tool.
+        # CLI auto-memory also stays on here: `build_claude_env` sets
+        # `CLAUDE_CODE_DISABLE_AUTO_MEMORY` only for isolated spawns.
         argv.extend(
             ["--setting-sources", "", "--strict-mcp-config", "--tools", "Read", "Glob", "Grep"]
         )

@@ -120,7 +120,8 @@ def _parse[ReplyT: BaseModel](raw: str, model: type[ReplyT], role: str) -> Reply
     cleaned = match.group(1) if match is not None else raw
     try:
         decoded = json.loads(cleaned)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
+        # Deep nesting makes the decoder raise RecursionError, which is not a ValueError.
         raise ProducerOutputError(f"{role} reply is not valid JSON") from exc
     try:
         reply = model.model_validate(decoded)
