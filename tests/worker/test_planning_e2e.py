@@ -38,6 +38,13 @@ from bureau.worker.git_ops import GitWorktreeManager
 from bureau.worker.github_delivery import LocalBareRepoDeliveryTransport
 from bureau.worker.runner import StepWorker
 from tests.api.test_mcp_and_e2e_build_review_cold import _init_bare_repo_with_seed_code
+from tests.worker.test_planning_producer_unit import (
+    _analizer,
+    _approving_reviewer,
+    _architect,
+    _triage,
+)
+from tests.worker.test_planning_review_unit import _blocking, _routes
 
 pytestmark = pytest.mark.postgres
 
@@ -89,7 +96,9 @@ class _ScriptedPlanningProvider:
 
     Keys: producers by role; the Conductor by its prompt header (`triage` / `adjudicate`); the
     reviewer by which primary is staged in its packet. Dispatch never reads `spec.phase`, so a
-    wrong phase fails an assertion, not the dispatch. An unscripted spawn raises.
+    wrong phase fails an assertion, not the dispatch. The shared unit-test reviewer replies do
+    read `spec.phase` to pick the primary, so a wrong reviewer phase also fails the verdict's
+    manifest check. An unscripted spawn raises.
     """
 
     def __init__(self, store: PostgresStore) -> None:
@@ -131,64 +140,8 @@ class _ScriptedPlanningProvider:
         )
 
 
-def _triage(workflow: str) -> str:
-    return json.dumps({"workflow": workflow, "scope_globs": ["src/atlas/**"]})
-
-
-def _architect(spec_md: str, plan_md: str) -> str:
-    return json.dumps({"spec_md": spec_md, "plan_md": plan_md})
-
-
-def _analizer(spec_md: str) -> str:
-    return json.dumps({"spec_md": spec_md})
-
-
 def _spellwright(prompts_md: str) -> str:
     return json.dumps({"prompts_md": prompts_md})
-
-
-def _reviewer(*blockers: str) -> Callable[[SpawnSpec], str]:
-    """A cold verdict computed from the staged packet: BLOCKED on `blockers`, else APPROVED."""
-
-    def reply(spec: SpawnSpec) -> str:
-        files = {
-            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in spec.cwd.iterdir()
-            if p.name != "artifacts.sha256"
-        }
-        primary = "prompts.md" if "prompts.md" in files else "spec.md"
-        findings = [
-            {
-                "code": code,
-                "severity": "blocker",
-                "root_domain": "requirements",
-                "anchor_path": "spec.md",
-                "anchor_quote": "Atlas writes one ledger line",
-                "summary": f"{code} needs work",
-            }
-            for code in blockers
-        ]
-        return json.dumps(
-            {
-                "decision": "BLOCKED" if blockers else "APPROVED",
-                "diff_sha": files[primary],
-                "artifacts_read": files,
-                "findings": findings,
-            }
-        )
-
-    return reply
-
-
-def _routes(*routes: tuple[str, str, str | None, Sequence[int]]) -> str:
-    return json.dumps(
-        {
-            "routes": [
-                {"code": code, "route": route, "overrule_reason": reason, "signals": list(sig)}
-                for code, route, reason, sig in routes
-            ]
-        }
-    )
 
 
 @dataclass
@@ -289,14 +242,18 @@ def _adjudicate_spawn(spawns: Sequence[SpawnRecord], phase: str) -> SpawnRecord:
     return spawn
 
 
-def _assert_calls_match_spawns(h: _Harness, run_id: int) -> None:
-    """AC-13: one provider call per spawn row, in order; each row's phase is the phase the run
-    was in when that spawn ran, and the phase the spec carried."""
-    spawns = _spawns(h, run_id)
+def _assert_calls_match_spawns_for(h: _Harness, *run_ids: int) -> None:
+    """AC-13: one provider call per spawn row of `run_ids`, in order; each row's phase is the
+    phase the run was in when that spawn ran, and the phase the spec carried."""
+    spawns = sorted((s for r in run_ids for s in h.store.list_spawns(r)), key=lambda s: s.id)
     calls = h.provider.calls
     assert [(c.role, c.run_phase) for c in calls] == [(s.role, s.phase) for s in spawns]
     assert all(c.spec_phase == c.run_phase for c in calls)
     assert all(s.phase is not None for s in spawns)
+
+
+def _assert_calls_match_spawns(h: _Harness, run_id: int) -> None:
+    _assert_calls_match_spawns_for(h, run_id)
 
 
 # --- AC-9, AC-8 fix, AC-12, AC-13: execute-plan --------------------------------------------------
@@ -318,10 +275,10 @@ def test_execute_plan_fix_bounce_keeps_v1_saves_v2_and_closes(harness: _Harness)
     p = h.provider
     p.script("triage", _triage("execute-plan"))
     p.script("architect", _architect(SPEC_V1, PLAN_V1), _architect(SPEC_V2, PLAN_V2))
-    p.script("review_spec_plan", _reviewer("spec-gap-1"), _reviewer())
+    p.script("review_spec_plan", _blocking("spec-gap-1"), _approving_reviewer)
     p.script("adjudicate", _routes(("spec-gap-1", "fix", None, ())))
     p.script("spellwright", _spellwright(PROMPTS_V1))
-    p.script("review_prompts", _reviewer())
+    p.script("review_prompts", _approving_reviewer)
     run_id = _create(h, "20261226-ledger-fix", "execute-plan")
 
     _step_until_idle(h)
@@ -373,9 +330,7 @@ def test_execute_plan_fix_bounce_keeps_v1_saves_v2_and_closes(harness: _Harness)
     nxt = _after(spawns, adjudicate)[0]
     assert (nxt.role, nxt.phase) == ("architect", "architecture")
     _assert_calls_match_spawns(h, run_id)
-    (rework_call,) = [
-        c for c, s in zip(h.provider.calls, spawns, strict=True) if s.id == nxt.id
-    ]
+    (rework_call,) = [c for c, s in zip(h.provider.calls, spawns, strict=True) if s.id == nxt.id]
     assert "spec-gap-1" in rework_call.prompt
     first_verdict = min(
         (v for v in h.store.list_verdicts(run_id) if v.review_mode == "spec_plan"),
@@ -419,10 +374,10 @@ def test_feature_fix_bounce_adds_one_version_and_keeps_every_earlier_row(
     p.script("triage", _triage("feature"))
     p.script("analizer", _analizer(ANALIZER_SPEC))
     p.script("architect", _architect(SPEC_V1, PLAN_V1), _architect(SPEC_V2, PLAN_V2))
-    p.script("review_spec_plan", _reviewer("spec-gap-1"), _reviewer())
+    p.script("review_spec_plan", _blocking("spec-gap-1"), _approving_reviewer)
     p.script("adjudicate", _routes(("spec-gap-1", "fix", None, ())))
     p.script("spellwright", _spellwright(PROMPTS_V1))
-    p.script("review_prompts", _reviewer())
+    p.script("review_prompts", _approving_reviewer)
     run_id = _create(h, "20261226-ledger-feature", "feature")
 
     _step_until_idle(h)
@@ -492,12 +447,6 @@ def test_triage_mismatch_parks_at_routine_then_shift_and_keep(harness: _Harness)
     _assert_calls_match_spawns_for(h, shifted, kept)
 
 
-def _assert_calls_match_spawns_for(h: _Harness, *run_ids: int) -> None:
-    rows = sorted((s for r in run_ids for s in h.store.list_spawns(r)), key=lambda s: s.id)
-    assert [(c.role, c.run_phase) for c in h.provider.calls] == [(s.role, s.phase) for s in rows]
-    assert all(c.spec_phase == c.run_phase for c in h.provider.calls)
-
-
 # --- AC-8: `overrule` and `fork` routes ----------------------------------------------------------
 
 
@@ -507,7 +456,7 @@ def _blocked_at_spec_plan(h: _Harness, slug: str, adjudicate: str) -> int:
     p = h.provider
     p.script("triage", _triage("execute-plan"))
     p.script("architect", _architect(SPEC_V1, PLAN_V1))
-    p.script("review_spec_plan", _reviewer("spec-gap-1", "plan-drift-2"))
+    p.script("review_spec_plan", _blocking("spec-gap-1", "plan-drift-2"))
     p.script("adjudicate", adjudicate)
     run_id = _create(h, slug, "execute-plan")
     _step_until_idle(h)
@@ -520,7 +469,7 @@ def _blocked_at_spec_plan(h: _Harness, slug: str, adjudicate: str) -> int:
 def test_all_overrule_persists_reasons_and_advances_to_prompts(harness: _Harness) -> None:
     h = harness
     h.provider.script("spellwright", _spellwright(PROMPTS_V1))
-    h.provider.script("review_prompts", _reviewer())
+    h.provider.script("review_prompts", _approving_reviewer)
     run_id = _blocked_at_spec_plan(
         h,
         "20261226-ledger-overrule",
@@ -612,9 +561,10 @@ def test_run_create_feature_run_reaches_design_model_without_grill(harness: _Har
     _assert_calls_match_spawns(h, run_id)
 
 
-def test_interview_run_feeds_the_ratified_spec_and_planning_spec_follows_the_draft(
+def test_interview_run_plans_from_the_ratified_spec_and_closes_with_one_grill(
     harness: _Harness,
 ) -> None:
+    """AC-11 (b) and (c) on the interview path, through `planning_complete`."""
     h = harness
     p = h.provider
     slug = "20261226-ledger-interview"
@@ -643,7 +593,7 @@ def test_interview_run_feeds_the_ratified_spec_and_planning_spec_follows_the_dra
         h.store, checkpoint_id=finished.checkpoint.id, decision="approve", source="mcp"
     )
     assert applied is True
-    assert len(_grills(h, run_id)) == 1
+    (grill,) = _grills(h, run_id)
 
     p.script("triage", _triage("feature"))
     p.script("analizer", _analizer(ANALIZER_SPEC))
@@ -652,8 +602,8 @@ def test_interview_run_feeds_the_ratified_spec_and_planning_spec_follows_the_dra
     p.assert_drained()
     assert _status(h, run_id) == ("awaiting_human", "awaiting_design_model")
 
-    # The worker opened no grill; the interview's one row stands.
-    assert len(_grills(h, run_id)) == 1
+    # The worker opened no grill; the interview's one row stands, unchanged.
+    assert _grills(h, run_id) == [grill]
     (analizer_call,) = [c for c in p.calls if c.role == "analizer"]
     assert draft.content_text.strip() in analizer_call.prompt
 
@@ -674,5 +624,57 @@ def test_interview_run_feeds_the_ratified_spec_and_planning_spec_follows_the_dra
         ("conductor", "triage"),
         ("analizer", "analysis"),
         ("architect", "architecture"),
+    ]
+    _assert_calls_match_spawns(h, run_id)
+
+    # Through spec_plan review, prompts and prompts review to the close. `task.md` is staged
+    # only for the spec_plan review, and the packet is gone once the spawn returns, so the
+    # reviewer reply reads it while it runs.
+    staged_task_md: list[str] = []
+
+    def reviewer_reading_task_md(spec: SpawnSpec) -> str:
+        staged_task_md.append((spec.cwd / "task.md").read_text(encoding="utf-8"))
+        return _approving_reviewer(spec)
+
+    p.script("review_spec_plan", reviewer_reading_task_md)
+    p.script("spellwright", _spellwright(PROMPTS_V1))
+    p.script("review_prompts", _approving_reviewer)
+    _decide(h, run_id, "design_model", "approve")
+    _step_until_idle(h)
+    p.assert_drained()
+
+    (task_md,) = staged_task_md
+    assert draft.content_text.strip() in task_md
+    assert "Which accounts are in scope?" not in task_md
+    assert _grills(h, run_id) == [grill]
+    assert [cp.kind for cp in h.store.list_checkpoints(run_id)] == ["grill", "design_model"]
+
+    # The draft stays v1, untouched; every other artifact row is a planning version with the
+    # spawn that wrote it.
+    assert _artifact(h, run_id, "spec", "spec.md", 1) == draft
+    artifacts = h.store.list_artifacts(run_id)
+    assert [a.id for a in artifacts if a.created_by_spawn_id is None] == [draft.id]
+    spawn_ids = {s.id for s in _spawns(h, run_id)}
+    assert {a.created_by_spawn_id for a in artifacts if a.id != draft.id} <= spawn_ids
+    assert sorted((a.kind, a.name, a.version_no) for a in artifacts) == [
+        ("plan", "plan.md", 1),
+        ("prompt", "prompts.md", 1),
+        ("spec", "spec.md", 1),
+        ("spec", "spec.md", 2),
+        ("spec", "spec.md", 3),
+    ]
+
+    run = h.store.get_run_by_id(run_id)
+    assert run is not None
+    assert (run.status, run.phase) == ("complete", "planning_complete")
+    assert run.closed_at is not None
+    assert run.worktree_path is None
+    assert _role_phases(h, run_id) == [
+        ("conductor", "triage"),
+        ("analizer", "analysis"),
+        ("architect", "architecture"),
+        ("cold_reviewer", "spec_plan_review"),
+        ("spellwright", "prompts"),
+        ("cold_reviewer", "prompts_review"),
     ]
     _assert_calls_match_spawns(h, run_id)
