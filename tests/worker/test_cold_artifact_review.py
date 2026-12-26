@@ -365,18 +365,24 @@ def _non_primary_sha(_spec: SpawnSpec, hashes: dict[str, str]) -> dict[str, obje
 
 
 @pytest.mark.parametrize(
-    "verdict",
-    [_drop("task.md"), _drop("plan.md"), _extra, _non_primary_sha],
+    ("verdict", "message"),
+    [
+        (_drop("task.md"), r"artifacts_read mismatch \(missing=\['task\.md'\], extra=\[\]\)"),
+        (_drop("plan.md"), r"artifacts_read mismatch \(missing=\['plan\.md'\], extra=\[\]\)"),
+        (_extra, r"artifacts_read mismatch \(missing=\[\], extra=\['log\.md'\]\)"),
+        (_non_primary_sha, "diff_sha mismatch"),
+    ],
     ids=["missing-task", "missing-plan", "extra-key", "diff-sha-of-non-primary"],
 )
 def test_manifest_coverage_and_primary_binding_are_enforced(
     tmp_path: Path,
     verdict: Callable[[SpawnSpec, dict[str, str]], dict[str, object]],
+    message: str,
 ) -> None:
     inputs = _write_inputs(tmp_path / "src", SPEC_PLAN_FILES)
     stage_root = _stage_root(tmp_path)
 
-    with pytest.raises(PacketIntegrityError):
+    with pytest.raises(PacketIntegrityError, match=message):
         _review(
             _ReadingProvider(verdict),
             review_mode="spec_plan",
