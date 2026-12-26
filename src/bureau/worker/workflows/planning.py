@@ -207,6 +207,8 @@ class PlanningDriver:
                 # Only a completed spawn with a bad reply is retried; a spawn that did not
                 # complete, or a refused staging dir, is a plain BureauError and fails the job.
                 continue
+        # The lease may have gone while the Conductor ran: write nothing for another worker's job.
+        heartbeat.assert_active()
         if reply is None:
             self._open_fork(
                 run,
@@ -333,7 +335,9 @@ class PlanningDriver:
                 spec_md=spec.content_text if spec is not None else None,
             )
             heartbeat.assert_active()
-            completed = self._spawn(run, ROLE_ANALIZER, ANALIZER_JSON_SCHEMA, prompt, bounce_no)
+            completed = self._spawn(
+                run, ROLE_ANALIZER, ANALIZER_JSON_SCHEMA, prompt, bounce_no, heartbeat
+            )
             try:
                 reply = parse_analizer_reply(completed.output_text)
             except ProducerOutputError as exc:
@@ -349,6 +353,10 @@ class PlanningDriver:
         workflow = _as_planning_workflow(run)
         parse_error: str | None = None
         while True:
+            resumed = self._exhausted_window_passing_spec(run)
+            if resumed is not None:
+                # The last round's pair passed but the job died before the gate opened.
+                return self._after_passing_pair(run, resumed)
             bounce_no = self._open_window_or_fork(run, ROLE_ARCHITECT)
             if bounce_no is None:
                 return None
@@ -372,7 +380,9 @@ class PlanningDriver:
                 plan_md=plan.content_text if plan is not None else None,
             )
             heartbeat.assert_active()
-            completed = self._spawn(run, ROLE_ARCHITECT, ARCHITECT_JSON_SCHEMA, prompt, bounce_no)
+            completed = self._spawn(
+                run, ROLE_ARCHITECT, ARCHITECT_JSON_SCHEMA, prompt, bounce_no, heartbeat
+            )
             try:
                 reply = parse_architect_reply(completed.output_text)
             except ProducerOutputError as exc:
@@ -383,27 +393,32 @@ class PlanningDriver:
             self._save(run, "plan", PLAN_NAME, reply.plan_md, completed)
             if ast_preflight.check_spec_plan(reply.spec_md, reply.plan_md):
                 continue
-            if self._design_approved(run.id):
-                return self._store.update_run_state(
-                    run.id, status="running", phase=PHASE_SPEC_PLAN_REVIEW
-                )
-            self._open_checkpoint(
-                run,
-                kind="design_model",
-                question=(
-                    "Review the design model in the latest spec.md and plan.md. Approve it for"
-                    " cold review, revise it, or cancel the run?"
-                ),
-                options=(
-                    CheckpointOption(ordinal=1, option_key="approve", label="Approve the design"),
-                    CheckpointOption(ordinal=2, option_key="revise", label="Revise the design"),
-                    CheckpointOption(ordinal=3, option_key="cancel", label="Cancel the run"),
-                ),
-                artifact_version_id=spec_version.id,
-                status="awaiting_human",
-                phase=PHASE_AWAITING_DESIGN_MODEL,
+            return self._after_passing_pair(run, spec_version)
+
+    def _after_passing_pair(self, run: Run, spec_version: ArtifactVersion) -> Run | None:
+        """A planning pair passed preflight: on to review if design is approved, else park at
+        `design_model` bound to `spec_version`."""
+        if self._design_approved(run.id):
+            return self._store.update_run_state(
+                run.id, status="running", phase=PHASE_SPEC_PLAN_REVIEW
             )
-            return None
+        self._open_checkpoint(
+            run,
+            kind="design_model",
+            question=(
+                "Review the design model in the latest spec.md and plan.md. Approve it for"
+                " cold review, revise it, or cancel the run?"
+            ),
+            options=(
+                CheckpointOption(ordinal=1, option_key="approve", label="Approve the design"),
+                CheckpointOption(ordinal=2, option_key="revise", label="Revise the design"),
+                CheckpointOption(ordinal=3, option_key="cancel", label="Cancel the run"),
+            ),
+            artifact_version_id=spec_version.id,
+            status="awaiting_human",
+            phase=PHASE_AWAITING_DESIGN_MODEL,
+        )
+        return None
 
     def preflight_latest_spec_plan(self, run_id: int) -> ast_preflight.PreflightReport:
         """`check_spec_plan` on the latest planning `spec.md` and `plan.md`; empty before both
@@ -413,6 +428,26 @@ class PlanningDriver:
         if spec is None or plan is None:
             return ()
         return ast_preflight.check_spec_plan(spec.content_text, plan.content_text)
+
+    def _exhausted_window_passing_spec(self, run: Run) -> ArtifactVersion | None:
+        """The latest planning `spec.md` when the Architect's window is exhausted, its last
+        spawn saved both files, and `preflight_latest_spec_plan` passes on them; else None.
+
+        Only an exhausted window is checked, so the F-C4 fork never opens on a passing pair. A
+        window with room left re-spawns as before, and a `revise` restarts the window, so a
+        revised design always gets a fresh Architect round."""
+        window_start = self._window_start(run)
+        in_window = self._role_spawns_in_window(run, ROLE_ARCHITECT, window_start)
+        if not bounce_window_exhausted((s.started_at for s in in_window), window_start):
+            return None
+        last = max(in_window, key=lambda s: (s.started_at, s.id))
+        spec = self._latest_planning_version(run.id, "spec", SPEC_NAME)
+        plan = self._latest_planning_version(run.id, "plan", PLAN_NAME)
+        if spec is None or plan is None:
+            return None
+        if spec.created_by_spawn_id != last.id or plan.created_by_spawn_id != last.id:
+            return None
+        return None if self.preflight_latest_spec_plan(run.id) else spec
 
     def _open_window_or_fork(self, run: Run, role: str) -> int | None:
         """This role's spawns in the bounce window (the next `bounce_no`), or None after opening
@@ -470,7 +505,13 @@ class PlanningDriver:
         )
 
     def _spawn(
-        self, run: Run, role: str, json_schema: str, prompt: str, bounce_no: int
+        self,
+        run: Run,
+        role: str,
+        json_schema: str,
+        prompt: str,
+        bounce_no: int,
+        heartbeat: Heartbeat,
     ) -> CompletedSpawn:
         if run.worktree_path is None:
             raise InvalidRequestError("planning run has no read-only checkout")
@@ -498,6 +539,8 @@ class PlanningDriver:
                 phase=run.phase,
             )
         )
+        # The lease may have gone during the spawn: save, write and open nothing after that.
+        heartbeat.assert_active()
         if completed.record.status != "complete":
             raise BureauError(f"{role} spawn ended with status {completed.record.status}")
         return completed

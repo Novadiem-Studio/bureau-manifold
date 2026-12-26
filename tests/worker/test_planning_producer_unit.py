@@ -43,9 +43,10 @@ from bureau.repositories.protocols import Store
 from bureau.rules import planning
 from bureau.rules.ast_preflight import check_spec_plan, format_report
 from bureau.rules.planning import ANALIZER_JSON_SCHEMA, ARCHITECT_JSON_SCHEMA, PLANNING_PHASES
+from bureau.worker import runner
 from bureau.worker.git_ops import GitWorktreeManager
 from bureau.worker.github_delivery import DeliveryTransport
-from bureau.worker.runner import StepWorker
+from bureau.worker.runner import LeaseLostError, StepWorker
 
 START = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)
 # Migration 0005's check on bureau.spawns.phase; the Conductor stamps run.phase on its spawn.
@@ -91,6 +92,10 @@ def _triage(workflow: str, globs: Sequence[str] = ("src/atlas/**",)) -> str:
     return json.dumps({"workflow": workflow, "scope_globs": list(globs)})
 
 
+class _JobDied(BaseException):
+    """The process dies mid-job: `step_once` releases the lease and fails nothing."""
+
+
 class _Clock:
     def __init__(self) -> None:
         self._n = 0
@@ -115,6 +120,8 @@ class _StubStore:
         self.updates: list[dict[str, Any]] = []
         self.completed: list[int] = []
         self.failed: list[str] = []
+        self.die_on_checkpoint: CheckpointKind | None = None
+        self.die_on_plan_save: int | None = None  # the nth plan.md save dies
 
     # --- operator actions (what control_plane writes) -------------------------------------------
 
@@ -283,6 +290,10 @@ class _StubStore:
         git_head_sha: str | None = None,
         created_by_spawn_id: int | None = None,
     ) -> ArtifactVersion:
+        nth = 1 + sum(1 for a in self.artifacts if a.name == name)
+        if name == "plan.md" and self.die_on_plan_save == nth:
+            self.die_on_plan_save = None
+            raise _JobDied
         version = ArtifactVersion(
             id=len(self.artifacts) + 100,
             run_id=run_id,
@@ -316,6 +327,9 @@ class _StubStore:
         artifact_version_id: int | None = None,
     ) -> Checkpoint:
         assert kind != "grill", "the planning worker never opens a grill checkpoint"
+        if kind == self.die_on_checkpoint:
+            self.die_on_checkpoint = None
+            raise _JobDied
         return self.seed_checkpoint(
             kind=kind,
             question=question,
@@ -653,6 +667,25 @@ def test_cancel_removes_the_checkout_and_closes_the_run(tmp_path: Path) -> None:
     assert len(h.store.spawns) == spawns_before
 
 
+def test_cancel_on_a_fork_removes_the_checkout_and_closes_the_run(tmp_path: Path) -> None:
+    h = _Harness(tmp_path)
+    cp = _to_spec_plan_fork(h)
+    assert cp.kind == "genuine_fork"
+    checkout = h.run.worktree_path
+    spawns_before = len(h.store.spawns)
+    h.store.decide("cancel")
+    h.job()
+    assert h.git.removed == [Path(str(checkout))]
+    assert h.store.updates[-1] == {
+        "status": "cancelled",
+        "phase": "cancelled",
+        "clear_worktree_path": True,
+        "closed": True,
+    }
+    assert h.run.closed_at is not None and h.run.worktree_path is None
+    assert len(h.store.spawns) == spawns_before
+
+
 def _to_spec_plan_fork(h: _Harness) -> Checkpoint:
     h.provider.add("conductor", "triage", _triage("execute-plan"))
     h.provider.add("architect", "architecture", MALFORMED, MALFORMED, MALFORMED)
@@ -661,15 +694,19 @@ def _to_spec_plan_fork(h: _Harness) -> Checkpoint:
     return h.open_checkpoint()
 
 
-@pytest.mark.parametrize("gate", ["awaiting_design_model", "awaiting_spec_plan_fork"])
+@pytest.mark.parametrize(
+    "gate", ["awaiting_design_model", "awaiting_spec_plan_fork", "awaiting_triage_decision"]
+)
 def test_a_parked_run_given_a_message_reparks_without_spawning(
     gate: str, tmp_path: Path
 ) -> None:
-    h = _Harness(tmp_path)
+    h = _Harness(tmp_path, "feature" if gate == "awaiting_triage_decision" else "execute-plan")
     if gate == "awaiting_design_model":
         _to_design_model(h)
-    else:
+    elif gate == "awaiting_spec_plan_fork":
         _to_spec_plan_fork(h)
+    else:
+        _mismatch(h)
     spawns_before = len(h.store.spawns)
     h.store.add_command("message", "steering while parked")
     h.job()
@@ -767,6 +804,46 @@ def test_fc4_three_preflight_failures_open_the_spec_plan_fork(tmp_path: Path) ->
     assert h.run.phase == "awaiting_design_model"
 
 
+def test_a_passing_third_pair_resumes_at_design_model_not_fc4(tmp_path: Path) -> None:
+    h = _Harness(tmp_path)
+    h.provider.add("conductor", "triage", _triage("execute-plan"))
+    bad = _architect(plan=PLAN_UNMAPPED)
+    h.provider.add("architect", "architecture", bad, bad, _architect())
+    h.store.die_on_checkpoint = "design_model"
+    with pytest.raises(_JobDied):
+        h.job()
+    assert (h.run.status, h.run.phase) == ("running", "architecture")
+    assert h.store.checkpoints == [] and h.store.failed == []
+
+    h.store.jobs.append(LeasedJob(2, h.run.id, "worker-stub", START, 1))
+    h.job()
+    assert h.count("architect") == 3, "no fourth spawn on resume"
+    (cp,) = h.store.checkpoints
+    assert (cp.kind, h.run.phase) == ("design_model", "awaiting_design_model")
+    assert not cp.question.startswith("[F-C4]")
+    assert cp.artifact_version_id == h.planning_specs()[-1].id
+    assert h.store.failed == []
+
+
+def test_a_half_saved_third_pair_is_not_resumed_as_passing(tmp_path: Path) -> None:
+    """The job died between the third round's spec.md and plan.md saves: the newest spec with
+    the older plan would pass, but that pair was never produced together."""
+    h = _Harness(tmp_path)
+    h.provider.add("conductor", "triage", _triage("execute-plan"))
+    bad_spec = _architect(spec=SPEC_OK.split("## Design-model summary")[0])
+    h.provider.add("architect", "architecture", bad_spec, bad_spec, _architect())
+    h.store.die_on_plan_save = 3
+    with pytest.raises(_JobDied):
+        h.job()
+    assert [a.name for a in h.store.artifacts][-1] == "spec.md"
+
+    h.store.jobs.append(LeasedJob(2, h.run.id, "worker-stub", START, 1))
+    h.job()
+    assert h.count("architect") == 3
+    cp = h.open_checkpoint()
+    assert (cp.kind, h.run.phase) == ("genuine_fork", "awaiting_spec_plan_fork")
+
+
 def test_fc3_malformed_architect_replies_open_the_spec_plan_fork(tmp_path: Path) -> None:
     h = _Harness(tmp_path)
     cp = _to_spec_plan_fork(h)
@@ -816,6 +893,66 @@ def test_fc5_malformed_triage_replies_open_the_triage_fork(tmp_path: Path) -> No
     assert _keys(cp) == ["revise", "cancel"] and cp.signals == (7,)
     assert cp.question.startswith("[F-C5]")
     assert h.store.failed == [] and h.run.status == "awaiting_human"
+
+
+def test_fc5_revise_runs_triage_again(tmp_path: Path) -> None:
+    h = _Harness(tmp_path)
+    h.provider.add("conductor", "triage", "nope", "{}", MALFORMED)
+    h.job()
+    assert h.run.phase == "awaiting_triage_fork"
+    h.store.decide("revise")
+    h.provider.add("conductor", "triage", _triage("execute-plan"))
+    h.provider.add("architect", "architecture", _architect())
+    h.job()
+    conductors = h.provider.of("conductor")
+    assert len(conductors) == planning.CONDUCTOR_ATTEMPTS + 1
+    assert conductors[-1].phase == "triage"
+    assert h.store.scope == ["src/atlas/**"]
+    assert h.run.phase == "awaiting_design_model"
+
+
+def test_analysis_fork_revise_respawns_the_analizer(tmp_path: Path) -> None:
+    h = _Harness(tmp_path, "feature")
+    h.provider.add("conductor", "triage", _triage("feature"))
+    h.provider.add("analizer", "analysis", MALFORMED, MALFORMED, MALFORMED)
+    h.job()
+    assert h.run.phase == "awaiting_analysis_fork"
+    h.store.decide("revise")
+    h.provider.add("analizer", "analysis", _analizer())
+    h.provider.add("architect", "architecture", _architect())
+    h.job()
+    analizers = h.provider.of("analizer")
+    assert len(analizers) == 4
+    assert (analizers[-1].phase, analizers[-1].attempt_no) == ("analysis", 1)
+    assert h.count("conductor") == 1
+    assert h.run.phase == "awaiting_design_model"
+
+
+# --- lost lease (the job belongs to another worker now) -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("after_spawns", "phase"), [(1, "triage"), (2, "architecture")], ids=["triage", "architect"]
+)
+def test_a_lease_lost_during_a_spawn_writes_nothing(
+    after_spawns: int, phase: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path)
+    h.provider.add("conductor", "triage", _triage("execute-plan"))
+    h.provider.add("architect", "architecture", _architect())
+
+    def assert_active(self: object) -> None:
+        if len(h.provider.specs) >= after_spawns:
+            raise LeaseLostError("lease lost")
+
+    monkeypatch.setattr(runner._LeaseHeartbeat, "assert_active", assert_active)
+    h.job()
+    assert len(h.provider.specs) == after_spawns
+    assert h.run.phase == phase
+    assert h.store.artifacts == [] and h.store.checkpoints == []
+    if phase == "triage":
+        assert h.store.scope == []
+    assert h.store.failed == [] and h.store.completed == []
 
 
 # --- spawns that do not complete fail the run (AC-18, rule: retry ConductorOutputError only) ----
