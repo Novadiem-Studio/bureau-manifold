@@ -14,7 +14,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import pytest
 
@@ -735,14 +735,12 @@ def _seed_verdict(
     h: _ReviewHarness,
     decision: VerdictDecision,
     *findings: tuple[str, FindingSeverity],
-    mode: Literal["spec_plan", "prompts"] = "spec_plan",
-    bound_to: int | None = None,
 ) -> VerdictRecord:
-    """A verdict as a dead job left it, bound to the latest planning spec unless `bound_to`."""
+    """A spec_plan verdict as a dead job left it, bound to the latest planning spec."""
     return h.store.record_verdict(
         run_id=h.run.id,
         spawn_id=2,
-        review_mode=mode,
+        review_mode="spec_plan",
         decision=decision,
         findings=[
             FindingInput(
@@ -755,7 +753,7 @@ def _seed_verdict(
             )
             for code, severity in findings
         ],
-        artifact_version_id=h.planning_specs()[-1].id if bound_to is None else bound_to,
+        artifact_version_id=h.planning_specs()[-1].id,
     )
 
 
