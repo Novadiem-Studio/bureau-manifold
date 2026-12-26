@@ -116,7 +116,7 @@ All internal primary keys are `bigint GENERATED ALWAYS AS IDENTITY`. All timesta
 
 ### Milestone 3: Full Workflows (`feature`, `execute-plan`, `bureau-lite`, `bug-fix`, `code-review`)
 - **AC-8:** Immutable `spec`/`plan` versioning (`v1 -> v2` diff) + `design_model` and `grill` gates.
-- **AC-9:** `markdown-it-py` AST preflight checking `AC` coverage and `EXTERNAL-ACTION` gates.
+- **AC-9:** `markdown-it-py` AST preflight checking `AC` coverage and `EXTERNAL-ACTION` gates. An ungated external action is a match from the closed word and phrase list in `src/bureau/rules/ast_preflight.py` inside a unit that lacks the `[EXTERNAL-ACTION]` marker. Matching runs on rendered inline text (link text counts, link targets do not). A negation among the three words before a match, in the same sentence, clears it, and `;` ends a sentence. The escaped form `\[EXTERNAL-ACTION\]` counts as the marker. External steps phrased outside the list are left to the cold review.
 - **AC-10:** `risk_surfaces.py` S1-S5 commit scanner + `bureau-lite` coverage enforcement.
 - **AC-11:** Hard `allow_third_party_review` gate in code + `< 10%` Conductor token share.
 
