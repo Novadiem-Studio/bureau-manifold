@@ -34,6 +34,7 @@ from bureau.models import (
     Run,
     SpawnRecord,
     SpawnStatus,
+    TierName,
     TokenUsage,
     WorkflowId,
 )
@@ -189,7 +190,7 @@ class _StubStore:
     def update_run_state(self, run_id: int, **kw: Any) -> Run:
         self.updates.append(kw)
         if kw.get("phase") is not None:
-            assert PHASE_KEY.match(kw["phase"]), kw["phase"]
+            assert PHASE_KEY.fullmatch(kw["phase"]), kw["phase"]
         changes = {
             k: v
             for k, v in kw.items()
@@ -212,7 +213,7 @@ class _StubStore:
         ]
 
     def get_routing_snapshot(self) -> RoutingPolicySnapshot:
-        def role(key: str, tier: Any) -> RolePolicyConfig:
+        def role(key: str, tier: TierName) -> RolePolicyConfig:
             return RolePolicyConfig(
                 role_key=key, default_tier=tier, fresh_context_required=True, floor_tier=tier
             )
@@ -234,7 +235,7 @@ class _StubStore:
     # --- spawns ----------------------------------------------------------------------------------
 
     def start_spawn(self, **kw: Any) -> SpawnRecord:
-        assert kw["phase"] is not None and PHASE_KEY.match(kw["phase"]), kw["phase"]
+        assert kw["phase"] is not None and PHASE_KEY.fullmatch(kw["phase"]), kw["phase"]
         rec = SpawnRecord(
             id=len(self.spawns) + 1,
             run_id=kw["run_id"],
@@ -501,7 +502,7 @@ def test_every_planning_phase_matches_the_spawn_phase_check() -> None:
     constants = {v for k, v in vars(planning).items() if k.startswith("PHASE_")}
     assert constants, "the PHASE_* constants moved"
     for phase in constants | set(PLANNING_PHASES):
-        assert isinstance(phase, str) and PHASE_KEY.match(phase), phase
+        assert isinstance(phase, str) and PHASE_KEY.fullmatch(phase), phase
 
 
 def test_fixtures_pass_and_fail_preflight_as_intended() -> None:
