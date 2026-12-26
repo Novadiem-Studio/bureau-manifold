@@ -170,6 +170,29 @@ class GitWorktreeManager:
             head_sha=head_sha,
         )
 
+    def create_readonly_checkout(
+        self,
+        *,
+        github_repo: str,
+        base_branch: str,
+        run_slug: str,
+    ) -> tuple[Path, str]:
+        """Check out `base_branch` detached for planning producers: no branch, commit or push.
+
+        `remove_worktree` cleans it up like any other worktree.
+        """
+        mirror_path = self.ensure_mirror(github_repo)
+        worktree_path = self._worktrees_root / run_slug
+        if worktree_path.exists():
+            shutil.rmtree(worktree_path)
+            _git(["worktree", "prune"], cwd=mirror_path)
+
+        base_sha = _git(
+            ["rev-parse", f"refs/remotes/origin/{base_branch}"], cwd=mirror_path
+        ).strip()
+        _git(["worktree", "add", "--detach", str(worktree_path), base_sha], cwd=mirror_path)
+        return worktree_path, base_sha
+
     def read_head_sha(self, worktree_path: Path) -> str:
         return _git(["rev-parse", "HEAD"], cwd=worktree_path).strip()
 
