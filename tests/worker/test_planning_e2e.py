@@ -97,8 +97,7 @@ class _ScriptedPlanningProvider:
     Keys: producers by role; the Conductor by its prompt header (`triage` / `adjudicate`); the
     reviewer by which primary is staged in its packet. Dispatch never reads `spec.phase`, so a
     wrong phase fails an assertion, not the dispatch. The shared unit-test reviewer replies do
-    read `spec.phase` to pick the primary, so a wrong reviewer phase also fails the verdict's
-    manifest check. An unscripted spawn raises.
+    read `spec.phase` to pick which staged file is the primary. An unscripted spawn raises.
     """
 
     def __init__(self, store: PostgresStore) -> None:
