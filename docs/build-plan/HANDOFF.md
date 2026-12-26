@@ -50,3 +50,21 @@ Cross-run baton for The Envoy. At adopt, read **only the last `##` section**.
 - **Left for the operator:** whether to delete the throwaway private repository (kept). CI still runs on the self-hosted CI box although the repo is public; that is the operator's call. The repo has no `.coderabbit.yaml`.
 - **Fable advisor trial:** configured through `2d`; review it at this close-out (the operator's call).
 - **Active / next run:** **`3a`** (`runs/3a-planning-workflows-ast.md` -> `docs/plans/todo/05-planning-workflows-and-ast-preflight.md`). Not launched; the next Envoy adopts and launches it.
+
+## Run `3a` Adoption
+- **Adopted by:** Envoy session (bureau install), 2026-12-26 01:35 MST, after PR `#50` (in-memory CI Postgres) merged at `390a945`. Usage at adopt (the account the run spends): weekly 28%, no 5-hour window open, under the 50% band, full speed.
+- **Watch set:** product run `3a` only. Eval gate `E1` stays parked.
+- **Carried into the `3a` Delegate brief:** return to the Envoy at every checkpoint; write-and-stop gates, never pickers; public-repo cleanroom; lessons from 2a to 2d (create each spawn's context dir before the spawn, write `delegate-state.json` right after spawning the Conductor, integration results under `RUN_DIR/checkpoints/NN-gate-sources/`, post-merge gates use CI via `ci_covers_full_suite`); report-gap issues #31 to #39 and #45 come in only where the run card's scope touches them; terminal gate is PR ready + final gate green + final cold review, no merge (the Envoy merges).
+
+## Run `3a` Close-out & Next Baton (`2c`)
+- **Completed:** Run `3a` (Markdown AST preflight, stateless schema-validated Conductor with `triage` / `adjudicate` / `converse`, migration `0005` `spawns.phase`, and the `feature` + `execute-plan` planning workflows with immutable `v1 -> v2` versions) merged on `main` (`414631e`, PR `#52`, Issue `#51` closed) at 2026-12-26 10:16 MST. CI `verify` green on head `ccdd5a0` (1293 passed against Postgres 17).
+- **Gate record:** Delegate cold reviews PROCEED at checkpoints 01 to 06, no revise rounds. Challenger blockers were caught and fixed at 01 and 02 only; every build review came back with warnings and no blockers. The Envoy's fresh second-pass Challenger (opus) PROCEED with 0 blockers and 5 warnings; `terminal-pairing.sh` paired it with the green final gate (exit 0). Before merge the Envoy corrected the PR body's Risks section: `run_create` already accepts `feature` and `execute-plan`, so the planning paths are live after merge.
+- **Usage:** weekly 28% at launch, 37% at checkpoint 05. No 5-hour window opened; no pauses.
+- **Follow-ups filed:** #53 (preflight skips text above the first heading), #54 (`shift_workflow` phase guard), #55 (negation window double negatives), #56 (complete the AC-9 note), #57 (operator: which plan builds the prompts a planning run approves, OQ-1), #58 (prove `claude_cli` schema output against the live CLI), #59 (carried hardening items). #33 closed. #35 left out with a comment recommending `3b`.
+- **Lessons for the framework:**
+  - After the Conductor's first hand-back, its CONDUCTOR-RETURNs reached the Envoy (or the Delegate by message), not the Delegate's tool result. The Envoy forwarded them. Brief the Delegate that this happens.
+  - In `ci` gate mode, `integration-gate.sh` runs no local regression runner and `gate-output/` sits outside the reviewer's artifact manifest, so Delegate-run local evidence read as Conductor claims. Workaround from checkpoint 05 on: stage the Delegate's logs as named reviewer artifacts.
+  - `state.json#scope.allowed_paths` was empty through P1, so the scope check passed vacuously. The Conductor now writes cumulative allowed paths per phase, and `RUN_DIR/regression/run.sh` runs the captured fixtures.
+  - `delegate-state.json` was written late again (same as `2d`), and the first reviewer spawn at 01 was refused for a missing context dir.
+- **Left for the operator:** OQ-1 (#57) and the #35 owner. The Fable advisor trial (`advisorModel: fable` in the local settings) is still on; review it now. The throwaway private repository from `2d` and CI on the self-hosted box are unchanged.
+- **Active / next run:** **`2c`** (`runs/2c-web-console-and-voice.md` -> `docs/plans/todo/04-web-console-and-voice-intake.md`). Not launched; the next Envoy adopts and launches it on the operator's go.

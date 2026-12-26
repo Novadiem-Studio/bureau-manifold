@@ -5,12 +5,7 @@ When this file grows past ~120 lines, rotate older ticks into `HANDOFF.md`.
 
 ## Active Run
 
-**`3a`** next, unblocked (not yet launched). Run card `runs/3a-planning-workflows-ast.md`, plan `docs/plans/todo/05-planning-workflows-and-ast-preflight.md`.
-
-- Session: none adopted yet; the next Envoy adopts and launches `3a`.
-- RUN_DIR: _(created at `3a` launch under `.bureau/runs/`)_
-- Branch / issue / PR: _(none open for `3a`)_
-- Last verified: Run `2d` merged via PR `#30` (`ae3be48`), CI `verify` green on `eab8dd4` (812 passed); first live `build-review-cold` job passed 7 of 7 checks.
+None. `3a` merged 2026-12-26 10:16 MST (`414631e`, PR #52). Next in sequence: **`2c`** (`runs/2c-web-console-and-voice.md`), not launched; waits for the operator's go and a fresh Envoy.
 
 ## Parallel Eval
 
@@ -18,9 +13,21 @@ None. Held-out replay trials wait until `4a` (`ops/replay.py`) lands and the ope
 
 ## Latest Tick
 
-2026-12-16 09:22 MST: `2d` merged (`ae3be48`) after the Envoy's second-pass cold Challenger PROCEED, paired with the green final gate on `eab8dd4`. G1 ran once on the operator's go and passed. Usage weekly 49%, 5-hour 27%. Follow-ups #31 to #47 filed.
+2026-12-26 10:16 MST: `3a` merged (`414631e`) after the Envoy's second-pass cold Challenger PROCEED (0 blockers, 5 warnings), paired with the green final gate on `ccdd5a0`. PR body Risks corrected before merge. Follow-ups #53 to #59 filed, #33 closed. Loopback test container torn down. Usage weekly 37%.
+2026-12-26 10:15 MST: terminal checkpoint 06 verified by the Envoy: PR #52 ready on `ccdd5a0`, CI green (run 51978165993, 1293 passed), final gate in CI mode with final_gate true, cold review 06-1 proceed (hash match with `git diff 390a945..ccdd5a0`), terminal-pairing paired, main untouched, cleanroom grep clean. Envoy second-pass Challenger started on `ccdd5a0`.
+2026-12-26 09:55 MST: checkpoint 05 (P3 integration) PROCEED, gate green in CI mode on `dfc4038` (1293 passed, 0 skipped; 1180 + 113 skipped without DB), scope clean (38 allowed paths), regression PASS 01-08, Delegate evidence staged as named reviewer artifacts, cold review 05-1 verified (hash match). AC-8 proven on Postgres; AC-9 proven at worker level. Usage weekly 37%.
+2026-12-26 05:35 MST: checkpoint 04 (P2 integration) PROCEED, gate green in CI mode on `925f3e0` (1054 passed, 0 skipped), scope check live (23 allowed paths, 0 violations), regression runner PASS 01-03 run locally by the Delegate, cold review 04-1 verified (hash match, covered fix commits 174db01 and 925f3e0). Usage weekly 34%.
+2026-12-26 04:05 MST: checkpoint 03 (P1 integration) PROCEED, gate green in CI mode on `9e4284f` (956 passed, 0 skipped), cold review 03-1 verified (hash match). Issue #51, draft PR #52. Usage weekly 33%.
+
+2026-12-26 03:20 MST: checkpoint 02 (build gate) PROCEED, cold review 02-1 verified by the Envoy (hash match, 9-file prompt-folder diff). Challenger r2 had 2 blockers, fixed in rework. Usage weekly 32%. Build tail opening (issue, draft PR, prompt 01).
+
+2026-12-26 02:30 MST: checkpoint 01 (design-model) PROCEED, cold review 01-2 verified by the Envoy (hash match). Challenger r1 had 2 blockers, fixed in rework. FR-11 drift reconciled with no fork. Usage weekly 32%. Operator pinged with OQ-1 (no plan owns the build stage) and the #35 owner question.
+
+2026-12-26 01:35 MST: Envoy adopted, `3a` launched. Usage weekly 28%, no 5-hour window open.
 
 ### Earlier
+
+2026-12-16 09:22 MST: `2d` merged (`ae3be48`) after the Envoy's second-pass cold Challenger PROCEED, paired with the green final gate on `eab8dd4`. G1 ran once on the operator's go and passed. Usage weekly 49%, 5-hour 27%. Follow-ups #31 to #47 filed.
 
 2026-12-15 21:12 MST: parked at G1. Checkpoints 02 to 04 PROCEED; phases 1 and 2 built, CI `verify` green on `7770ca0` (812 passed). 5-hour usage 92%, weekly 45%, so the live job waits for the 5-hour reset (22:50 MST) as well as the operator's go.
 
@@ -34,5 +41,4 @@ None. Held-out replay trials wait until `4a` (`ops/replay.py`) lands and the ope
 
 ## Outstanding
 
-- Next Envoy: adopt via `scripts/run-series-resolve.sh`, check weekly/session quota `< 80%`, launch Run `3a`.
-- Open follow-ups: #7, #10, #11 (from `2a`); #9 and #20 to #26 (from `2b`); #31 to #47 (from `2d`). #9, #20, #21, #24, #25, #44 and #47 belong with plan 08 (`4b`); #40 and #46 with `3b`; the report gaps #31 to #39 and #45 with `3a`, `3b` or `4a` as each issue says.
+- Open follow-ups: #7, #10, #11 (from `2a`); #9 and #20 to #26 (from `2b`); #31 to #47 (from `2d`). #9, #20, #21, #24, #25, #44 and #47 belong with plan 08 (`4b`); #40 and #46 with `3b`; the report gaps #31, #32 and #34 to #39 and #45 with `3b` or `4a` as each issue says (#33 closed by `3a`). From `3a`: #53 to #56, #58 and #59 (mostly `3b`); #57 is an operator decision.
