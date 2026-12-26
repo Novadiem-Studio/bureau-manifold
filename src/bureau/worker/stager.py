@@ -30,7 +30,7 @@ from typing import Literal
 from bureau.exceptions import PacketIntegrityError
 from bureau.models import FindingInput, VerdictDecision
 from bureau.providers.base import CompletedSpawn, GuaranteedSpawnRunner, SpawnSpec
-from bureau.rules.planning_review import build_planning_review_prompt
+from bureau.rules.planning_review import build_planning_review_prompt, planning_packet_mismatch
 from bureau.rules.verdict import COLD_VERDICT_JSON_SCHEMA, parse_and_verify_cold_verdict
 
 FORBIDDEN_PACKET_NAMES = frozenset(
@@ -312,6 +312,9 @@ def run_cold_artifact_review(
     # shortcut: the verdict's `diff_sha` binds the primary artifact only; the other inputs are
     # identified by their SHA-256 in `artifacts.sha256`. Add per-artifact verdict binding if a
     # review ever needs to attest a non-primary file on its own.
+    mismatch = planning_packet_mismatch(review_mode, inputs.keys(), primary_name)
+    if mismatch is not None:
+        raise PacketIntegrityError(mismatch)
     packet = stage_cold_packet(inputs, stage_root=stage_root, primary_name=primary_name)
     try:
         prompt = build_planning_review_prompt(

@@ -483,3 +483,56 @@ def test_run_cold_artifact_review_signature_is_the_shared_contract() -> None:
     )
     params = inspect.signature(run_cold_artifact_review).parameters
     assert not any("ExternalContext" in str(p.annotation) for p in params.values())
+
+
+_MODE_FILES: dict[str, dict[str, str]] = {"spec_plan": SPEC_PLAN_FILES, "prompts": PROMPTS_FILES}
+_MODE_PRIMARY = {"spec_plan": "spec.md", "prompts": "prompts.md"}
+
+
+@pytest.mark.parametrize(
+    ("review_mode", "case", "match"),
+    [
+        ("spec_plan", "wrong_primary", r"spec_plan review requires primary spec\.md"),
+        ("spec_plan", "extra_file", r"spec_plan review packet does not accept rationale\.md"),
+        ("spec_plan", "missing_file", r"spec_plan review packet requires task\.md"),
+        ("prompts", "wrong_primary", r"prompts review requires primary prompts\.md"),
+        ("prompts", "extra_file", r"prompts review packet does not accept rationale\.md"),
+        ("prompts", "missing_file", r"prompts review packet requires plan\.md"),
+    ],
+)
+def test_packet_must_match_the_review_mode_before_staging_or_spawning(
+    tmp_path: Path,
+    review_mode: Literal["spec_plan", "prompts"],
+    case: str,
+    match: str,
+) -> None:
+    files = dict(_MODE_FILES[review_mode])
+    primary = _MODE_PRIMARY[review_mode]
+    if case == "wrong_primary":
+        primary = "plan.md"
+    elif case == "extra_file":
+        files["rationale.md"] = "# Why\n"
+    else:
+        del files["task.md" if review_mode == "spec_plan" else "plan.md"]
+    inputs = _write_inputs(tmp_path / "src", files)
+    stage_root = _stage_root(tmp_path)
+    # The stub would approve this packet, so only the mode check can refuse it.
+    provider = _ReadingProvider(_approve(primary))
+    store = _MemoryStore()
+
+    with pytest.raises(PacketIntegrityError, match=match):
+        run_cold_artifact_review(
+            run_id=7,
+            review_mode=review_mode,
+            inputs=inputs,
+            primary_name=primary,
+            phase="spec_plan_review",
+            spawn_runner=GuaranteedSpawnRunner(store, provider),
+            host="claude",
+            configured_model="opus",
+            actual_model="opus",
+            stage_root=stage_root,
+        )
+    assert provider.specs == []
+    assert store.spawns == {}
+    assert list(stage_root.iterdir()) == []

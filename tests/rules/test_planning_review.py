@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
 from bureau.rules.planning_review import (
+    PACKET_INPUTS,
+    PRIMARY_ARTIFACTS,
     PROMPTS_CHECKS,
     ROOT_DOMAINS,
     SEVERITY_RULE,
     SPEC_PLAN_CHECKS,
     build_planning_review_prompt,
+    planning_packet_mismatch,
 )
 from bureau.worker.stager import build_cold_review_prompt, cleanup_staged_packet, stage_cold_packet
 
@@ -139,3 +143,59 @@ def test_unknown_mode_and_missing_primary_fail_closed() -> None:
         build_planning_review_prompt("diff", ["diff.patch"], "diff.patch")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="primary artifact"):
         build_planning_review_prompt("spec_plan", ["plan.md"], "spec.md")
+
+
+def test_packet_table_is_the_ac12_file_sets() -> None:
+    assert PRIMARY_ARTIFACTS == {"spec_plan": "spec.md", "prompts": "prompts.md"}
+    expected_inputs = {
+        "spec_plan": frozenset({"spec.md", "plan.md", "task.md"}),
+        "prompts": frozenset({"prompts.md", "spec.md", "plan.md"}),
+    }
+    assert dict(PACKET_INPUTS) == expected_inputs
+
+
+@pytest.mark.parametrize(
+    ("mode", "names", "primary", "expected"),
+    [
+        ("spec_plan", SPEC_PLAN_TARGETS, "spec.md", None),
+        ("prompts", PROMPTS_TARGETS, "prompts.md", None),
+        ("spec_plan", SPEC_PLAN_TARGETS, "plan.md", "spec_plan review requires primary spec.md"),
+        ("prompts", PROMPTS_TARGETS, "spec.md", "prompts review requires primary prompts.md"),
+        (
+            "spec_plan",
+            ["spec.md", "plan.md"],
+            "spec.md",
+            "spec_plan review packet requires task.md",
+        ),
+        (
+            "prompts",
+            ["prompts.md", "spec.md"],
+            "prompts.md",
+            "prompts review packet requires plan.md",
+        ),
+        (
+            "spec_plan",
+            [*SPEC_PLAN_TARGETS, "rationale.md"],
+            "spec.md",
+            "spec_plan review packet does not accept rationale.md",
+        ),
+        (
+            "prompts",
+            [*PROMPTS_TARGETS, "task.md"],
+            "prompts.md",
+            "prompts review packet does not accept task.md",
+        ),
+    ],
+)
+def test_planning_packet_mismatch(
+    mode: Literal["spec_plan", "prompts"], names: list[str], primary: str, expected: str | None
+) -> None:
+    assert planning_packet_mismatch(mode, names, primary) == expected
+
+
+def test_planning_packet_mismatch_refuses_an_unknown_mode() -> None:
+    # Deliberately outside the Literal, to prove the runtime guard.
+    assert (
+        planning_packet_mismatch("diff", ["diff.patch"], "diff.patch")  # type: ignore[arg-type]
+        == "unknown planning review mode"
+    )

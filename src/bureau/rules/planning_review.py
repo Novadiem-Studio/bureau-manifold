@@ -43,6 +43,39 @@ ROOT_DOMAINS: dict[PlanningReviewMode, tuple[str, ...]] = {
     "prompts": ("prompts", "architecture"),
 }
 
+PRIMARY_ARTIFACTS: dict[PlanningReviewMode, str] = {
+    "spec_plan": "spec.md",
+    "prompts": "prompts.md",
+}
+
+# Caller inputs only: the stager writes `artifacts.sha256` itself and refuses it as an input,
+# so each AC-12 packet is exactly these files plus that manifest.
+PACKET_INPUTS: dict[PlanningReviewMode, frozenset[str]] = {
+    "spec_plan": frozenset({"spec.md", "plan.md", "task.md"}),
+    "prompts": frozenset({"prompts.md", "spec.md", "plan.md"}),
+}
+
+
+def planning_packet_mismatch(
+    review_mode: PlanningReviewMode, input_names: Iterable[str], primary_name: str
+) -> str | None:
+    """Return why the inputs and primary do not match `review_mode`'s packet, or None."""
+    expected_primary = PRIMARY_ARTIFACTS.get(review_mode)
+    expected_inputs = PACKET_INPUTS.get(review_mode)
+    if expected_primary is None or expected_inputs is None:
+        return "unknown planning review mode"
+    if primary_name != expected_primary:
+        return f"{review_mode} review requires primary {expected_primary}"
+    names = set(input_names)
+    missing = sorted(expected_inputs - names)
+    if missing:
+        return f"{review_mode} review packet requires {', '.join(missing)}"
+    extra = sorted(names - expected_inputs)
+    if extra:
+        return f"{review_mode} review packet does not accept {', '.join(extra)}"
+    return None
+
+
 _MODE_TITLES: dict[PlanningReviewMode, str] = {
     "spec_plan": "a clean-room cold review of a spec and plan",
     "prompts": "a clean-room cold review of build prompts",
