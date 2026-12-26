@@ -30,6 +30,7 @@ from typing import Literal
 from bureau.exceptions import PacketIntegrityError
 from bureau.models import FindingInput, VerdictDecision
 from bureau.providers.base import CompletedSpawn, GuaranteedSpawnRunner, SpawnSpec
+from bureau.rules.planning_review import build_planning_review_prompt, planning_packet_mismatch
 from bureau.rules.verdict import COLD_VERDICT_JSON_SCHEMA, parse_and_verify_cold_verdict
 
 FORBIDDEN_PACKET_NAMES = frozenset(
@@ -132,10 +133,11 @@ def stage_cold_packet(
     inputs: Mapping[str, Path],
     *,
     stage_root: Path | None = None,
+    primary_name: str = "diff.patch",
 ) -> StagedPacket:
     """Materialize declared review inputs + `artifacts.sha256` into an isolated temp packet."""
-    if "diff.patch" not in inputs:
-        raise PacketIntegrityError("cold diff packet requires diff.patch")
+    if primary_name not in inputs:
+        raise PacketIntegrityError(f"cold diff packet requires {primary_name}")
 
     resolved_root = (stage_root or Path(tempfile.gettempdir())).resolve()
     assert_outside_git_trees(resolved_root)
@@ -175,7 +177,7 @@ def stage_cold_packet(
     return StagedPacket(
         packet_dir=packet_dir,
         manifest=manifest,
-        diff_sha=manifest["diff.patch"],
+        diff_sha=manifest[primary_name],
         manifest_sha=manifest_sha,
     )
 
@@ -247,6 +249,7 @@ def run_cold_diff_review(
     attempt_no: int = 1,
     override_reason: str | None = None,
     stage_root: Path | None = None,
+    phase: str | None = None,
 ) -> ColdReviewOutcome:
     """Stage clean-room packet, run isolated read-only Challenger, and verify packet + verdict."""
     packet = stage_cold_packet(inputs, stage_root=stage_root)
@@ -266,6 +269,72 @@ def run_cold_diff_review(
                 isolated=True,
                 read_only=True,
                 json_schema=COLD_VERDICT_JSON_SCHEMA,
+                phase=phase,
+            )
+        )
+        verify_staged_packet_unchanged(packet)
+        if completed.record.status != "complete":
+            raise PacketIntegrityError(
+                f"cold reviewer spawn ended with status {completed.record.status}"
+            )
+        decision, findings = parse_and_verify_cold_verdict(
+            completed.output_text,
+            expected_manifest=packet.manifest,
+            expected_diff_sha=packet.diff_sha,
+        )
+        return ColdReviewOutcome(
+            spawn=completed,
+            decision=decision,
+            findings=findings,
+            diff_sha=packet.diff_sha,
+            manifest=packet.manifest,
+        )
+    finally:
+        cleanup_staged_packet(packet.packet_dir)
+
+
+def run_cold_artifact_review(
+    *,
+    run_id: int,
+    review_mode: Literal["spec_plan", "prompts"],
+    inputs: Mapping[str, Path],
+    primary_name: str,
+    phase: str,
+    spawn_runner: GuaranteedSpawnRunner,
+    host: Literal["claude", "openai", "openrouter"],
+    configured_model: str,
+    actual_model: str,
+    attempt_no: int = 1,
+    override_reason: str | None = None,
+    stage_root: Path | None = None,
+) -> ColdReviewOutcome:
+    """Cold-review planning artifacts (spec/plan or prompts) through the clean-room packet."""
+    # shortcut: the verdict's `diff_sha` binds the primary artifact only; the other inputs are
+    # identified by their SHA-256 in `artifacts.sha256`. Add per-artifact verdict binding if a
+    # review ever needs to attest a non-primary file on its own.
+    mismatch = planning_packet_mismatch(review_mode, inputs.keys(), primary_name)
+    if mismatch is not None:
+        raise PacketIntegrityError(mismatch)
+    packet = stage_cold_packet(inputs, stage_root=stage_root, primary_name=primary_name)
+    try:
+        prompt = build_planning_review_prompt(
+            review_mode, packet.manifest.keys(), primary_name
+        )
+        completed = spawn_runner.execute(
+            SpawnSpec(
+                run_id=run_id,
+                role="cold_reviewer",
+                host=host,
+                configured_model=configured_model,
+                actual_model=actual_model,
+                attempt_no=attempt_no,
+                override_reason=override_reason,
+                prompt=prompt,
+                cwd=packet.packet_dir,
+                isolated=True,
+                read_only=True,
+                json_schema=COLD_VERDICT_JSON_SCHEMA,
+                phase=phase,
             )
         )
         verify_staged_packet_unchanged(packet)

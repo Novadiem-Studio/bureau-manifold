@@ -37,7 +37,7 @@
 
 - **In Scope (2.0 *Manifold*):**
   - Six engineering workflows: `build-review-cold`, `bug-fix`, `code-review`, `bureau-lite`, `execute-plan`, and `feature`, plus multi-run `campaigns`.
-  - Monorepo layout: Python 3.12 backend managed by `uv` (`anyio==4.16.0`, `psycopg[binary]==3.3.6`, `psycopg_pool==3.3.3`, `fastapi==0.165.0`, `uvicorn==0.54.0`, `pydantic==2.14.1`, `pyjwt==2.15.1`, `mcp==2.3.0`, `cryptography==50.0.2`, `pytest==9.1.1`, `ruff==0.17.6`, `mypy==2.4.1`, `httpx2==2.16.2`) + Next.js `16.4.6` `web/` console (`React 19.3.0`, `Tailwind CSS 4.3.3`, `pnpm 9.15.9`).
+  - Monorepo layout: Python 3.12 backend managed by `uv` (`anyio==4.16.0`, `psycopg[binary]==3.3.6`, `psycopg_pool==3.3.3`, `fastapi==0.165.0`, `uvicorn==0.54.0`, `pydantic==2.14.1`, `pyjwt==2.15.1`, `mcp==2.3.0`, `markdown-it-py==4.4.0`, `cryptography==50.0.2`, `pytest==9.1.1`, `ruff==0.17.6`, `mypy==2.4.1`, `httpx2==2.16.2`) + Next.js `16.4.6` `web/` console (`React 19.3.0`, `Tailwind CSS 4.3.3`, `pnpm 9.15.9`).
   - Deterministic context assembly (tag-matched conventions/skills + Tree-Sitter symbol maps).
 - **Out of Scope (2.0):**
   - Vector/embedding RAG pipelines (optional read-only memory adapter deferred to 2.1; **permanently forbidden** inside Cold Reviews).
@@ -92,7 +92,7 @@ All internal primary keys are `bigint GENERATED ALWAYS AS IDENTITY`. All timesta
 4. **`runs`**: `id`, `slug (unique)`, `project_id`, `campaign_id`, `workflow`, `status`, `phase`, `runtime`, `full_tilt (bool)`, `worktree_path`, `branch`, `base_sha`, `head_sha`, `issue_number`, `pr_number`, `created_at`, `updated_at`, `closed_at` + **`run_scope_paths`** `(run_id, path_glob)` + **`run_decisions`** `(id, run_id, decision_key, decision_value, created_at)`.
 5. **`commands`**: `id`, `run_id`, `source ('web'|'mcp'|'webhook'|'system')`, `kind ('dispatch'|'message'|'checkpoint_decide'|'set_full_tilt'|'shift_workflow'|'pause'|'resume'|'cancel'|'interview_turn')`, `actor`, `body_text`, `raw_payload (jsonb nullable)`, `processed_at`, `created_at`. `'interview_turn'` (spec intake Q&A provenance) is added by `migrations/0002_interview_turn_command.sql`.
 6. **`worker_jobs`**: `id`, `run_id`, `status ('pending'|'leased'|'done'|'failed')`, `leased_by`, `lease_expires_at`, `attempts`, `last_error`, `created_at` (partial unique index on `(run_id)` where `status IN ('pending', 'leased')`).
-7. **`spawns`**: `id`, `run_id`, `role`, `host`, `configured_model`, `actual_model`, `override_reason`, `attempt_no`, `is_rework (bool)`, `status ('started'|'complete'|'failed'|'timed_out'|'terminated')`, `turns`, `input_tokens`, `cache_create_tokens`, `cache_read_tokens`, `output_tokens`, `advisor_tokens`, `started_at`, `ended_at`.
+7. **`spawns`**: `id`, `run_id`, `role`, `host`, `configured_model`, `actual_model`, `override_reason`, `attempt_no`, `is_rework (bool)`, `status ('started'|'complete'|'failed'|'timed_out'|'terminated')`, `turns`, `input_tokens`, `cache_create_tokens`, `cache_read_tokens`, `output_tokens`, `advisor_tokens`, `started_at`, `ended_at`, `phase` (nullable worker phase key such as `'coding'` or `'cold_review'`; added by `migrations/0005_spawn_phase.sql`).
 8. **`artifact_versions`**: `id`, `run_id`, `kind`, `name`, `version_no`, `sha256 (char(64))`, `content_text`, `git_base_sha`, `git_head_sha`, `created_by_spawn_id`, `created_at`, `UNIQUE(run_id, kind, name, version_no)`.
 9. **`checkpoints`**: `id`, `run_id`, `seq_no`, `kind`, `status ('open'|'resolved'|'superseded')`, `artifact_version_id`, `question`, `decision_text`, `decided_source`, `raised_at`, `resolved_at` + **`checkpoint_options`** `(id, checkpoint_id, ordinal, option_key, label)` + **`checkpoint_signals`** `(checkpoint_id, signal_code)`.
 10. **`gate_runs`**: `id`, `run_id`, `checkpoint_id`, `mode ('local'|'ci')`, `head_sha (char(40))`, `gate_name`, `exit_code`, `duration_ms`, `log_text`, `outcome_tag`, `created_at` + **`gate_run_surfaces`** `(gate_run_id, surface_code)`.
@@ -116,7 +116,7 @@ All internal primary keys are `bigint GENERATED ALWAYS AS IDENTITY`. All timesta
 
 ### Milestone 3: Full Workflows (`feature`, `execute-plan`, `bureau-lite`, `bug-fix`, `code-review`)
 - **AC-8:** Immutable `spec`/`plan` versioning (`v1 -> v2` diff) + `design_model` and `grill` gates.
-- **AC-9:** `markdown-it-py` AST preflight checking `AC` coverage and `EXTERNAL-ACTION` gates.
+- **AC-9:** `markdown-it-py` AST preflight checking `AC` coverage and `EXTERNAL-ACTION` gates. An ungated external action is a match from the closed word and phrase list in `src/bureau/rules/ast_preflight.py` inside a unit that lacks the `[EXTERNAL-ACTION]` marker. Matching runs on rendered inline text (link text counts, link targets do not). A negation among the three words before a match, in the same sentence, clears it, and `;` ends a sentence. The escaped form `\[EXTERNAL-ACTION\]` counts as the marker. External steps phrased outside the list are left to the cold review.
 - **AC-10:** `risk_surfaces.py` S1-S5 commit scanner + `bureau-lite` coverage enforcement.
 - **AC-11:** Hard `allow_third_party_review` gate in code + `< 10%` Conductor token share.
 

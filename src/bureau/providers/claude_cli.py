@@ -7,6 +7,8 @@ Enforces:
   `--setting-sources ""`, `--strict-mcp-config`, `--no-session-persistence`, and `--tools Read`.
 - Headless coder hygiene (`not spec.isolated and not spec.read_only`): passes
   `--permission-mode acceptEdits` and `--allowedTools Read Edit Write Glob Grep Bash`.
+- Warm read-only producer hygiene (`spec.read_only and not spec.isolated`): `--setting-sources ""`,
+  `--strict-mcp-config` and `--tools Read Glob Grep`, with no write, edit or shell tool.
 - Process-group cleanup: launches child in `start_new_session=True` and kills the process group
   (`os.killpg`) on timeout or signal interruption so orphaned subprocesses never leak.
 - Model credentials from a `CredentialProvider` (default: the `0600`, `O_NOFOLLOW` token file in
@@ -101,7 +103,16 @@ def build_claude_argv(claude_bin: str, spec: SpawnSpec) -> list[str]:
                 str(spec.cwd),
             ]
         )
-    if spec.read_only or spec.isolated:
+    if spec.read_only and not spec.isolated:
+        # Warm read-only planning producer: cwd is the detached checkout, so no `--add-dir`.
+        # Residual exposure: context the CLI loads outside these flags (such as a checkout
+        # `CLAUDE.md`) can still reach the producer, which holds no write, edit or shell tool.
+        # CLI auto-memory also stays on here: `build_claude_env` sets
+        # `CLAUDE_CODE_DISABLE_AUTO_MEMORY` only for isolated spawns.
+        argv.extend(
+            ["--setting-sources", "", "--strict-mcp-config", "--tools", "Read", "Glob", "Grep"]
+        )
+    elif spec.read_only or spec.isolated:
         argv.extend(["--tools", "Read"])
     else:
         argv.extend(

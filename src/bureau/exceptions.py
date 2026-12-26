@@ -49,6 +49,18 @@ class GatePairingError(BureauError):
     code = "gate_pairing"
 
 
+class ConductorOutputError(BureauError):
+    """A Conductor reply failed its mode's schema or semantic rules (bounded rework)."""
+
+    code = "conductor_output"
+
+
+class ProducerOutputError(BureauError):
+    """A planning producer reply failed its schema (bounded rework)."""
+
+    code = "producer_output"
+
+
 class StorageUnavailableError(BureauError):
     code = "storage_unavailable"
 

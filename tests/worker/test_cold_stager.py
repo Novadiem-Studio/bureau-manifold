@@ -54,6 +54,7 @@ class _InMemorySpawnStore:
         attempt_no: int,
         override_reason: str | None = None,
         is_rework: bool = False,
+        phase: str | None = None,
     ) -> SpawnRecord:
         sid = self._next_id
         self._next_id += 1

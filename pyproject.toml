@@ -12,6 +12,7 @@ dependencies = [
     "cryptography==50.0.2",
     "fastapi==0.165.0",
     "httpx2==2.16.2",
+    "markdown-it-py==4.4.0",
     "mcp==2.3.0",
     "psycopg[binary]==3.3.6",
     "psycopg_pool==3.3.3",

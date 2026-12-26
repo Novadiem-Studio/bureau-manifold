@@ -225,6 +225,7 @@ class SpawnRecord:
     advisor_tokens: int | None
     started_at: datetime
     ended_at: datetime | None
+    phase: str | None = None
 
 
 @dataclass(frozen=True)
