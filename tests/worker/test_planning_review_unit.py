@@ -674,16 +674,39 @@ def test_a_failed_adjudicate_spawn_fails_the_run_without_retry(tmp_path: Path) -
 def test_the_prompts_stage_refuses_a_spec_that_fails_check_spec_plan(tmp_path: Path) -> None:
     """w4: `check_prompts` trusts its spec, so the stage gates on `check_spec_plan` first."""
     h = _approved(tmp_path)
-    # A newer planning spec.md that fails the spec rules, with the run placed at `prompts`.
-    h.store.save_artifact(
+    # A newer planning spec.md that fails the spec rules, an APPROVED spec_plan verdict bound
+    # to it and the run placed at `prompts`: only the check_spec_plan gate stands in the way.
+    failing = h.store.save_artifact(
         run_id=h.run.id,
         kind="spec",
         name="spec.md",
         content_text=SPEC_OK.split("## Design-model summary")[0],
         created_by_spawn_id=2,
     )
+    h.store.record_verdict(
+        run_id=h.run.id,
+        spawn_id=2,
+        review_mode="spec_plan",
+        decision="APPROVED",
+        artifact_version_id=failing.id,
+    )
     h.store.run = replace(h.store.run, phase="prompts")
     h.job()
     assert "check_spec_plan" in h.store.failed[0]
     assert h.count("spellwright") == 0 and h.count("cold_reviewer") == 0
+    h.assert_never_completed()
+
+
+def test_accept_is_refused_when_design_is_no_longer_approved(tmp_path: Path) -> None:
+    """The accept guard's design clause alone: fork bound to the reviewed latest spec."""
+    h = _approved(tmp_path)
+    h.provider.add("cold_reviewer", "spec_plan_review", _blocking("spec-gap-1"))
+    h.provider.add("conductor", "spec_plan_review", _routes(("spec-gap-1", "fork", None, (3,))))
+    h.job()
+    _assert_fork(h, "awaiting_spec_plan_fork", ["revise", "accept", "cancel"], (3,))
+    h.store.seed_checkpoint(kind="design_model", question="Design?", decision="revise")
+    h.store.decide("accept")
+    h.job()
+    assert "accept refused" in h.store.failed[0]
+    assert h.store.overruled() == [] and h.count("spellwright") == 0
     h.assert_never_completed()
