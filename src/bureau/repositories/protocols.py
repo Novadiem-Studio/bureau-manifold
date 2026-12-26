@@ -20,6 +20,7 @@ from bureau.models import (
     CommandSource,
     DecidedSource,
     FindingInput,
+    FindingRecord,
     GateRun,
     HealthProbe,
     LeasedJob,
@@ -206,6 +207,7 @@ class Store(Protocol):
         attempt_no: int,
         override_reason: str | None = None,
         is_rework: bool = False,
+        phase: str | None = None,
     ) -> SpawnRecord: ...
 
     def finish_spawn(
@@ -373,3 +375,12 @@ class Store(Protocol):
     def list_verdicts(
         self, run_id: int, *, git_head_sha: str | None = None
     ) -> list[VerdictRecord]: ...
+
+    def overrule_findings(
+        self, verdict_id: int, reasons: Mapping[str, str]
+    ) -> list[FindingRecord]: ...
+
+    # Run scope paths
+    def replace_run_scope_paths(self, run_id: int, globs: Sequence[str]) -> list[str]: ...
+
+    def list_run_scope_paths(self, run_id: int) -> list[str]: ...

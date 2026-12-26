@@ -119,6 +119,24 @@ def _row_to_spawn(row: tuple[Any, ...]) -> SpawnRecord:
         advisor_tokens=int(row[15]) if row[15] is not None else None,
         started_at=row[16],
         ended_at=row[17],
+        phase=str(row[18]) if row[18] is not None else None,
+    )
+
+
+def _row_to_finding(row: tuple[Any, ...]) -> FindingRecord:
+    return FindingRecord(
+        id=int(row[0]),
+        verdict_id=int(row[1]),
+        code=str(row[2]),
+        severity=cast(FindingSeverity, str(row[3])),
+        root_domain=cast(FindingDomain, str(row[4])),
+        anchor_path=str(row[5]),
+        anchor_quote=str(row[6]),
+        summary=str(row[7]),
+        status=cast(FindingStatus, str(row[8])),
+        closed_by_spawn_id=int(row[9]) if row[9] is not None else None,
+        overrule_reason=str(row[10]) if row[10] is not None else None,
+        created_at=row[11],
     )
 
 
@@ -924,6 +942,7 @@ class PostgresStore:
         attempt_no: int,
         override_reason: str | None = None,
         is_rework: bool = False,
+        phase: str | None = None,
     ) -> SpawnRecord:
         with self._tx() as conn:
             row = _must_row(
@@ -931,12 +950,12 @@ class PostgresStore:
                     """
                     insert into bureau.spawns (
                         run_id, role, host, configured_model, actual_model,
-                        override_reason, attempt_no, is_rework, status
-                    ) values (%s, %s, %s, %s, %s, %s, %s, %s, 'started')
+                        override_reason, attempt_no, is_rework, status, phase
+                    ) values (%s, %s, %s, %s, %s, %s, %s, %s, 'started', %s)
                     returning id, run_id, role, host, configured_model, actual_model,
                               override_reason, attempt_no, is_rework, status, turns,
                               input_tokens, cache_create_tokens, cache_read_tokens,
-                              output_tokens, advisor_tokens, started_at, ended_at
+                              output_tokens, advisor_tokens, started_at, ended_at, phase
                     """,
                     (
                         run_id,
@@ -947,6 +966,7 @@ class PostgresStore:
                         override_reason,
                         attempt_no,
                         is_rework,
+                        phase,
                     ),
                 ).fetchone()
             )
@@ -975,7 +995,7 @@ class PostgresStore:
                 returning id, run_id, role, host, configured_model, actual_model,
                           override_reason, attempt_no, is_rework, status, turns,
                           input_tokens, cache_create_tokens, cache_read_tokens,
-                          output_tokens, advisor_tokens, started_at, ended_at
+                          output_tokens, advisor_tokens, started_at, ended_at, phase
                 """,
                 (
                     status,
@@ -995,7 +1015,7 @@ class PostgresStore:
                 select id, run_id, role, host, configured_model, actual_model,
                        override_reason, attempt_no, is_rework, status, turns,
                        input_tokens, cache_create_tokens, cache_read_tokens,
-                       output_tokens, advisor_tokens, started_at, ended_at
+                       output_tokens, advisor_tokens, started_at, ended_at, phase
                   from bureau.spawns
                  where id = %s
                 """,
@@ -1021,7 +1041,7 @@ class PostgresStore:
                 select id, run_id, role, host, configured_model, actual_model,
                        override_reason, attempt_no, is_rework, status, turns,
                        input_tokens, cache_create_tokens, cache_read_tokens,
-                       output_tokens, advisor_tokens, started_at, ended_at
+                       output_tokens, advisor_tokens, started_at, ended_at, phase
                   from bureau.spawns
                  where run_id = %s
                  order by id
@@ -1686,23 +1706,7 @@ class PostgresStore:
             """,
             (verdict_id,),
         ).fetchall()
-        findings = tuple(
-            FindingRecord(
-                id=int(f[0]),
-                verdict_id=int(f[1]),
-                code=str(f[2]),
-                severity=cast(FindingSeverity, str(f[3])),
-                root_domain=cast(FindingDomain, str(f[4])),
-                anchor_path=str(f[5]),
-                anchor_quote=str(f[6]),
-                summary=str(f[7]),
-                status=cast(FindingStatus, str(f[8])),
-                closed_by_spawn_id=int(f[9]) if f[9] is not None else None,
-                overrule_reason=str(f[10]) if f[10] is not None else None,
-                created_at=f[11],
-            )
-            for f in f_rows
-        )
+        findings = tuple(_row_to_finding(f) for f in f_rows)
         return VerdictRecord(
             id=verdict_id,
             run_id=int(row[1]),
@@ -1773,6 +1777,64 @@ class PostgresStore:
                     ),
                 )
             return self._load_verdict(conn, row)
+
+    def overrule_findings(
+        self, verdict_id: int, reasons: Mapping[str, str]
+    ) -> list[FindingRecord]:
+        """Overrule this verdict's `raised` findings by code; an unknown code writes nothing."""
+        with self._tx() as conn:
+            owner = conn.execute(
+                "select run_id from bureau.verdicts where id = %s", (verdict_id,)
+            ).fetchone()
+            if owner is None:
+                raise NotFoundError("verdict not found")
+            self._lock_run_phase_tx(conn, int(owner[0]))
+            known = {
+                str(r[0])
+                for r in conn.execute(
+                    "select code from bureau.findings where verdict_id = %s", (verdict_id,)
+                ).fetchall()
+            }
+            if any(code not in known for code in reasons):
+                raise InvalidRequestError("unknown finding code for this verdict")
+            updated: list[FindingRecord] = []
+            for code in sorted(reasons):
+                row = conn.execute(
+                    """
+                    update bureau.findings
+                       set status = 'overruled',
+                           overrule_reason = %s
+                     where verdict_id = %s and code = %s and status = 'raised'
+                    returning id, verdict_id, code, severity, root_domain, anchor_path,
+                              anchor_quote, summary, status, closed_by_spawn_id,
+                              overrule_reason, created_at
+                    """,
+                    (reasons[code], verdict_id, code),
+                ).fetchone()
+                if row is not None:
+                    updated.append(_row_to_finding(row))
+            return sorted(updated, key=lambda finding: finding.id)
+
+    def replace_run_scope_paths(self, run_id: int, globs: Sequence[str]) -> list[str]:
+        """Replace the run's scope globs wholesale, deduped; returns them sorted."""
+        # Sorted in Python, as in list_run_scope_paths, so both agree whatever the DB collation.
+        distinct = sorted(set(globs))
+        with self._tx() as conn:
+            self._lock_run_phase_tx(conn, run_id)
+            conn.execute("delete from bureau.run_scope_paths where run_id = %s", (run_id,))
+            for glob in distinct:
+                conn.execute(
+                    "insert into bureau.run_scope_paths (run_id, path_glob) values (%s, %s)",
+                    (run_id, glob),
+                )
+            return distinct
+
+    def list_run_scope_paths(self, run_id: int) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "select path_glob from bureau.run_scope_paths where run_id = %s", (run_id,)
+            ).fetchall()
+            return sorted(str(r[0]) for r in rows)
 
     def list_verdicts(
         self, run_id: int, *, git_head_sha: str | None = None

@@ -586,6 +586,7 @@ class StepWorker:
                 cwd=worktree,
                 isolated=False,
                 read_only=False,
+                phase="coding",
             )
         )
         if completed.record.status != "complete":
@@ -695,6 +696,7 @@ class StepWorker:
                 attempt_no=prior_reviews + 1,
                 override_reason=route.override_reason,
                 stage_root=self._stage_root,
+                phase="cold_review",
             )
 
         verdict = self._store.record_verdict(

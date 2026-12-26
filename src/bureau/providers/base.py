@@ -68,6 +68,7 @@ class SpawnSpec:
     timeout_seconds: float = 600.0
     override_reason: str | None = None
     is_rework: bool = False
+    phase: str | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,7 @@ class SpawnStore(Protocol):
         attempt_no: int,
         override_reason: str | None = None,
         is_rework: bool = False,
+        phase: str | None = None,
     ) -> SpawnRecord: ...
 
     def finish_spawn(
@@ -129,6 +131,7 @@ class GuaranteedSpawnRunner:
             attempt_no=spec.attempt_no,
             override_reason=spec.override_reason,
             is_rework=spec.is_rework,
+            phase=spec.phase,
         )
         final_status: SpawnStatus = "terminated"
         final_usage: TokenUsage | None = None

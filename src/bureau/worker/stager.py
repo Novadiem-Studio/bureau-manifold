@@ -247,6 +247,7 @@ def run_cold_diff_review(
     attempt_no: int = 1,
     override_reason: str | None = None,
     stage_root: Path | None = None,
+    phase: str | None = None,
 ) -> ColdReviewOutcome:
     """Stage clean-room packet, run isolated read-only Challenger, and verify packet + verdict."""
     packet = stage_cold_packet(inputs, stage_root=stage_root)
@@ -266,6 +267,7 @@ def run_cold_diff_review(
                 isolated=True,
                 read_only=True,
                 json_schema=COLD_VERDICT_JSON_SCHEMA,
+                phase=phase,
             )
         )
         verify_staged_packet_unchanged(packet)
