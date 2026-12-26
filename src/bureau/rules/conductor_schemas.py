@@ -159,11 +159,14 @@ def _decode[ModelT: BaseModel](raw: str, model: type[ModelT], mode: str) -> Mode
 
 
 def parse_triage(raw: str) -> TriageReply:
-    """Parse a triage reply; zero globs is valid, a blank, absolute or `..` glob is not."""
+    """Parse a triage reply; zero globs is valid, a blank, padded, absolute or `..` glob is not."""
     reply = _decode(raw, TriageReply, "triage")
     for glob in reply.scope_globs:
         if not glob.strip():
             raise ConductorOutputError("triage scope glob is blank")
+        # Reject padding outright so " /etc/**" cannot slip past the absolute check below.
+        if glob != glob.strip():
+            raise ConductorOutputError("triage scope glob has leading or trailing whitespace")
         if glob.startswith("/"):
             raise ConductorOutputError("triage scope glob is absolute")
         if ".." in glob:

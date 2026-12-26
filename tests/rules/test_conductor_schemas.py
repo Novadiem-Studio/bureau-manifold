@@ -31,14 +31,20 @@ _CONSTRAINT_KEYS = ("minimum", "maximum", "minLength", "maxLength", "maxItems")
 
 
 def _field_view(schema: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:
-    """Reduce one property schema to the facts both sides must agree on."""
+    """Reduce one property schema to the facts both sides must agree on.
+
+    `enums` is the permitted-value set, so null stays a distinct member of it: the schema string
+    writes a nullable enum as `enum: [..., None]`, pydantic as an enum branch beside a bare
+    `{"type": "null"}` branch, and both must reduce to an enum set holding None.
+    """
     enums: set[Any] = set()
     types: set[str] = set()
     constraints: dict[str, Any] = {}
     items: dict[str, Any] | None = None
+    null_branch = False
 
     def walk(node: dict[str, Any]) -> None:
-        nonlocal items
+        nonlocal items, null_branch
         if "$ref" in node:
             walk(defs[node["$ref"].rsplit("/", 1)[-1]])
             return
@@ -49,11 +55,9 @@ def _field_view(schema: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:
             types.update(declared)
         elif isinstance(declared, str):
             types.add(declared)
+            null_branch = null_branch or (declared == "null" and "enum" not in node)
         for value in node.get("enum", []):
-            if value is None:
-                types.add("null")
-            else:
-                enums.add(value)
+            enums.add(value)
         if "const" in node:
             enums.add(node["const"])
         for key in _CONSTRAINT_KEYS:
@@ -63,6 +67,8 @@ def _field_view(schema: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:
             items = _field_view(node["items"], defs)
 
     walk(schema)
+    if enums and null_branch:
+        enums.add(None)
     return {"enums": enums, "types": types, "constraints": constraints, "items": items}
 
 
@@ -137,6 +143,11 @@ def test_triage_parses_a_fenced_reply_and_allows_zero_globs() -> None:
         json.dumps({"workflow": "feature"}),
         json.dumps({"workflow": "feature", "scope_globs": ["/etc/passwd"]}),
         json.dumps({"workflow": "feature", "scope_globs": ["src/../secrets"]}),
+        json.dumps({"workflow": "feature", "scope_globs": [" /etc/**"]}),
+        json.dumps({"workflow": "feature", "scope_globs": [" src/**"]}),
+        json.dumps({"workflow": "feature", "scope_globs": ["src/** "]}),
+        json.dumps({"workflow": "feature", "scope_globs": ["src/**\t"]}),
+        json.dumps({"workflow": "feature", "scope_globs": ["\nsrc/**"]}),
         json.dumps({"workflow": "feature", "scope_globs": ["   "]}),
         json.dumps({"workflow": "feature", "scope_globs": [""]}),
         json.dumps({"workflow": "feature", "scope_globs": ["a" * 201]}),
@@ -150,6 +161,11 @@ def test_triage_parses_a_fenced_reply_and_allows_zero_globs() -> None:
         "missing-key",
         "absolute-glob",
         "dotdot-glob",
+        "space-padded-absolute-glob",
+        "leading-space-glob",
+        "trailing-space-glob",
+        "trailing-tab-glob",
+        "leading-newline-glob",
         "blank-glob",
         "empty-glob",
         "glob-over-200",
