@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 PreflightCode = Literal[
     "missing_heading",
@@ -38,6 +39,8 @@ REQUIRED_SPEC_HEADINGS: tuple[str, ...] = (
 ACCEPTANCE_HEADING = REQUIRED_SPEC_HEADINGS[1]
 
 EXTERNAL_ACTION_MARKER = "[EXTERNAL-ACTION]"
+# The Markdown-escaped spelling; it renders as the marker, so a producer escaping it is not bounced.
+ESCAPED_EXTERNAL_ACTION_MARKER = "\\[EXTERNAL-ACTION\\]"
 EXTERNAL_ACTION_WORDS: tuple[str, ...] = (
     "deploy",
     "deploys",
@@ -96,7 +99,7 @@ NEGATION_WINDOW_WORDS = 3
 _AC_DEFINITION = re.compile(r"^(?:\*\*|__)?`*(AC-\d+)(?![0-9A-Za-z])")
 _AC_TOKEN = re.compile(r"(?<![0-9A-Za-z])AC-\d+(?![0-9A-Za-z])")
 _PROJECT_BEFORE = re.compile(r"\bproject\s*`?$", re.IGNORECASE)
-_SENTENCE_END = re.compile(r"[.!?](?:\s|$)")
+_SENTENCE_END = re.compile(r"[.!?;](?:\s|$)")
 _WORD = re.compile(r"[a-z0-9']+")
 _TERM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (term, re.compile(rf"\b{re.escape(term)}\b"))
@@ -126,12 +129,30 @@ class _Chunk:
     heading_level: int  # 0 when the chunk is not a heading's text
     text: str  # raw inline source, or a code block's content
     item_lead: bool  # the first paragraph of a list item
+    rendered: str  # text a reader sees: no emphasis markers or link targets; code blocks verbatim
 
 
 @dataclass(frozen=True)
 class _Section:
     name: str
     chunks: tuple[_Chunk, ...]
+
+
+def _rendered(children: Sequence[Token] | None) -> str:
+    """Inline text as read: text and inline code kept, breaks as spaces, link and image targets
+    dropped. Autolink text is its own URL, so it is dropped too; image alt text is dropped."""
+    parts: list[str] = []
+    in_autolink = False
+    for child in children or ():
+        if child.type == "link_open":
+            in_autolink = child.markup == "autolink"
+        elif child.type == "link_close":
+            in_autolink = False
+        elif child.type in ("text", "code_inline") and not in_autolink:
+            parts.append(child.content)
+        elif child.type in ("softbreak", "hardbreak"):
+            parts.append(" ")
+    return "".join(parts)
 
 
 def _chunks(markdown: str) -> list[_Chunk]:
@@ -147,9 +168,9 @@ def _chunks(markdown: str) -> list[_Chunk]:
                 and tokens[idx - 1].type == "paragraph_open"
                 and tokens[idx - 2].type == "list_item_open"
             )
-            out.append(_Chunk(level, tok.content, lead))
+            out.append(_Chunk(level, tok.content, lead, _rendered(tok.children)))
         elif tok.type in ("fence", "code_block"):
-            out.append(_Chunk(0, tok.content, False))
+            out.append(_Chunk(0, tok.content, False, tok.content))
     return out
 
 
@@ -229,7 +250,7 @@ def _external_terms(section: _Section) -> set[str]:
     """Lexicon entries with at least one non-negated match, checked one block at a time."""
     found: set[str] = set()
     for chunk in section.chunks:
-        for sentence in _SENTENCE_END.split(_normalize(chunk.text)):
+        for sentence in _SENTENCE_END.split(_normalize(chunk.rendered)):
             for term, pattern in _TERM_PATTERNS:
                 if term in found:
                     continue
@@ -238,6 +259,14 @@ def _external_terms(section: _Section) -> set[str]:
                         found.add(term)
                         break
     return found
+
+
+def _has_marker(chunk: _Chunk) -> bool:
+    return (
+        EXTERNAL_ACTION_MARKER in chunk.rendered
+        or EXTERNAL_ACTION_MARKER in chunk.text
+        or ESCAPED_EXTERNAL_ACTION_MARKER in chunk.text
+    )
 
 
 def _unit_errors(
@@ -249,7 +278,7 @@ def _unit_errors(
         for ref in _references(unit):
             if ref not in known:
                 errors.append(PreflightError("ac_undefined", artifact, unit.name, ref))
-        if any(EXTERNAL_ACTION_MARKER in chunk.text for chunk in unit.chunks):
+        if any(_has_marker(chunk) for chunk in unit.chunks):
             continue
         for term in _external_terms(unit):
             errors.append(PreflightError("external_action_ungated", artifact, unit.name, term))
@@ -302,9 +331,11 @@ def check_spec_plan(spec_md: str, plan_md: str) -> PreflightReport:
 def check_prompts(spec_md: str, plan_md: str, prompts_md: str) -> PreflightReport:
     """Rules on prompts.md only, against the spec's definitions.
 
-    The prompts stage reworks only prompts.md, so spec and plan problems (already gated by
-    `check_spec_plan`) are not re-reported here. `plan_md` is accepted so every stage calls the
-    preflight with the full artifact set; it adds no rule today.
+    Precondition: the caller has already run `check_spec_plan` on this same `spec_md` version and
+    it passed. This function trusts that gate: it reads the spec only for its criterion
+    definitions, never reports a missing spec heading or `ac_none_defined`, and ignores `plan_md`
+    entirely (accepted so every stage calls the preflight with the full artifact set). Called on an
+    ungated spec, it can return a clean report for a spec that would fail.
     """
     del plan_md
     prompt_chunks = _chunks(prompts_md)
@@ -377,13 +408,19 @@ def contract_text() -> str:
         f" {SPEC_ARTIFACT}.",
         "A label directly preceded by the word project (a backtick may sit between them, as in"
         " project `AC-12`) names another document's criterion and is ignored.",
-        "A unit takes an external action when its text or code, lowercased with whitespace runs"
-        f" collapsed, contains one of these whole words: {_code_list(EXTERNAL_ACTION_WORDS)};"
-        f" or one of these phrases: {_code_list(EXTERNAL_ACTION_PHRASES)}.",
+        "A unit takes an external action when its text as a reader sees it (emphasis markers"
+        " dropped, inline code kept, link text kept but link and image addresses ignored) or its"
+        " code blocks, lowercased with whitespace runs collapsed, contain one of these words:"
+        f" {_code_list(EXTERNAL_ACTION_WORDS)}; or one of these phrases:"
+        f" {_code_list(EXTERNAL_ACTION_PHRASES)}.",
+        "An entry matches only where the characters on both sides of it are not letters, digits"
+        " or underscores, so a hyphen, dot or slash is a break (`pre-deploy` and `deploy.sh`"
+        " match `deploy`) while `redeploy` and `deploy_key` do not.",
         f"Such a unit must contain the marker `{EXTERNAL_ACTION_MARKER}`; a marker inside a"
-        " code block counts.",
+        f" code block counts, and so does the escaped form `{ESCAPED_EXTERNAL_ACTION_MARKER}`.",
         f"A match is ignored when one of these negations appears within the"
         f" {NEGATION_WINDOW_WORDS} words before it in the same sentence:"
-        f" {_code_list(NEGATIONS)}.",
+        f" {_code_list(NEGATIONS)}; a sentence ends at a period, exclamation mark, question"
+        " mark or semicolon followed by a space or the end of the block.",
     ]
     return "\n".join(sentences) + "\n"
