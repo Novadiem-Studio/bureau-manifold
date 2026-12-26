@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+import psycopg
 import pytest
 
-from bureau.exceptions import InvalidRequestError
+from bureau.exceptions import InvalidRequestError, NotFoundError
 from bureau.models import FindingInput, Run, TokenUsage, VerdictRecord
 from bureau.repositories.postgres import PostgresStore
 
@@ -120,6 +126,91 @@ def test_overrule_refuses_an_unknown_code_and_writes_nothing(store: PostgresStor
     with pytest.raises(InvalidRequestError):
         store.overrule_findings(target.id, {"arch-1": "accepted risk", "prm-9": "elsewhere"})
     assert _statuses(store, run.id, target.id) == {"arch-1": ("raised", None)}
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+def test_overrule_refuses_a_blank_reason_and_writes_nothing(
+    store: PostgresStore, blank: str
+) -> None:
+    run = _run(store, f"20261226-overrule-blank-{len(blank)}")
+    target = _verdict(store, run.id, ("arch-1", "arch-2"))
+
+    # arch-1 carries a good reason, but the whole call is refused: nothing is written for any code.
+    with pytest.raises(InvalidRequestError):
+        store.overrule_findings(target.id, {"arch-1": "accepted risk", "arch-2": blank})
+    assert _statuses(store, run.id, target.id) == {
+        "arch-1": ("raised", None),
+        "arch-2": ("raised", None),
+    }
+
+
+def test_overrule_on_a_missing_verdict_is_not_found(store: PostgresStore) -> None:
+    with pytest.raises(NotFoundError):
+        store.overrule_findings(2_000_000_000, {"arch-1": "accepted risk"})
+
+
+def test_scope_replace_on_a_missing_run_is_not_found(store: PostgresStore) -> None:
+    with pytest.raises(NotFoundError):
+        store.replace_run_scope_paths(2_000_000_000, ["src/**"])
+
+
+# --- run-row lock ------------------------------------------------------------------------------
+
+
+def _wait_for_lock_waiter(dsn: str, deadline_s: float = 5.0) -> None:
+    end = time.monotonic() + deadline_s
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        while time.monotonic() < end:
+            # A row-lock wait shows as a transactionid lock with no database oid, so read the
+            # waiting backend from pg_stat_activity instead of pg_locks.
+            row = conn.execute(
+                "select count(*) from pg_stat_activity"
+                " where datname = current_database() and wait_event_type = 'Lock'"
+            ).fetchone()
+            if row is not None and int(row[0]) > 0:
+                return
+            time.sleep(0.05)
+    raise AssertionError("the store call never blocked on the held run lock")
+
+
+def _assert_waits_on_run_lock(dsn: str, run_id: int, call: Callable[[], Any]) -> Any:
+    """Hold the run row elsewhere, start `call`, see it wait on the lock, release, and return."""
+    with psycopg.connect(dsn) as holder:
+        holder.execute("select id from bureau.runs where id = %s for no key update", (run_id,))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(call)
+            try:
+                _wait_for_lock_waiter(dsn)
+                assert not fut.done()
+            finally:
+                holder.rollback()
+            return fut.result(timeout=10)
+
+
+def test_scope_replace_waits_on_the_run_row_lock(
+    store: PostgresStore, migrated_db_urls: dict[str, str]
+) -> None:
+    run = _run(store, "20261226-scope-lock")
+    result = _assert_waits_on_run_lock(
+        migrated_db_urls["service"],
+        run.id,
+        lambda: store.replace_run_scope_paths(run.id, ["src/**"]),
+    )
+    assert result == ["src/**"]
+    assert store.list_run_scope_paths(run.id) == ["src/**"]
+
+
+def test_overrule_waits_on_the_run_row_lock(
+    store: PostgresStore, migrated_db_urls: dict[str, str]
+) -> None:
+    run = _run(store, "20261226-overrule-lock")
+    target = _verdict(store, run.id, ("arch-1",))
+    result = _assert_waits_on_run_lock(
+        migrated_db_urls["service"],
+        run.id,
+        lambda: store.overrule_findings(target.id, {"arch-1": "accepted risk"}),
+    )
+    assert [(f.code, f.status) for f in result] == [("arch-1", "overruled")]
 
 
 def test_start_spawn_phase_round_trips_through_every_read(store: PostgresStore) -> None:

@@ -1781,7 +1781,10 @@ class PostgresStore:
     def overrule_findings(
         self, verdict_id: int, reasons: Mapping[str, str]
     ) -> list[FindingRecord]:
-        """Overrule this verdict's `raised` findings by code; an unknown code writes nothing."""
+        """Overrule this verdict's `raised` findings by code; an unknown code or a blank reason
+        writes nothing."""
+        if any(not reason.strip() for reason in reasons.values()):
+            raise InvalidRequestError("overrule reason must be non-empty")
         with self._tx() as conn:
             owner = conn.execute(
                 "select run_id from bureau.verdicts where id = %s", (verdict_id,)
