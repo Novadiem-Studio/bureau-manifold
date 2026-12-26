@@ -32,6 +32,14 @@ Atlas writes one usage row per tenant each night.
 
 The report keeps the CSV columns.
 
+AC-9 is out of scope here: a paragraph label is not a definition.
+
+- Later work, see AC-8.
+
+| Label | Note |
+|---|---|
+| AC-7 | a table cell is not a definition |
+
 ## Architecture
 
 A pure formatter and one repository method.
@@ -192,6 +200,15 @@ def test_reference_inside_a_fence_counts() -> None:
     assert check_spec_plan(SPEC, PLAN) == ()
     plan = PLAN.replace("  # AC-2", "")
     assert _codes(check_spec_plan(SPEC, plan)) == [("ac_unplanned", "plan.md", "", "AC-2")]
+
+
+def test_underscore_strong_and_ordered_list_definition() -> None:
+    spec = SPEC.replace("### AC-3: report shape", "1. __AC-3__ report shape")
+    assert check_spec_plan(spec, PLAN) == ()
+    unplanned = PLAN.replace("Shape the report for AC-3.", "Shape the report.")
+    assert _codes(check_spec_plan(spec, unplanned)) == [("ac_unplanned", "plan.md", "", "AC-3")]
+    underscored_ref = PLAN.replace("for AC-3.", "for __AC-3__.")
+    assert check_spec_plan(spec, underscored_ref) == ()
 
 
 def test_repeated_definition_counts_once() -> None:

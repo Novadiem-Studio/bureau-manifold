@@ -91,8 +91,10 @@ NEGATION_WINDOW_WORDS = 3
 # the lexicon passes here and is left to the cold review's unmarked-external-step check. Extend the
 # lexicon only when a cold review keeps catching the same missed phrasing.
 
-_AC_DEFINITION = re.compile(r"^(?:\*\*|__)?`*(AC-\d+)\b")
-_AC_TOKEN = re.compile(r"\bAC-\d+\b")
+# Label edges are alphanumerics only, not `\b`: `_` is a word character, so `\b` would miss the
+# label in `__AC-3__`.
+_AC_DEFINITION = re.compile(r"^(?:\*\*|__)?`*(AC-\d+)(?![0-9A-Za-z])")
+_AC_TOKEN = re.compile(r"(?<![0-9A-Za-z])AC-\d+(?![0-9A-Za-z])")
 _PROJECT_BEFORE = re.compile(r"\bproject\s*`?$", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"[.!?](?:\s|$)")
 _WORD = re.compile(r"[a-z0-9']+")
