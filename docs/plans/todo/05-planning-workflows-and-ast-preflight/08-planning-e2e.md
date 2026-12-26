@@ -46,6 +46,8 @@ Without the variable: 0 failed, 0 errors, every skip reason is `Postgres 17 test
 
 ```bash
 uv sync --locked
+uv run ruff check .
+uv run mypy src ops tests
 env -u BUREAU_TEST_ADMIN_DATABASE_URL -u CI uv run pytest -v -rs
 BUREAU_TEST_ADMIN_DATABASE_URL="${ADMIN_DSN:?set ADMIN_DSN, see AGENTS.md § 5}" uv run pytest -v -rs
 env -u CI BUREAU_TEST_ADMIN_DATABASE_URL="${ADMIN_DSN:?set ADMIN_DSN, see AGENTS.md § 5}" PATH=/usr/bin:/bin /bin/sh -c 'if command -v claude >/dev/null 2>&1; then echo "claude resolves on the scrubbed PATH" >&2; exit 1; fi; exec .venv/bin/python -m pytest -q -rs'

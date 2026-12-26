@@ -48,6 +48,8 @@ These files use no database: 0 failed, 0 skipped, with or without `BUREAU_TEST_A
 
 ```bash
 uv sync --locked
+uv run ruff check .
+uv run mypy src ops tests
 env -u BUREAU_TEST_ADMIN_DATABASE_URL -u CI uv run pytest -v -rs
 BUREAU_TEST_ADMIN_DATABASE_URL="${ADMIN_DSN:?set ADMIN_DSN, see AGENTS.md § 5}" uv run pytest -v -rs
 git diff --exit-code 390a945 -- tests/api/test_interviews_mcp.py tests/repositories/test_interview_store.py tests/worker/test_intake_guard_and_brief.py tests/api/test_mcp_and_e2e_build_review_cold.py tests/services/test_interviews_service.py tests/services/test_intake_routing_unit.py tests/worker/test_intake_guard_unit.py tests/providers/test_spawn_accounting.py tests/test_layering.py tests/schema/test_schema_catalog.py tests/repositories/test_job_leases.py
