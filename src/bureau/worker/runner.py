@@ -51,6 +51,7 @@ from bureau.rules.interview import INTAKE_PHASES, compose_cold_task_md, compose_
 from bureau.rules.pairing import verify_terminal_pairing
 from bureau.rules.risk_surfaces import classify_risk_surfaces
 from bureau.rules.routing import resolve_role_model
+from bureau.worker.conductor import Conductor
 from bureau.worker.git_ops import GitWorktreeManager
 from bureau.worker.github_delivery import DeliveryTransport
 from bureau.worker.sandbox import (
@@ -59,8 +60,10 @@ from bureau.worker.sandbox import (
     SandboxedRuntimeProvider,
 )
 from bureau.worker.stager import run_cold_diff_review
+from bureau.worker.workflows.planning import PlanningDriver
 
 MAX_CODER_BOUNCES = 2
+PLANNING_WORKFLOWS = frozenset({"feature", "execute-plan"})
 VALID_WORKFLOWS = frozenset(
     {"feature", "execute-plan", "bureau-lite", "build-review-cold", "bug-fix", "code-review"}
 )
@@ -161,6 +164,16 @@ class StepWorker:
         self._delivery = delivery
         self._stage_root = stage_root or Path(tempfile.gettempdir())
         self._lease_seconds = lease_seconds
+        # No store call here: construction stays side-effect free.
+        self._planning = PlanningDriver(
+            store,
+            self._spawn_runner,
+            git_manager,
+            self._stage_root,
+            Conductor(self._spawn_runner, store, self._stage_root),
+            self._open_checkpoint,
+            self._task_inputs,
+        )
 
     def step_once(self) -> bool:
         """Reap expired leases, then claim and process at most one pending `worker_jobs` row."""
@@ -214,13 +227,15 @@ class StepWorker:
                     self._store.complete_job(leased.job_id, worker_id=self._worker_id)
                     return True
 
-                if run.workflow != "build-review-cold":
+                if run.workflow in PLANNING_WORKFLOWS:
+                    self._planning.drive(run, project, heartbeat)
+                elif run.workflow != "build-review-cold":
                     raise InvalidRequestError(
                         f"workflow {run.workflow} is scheduled for Milestone 3;"
                         " use build-review-cold"
                     )
-
-                self._drive_build_review_cold(run, project, heartbeat=heartbeat)
+                else:
+                    self._drive_build_review_cold(run, project, heartbeat=heartbeat)
                 heartbeat.assert_active()
                 self._store.complete_job(leased.job_id, worker_id=self._worker_id)
                 return True
