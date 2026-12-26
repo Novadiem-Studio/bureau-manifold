@@ -14,17 +14,23 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
 from bureau.exceptions import InvalidRequestError
 from bureau.models import (
+    ArtifactKind,
+    ArtifactVersion,
     Checkpoint,
     CheckpointKind,
     CheckpointOption,
+    FindingInput,
     FindingRecord,
+    FindingSeverity,
     TokenUsage,
+    VerdictDecision,
+    VerdictRecord,
 )
 from bureau.providers.base import ProviderResult, SpawnSpec
 from bureau.repositories.protocols import Store
@@ -40,6 +46,7 @@ from tests.worker.test_planning_producer_unit import (
     PROMPTS_OK,
     SECRET,
     SPEC_OK,
+    UNMAPPED_REPORT,
     _approving_reviewer,
     _architect,
     _Harness,
@@ -55,10 +62,10 @@ SPELL_MERGE = json.dumps({"prompts_md": PROMPTS_MERGE})
 ARCH_BAD = _architect(plan=PLAN_UNMAPPED)
 
 
-def _finding(code: str) -> dict[str, str]:
+def _finding(code: str, severity: FindingSeverity = "blocker") -> dict[str, str]:
     return {
         "code": code,
-        "severity": "blocker",
+        "severity": severity,
         "root_domain": "requirements",
         "anchor_path": "spec.md",
         "anchor_quote": "Atlas writes",
@@ -66,8 +73,12 @@ def _finding(code: str) -> dict[str, str]:
     }
 
 
-def _blocking(*codes: str, diff_sha: str | None = None) -> Callable[[SpawnSpec], str]:
-    """A BLOCKED cold verdict naming `codes`, manifest computed from the staged packet."""
+def _reviewer(
+    decision: VerdictDecision,
+    *findings: tuple[str, FindingSeverity],
+    diff_sha: str | None = None,
+) -> Callable[[SpawnSpec], str]:
+    """A cold verdict with `findings`, manifest computed from the staged packet."""
 
     def reply(spec: SpawnSpec) -> str:
         files = {
@@ -78,14 +89,19 @@ def _blocking(*codes: str, diff_sha: str | None = None) -> Callable[[SpawnSpec],
         primary = "prompts.md" if spec.phase == "prompts_review" else "spec.md"
         return json.dumps(
             {
-                "decision": "BLOCKED",
+                "decision": decision,
                 "diff_sha": diff_sha or files[primary],
                 "artifacts_read": files,
-                "findings": [_finding(c) for c in codes],
+                "findings": [_finding(c, s) for c, s in findings],
             }
         )
 
     return reply
+
+
+def _blocking(*codes: str, diff_sha: str | None = None) -> Callable[[SpawnSpec], str]:
+    """A BLOCKED cold verdict naming `codes`, every one a blocker."""
+    return _reviewer("BLOCKED", *((c, "blocker") for c in codes), diff_sha=diff_sha)
 
 
 def _routes(*routes: tuple[str, str, str | None, Sequence[int]]) -> str:
@@ -710,3 +726,248 @@ def test_accept_is_refused_when_design_is_no_longer_approved(tmp_path: Path) -> 
     assert "accept refused" in h.store.failed[0]
     assert h.store.overruled() == [] and h.count("spellwright") == 0
     h.assert_never_completed()
+
+
+# --- seeded replay branches ---------------------------------------------------------------------
+
+
+def _seed_verdict(
+    h: _ReviewHarness,
+    decision: VerdictDecision,
+    *findings: tuple[str, FindingSeverity],
+    mode: Literal["spec_plan", "prompts"] = "spec_plan",
+    bound_to: int | None = None,
+) -> VerdictRecord:
+    """A verdict as a dead job left it, bound to the latest planning spec unless `bound_to`."""
+    return h.store.record_verdict(
+        run_id=h.run.id,
+        spawn_id=2,
+        review_mode=mode,
+        decision=decision,
+        findings=[
+            FindingInput(
+                code=code,
+                severity=severity,
+                root_domain="requirements",
+                anchor_path="spec.md",
+                anchor_quote="Atlas writes",
+                summary=f"{code} needs work",
+            )
+            for code, severity in findings
+        ],
+        artifact_version_id=h.planning_specs()[-1].id if bound_to is None else bound_to,
+    )
+
+
+def _seed_spawn(h: _ReviewHarness, role: str, phase: str) -> int:
+    rec = h.store.start_spawn(
+        run_id=h.run.id,
+        role=role,
+        host="claude",
+        configured_model="sonnet",
+        actual_model="sonnet",
+        attempt_no=1,
+        phase=phase,
+    )
+    h.store.finish_spawn(rec.id, status="complete")
+    return int(rec.id)
+
+
+_KINDS: dict[str, ArtifactKind] = {"spec.md": "spec", "plan.md": "plan", "prompts.md": "prompt"}
+
+
+def _seed_planning(h: _ReviewHarness, name: str, text: str) -> ArtifactVersion:
+    """A planning version, as if the Architect's or Spellwright's spawn saved it."""
+    return h.store.save_artifact(
+        run_id=h.run.id, kind=_KINDS[name], name=name, content_text=text, created_by_spawn_id=2
+    )
+
+
+def _at(h: _ReviewHarness, phase: str) -> None:
+    h.store.run = replace(h.store.run, phase=phase)
+
+
+def _assert_refused(h: _ReviewHarness, message: str, role: str) -> None:
+    assert len(h.store.failed) == 1 and message in h.store.failed[0], h.store.failed
+    assert h.provider.of(role) == []
+    h.assert_never_completed()
+
+
+def test_a_resumed_review_with_every_blocker_overruled_advances_without_adjudicate(
+    tmp_path: Path,
+) -> None:
+    """The job died after persisting every overrule: `_adjudicate` advances on stored state."""
+    h = _approved(tmp_path)
+    verdict = _seed_verdict(h, "BLOCKED", ("spec-gap-1", "blocker"), ("spec-note-1", "warning"))
+    h.store.overrule_findings(verdict.id, {"spec-gap-1": "covered by AC-1"})
+    _at(h, "spec_plan_review")
+    _finish(h)
+    h.job()
+
+    assert [s.phase for s in h.provider.of("conductor")] == ["triage"]
+    assert [s.phase for s in h.provider.of("cold_reviewer")] == ["prompts_review"]
+    assert {f.code: f.status for f in h.store.verdicts[0].findings} == {
+        "spec-gap-1": "overruled",
+        "spec-note-1": "raised",
+    }
+    assert {"status": "running", "phase": "prompts"} in h.store.updates
+    assert (h.run.status, h.run.phase) == ("complete", "planning_complete")
+
+
+def test_a_verdict_already_bound_to_the_latest_spec_is_reused(tmp_path: Path) -> None:
+    h = _approved(tmp_path)
+    _seed_verdict(h, "APPROVED")
+    _at(h, "spec_plan_review")
+    _finish(h)
+    h.job()
+
+    assert [s.phase for s in h.provider.of("cold_reviewer")] == ["prompts_review"]
+    assert [v.review_mode for v in h.store.verdicts] == ["spec_plan", "prompts"]
+    assert (h.run.status, h.run.phase) == ("complete", "planning_complete")
+
+
+def test_a_passing_third_prompts_round_resumes_at_review_without_a_spellwright(
+    tmp_path: Path,
+) -> None:
+    """The window is spent and its last spawn saved a passing prompts.md nobody reviewed."""
+    h = _approved(tmp_path)
+    _seed_verdict(h, "APPROVED")
+    last = [_seed_spawn(h, "spellwright", "prompts") for _ in range(3)][-1]
+    seeded = h.store.save_artifact(
+        run_id=h.run.id,
+        kind="prompt",
+        name="prompts.md",
+        content_text=PROMPTS_OK,
+        created_by_spawn_id=last,
+    )
+    _at(h, "prompts")
+    h.provider.add("cold_reviewer", "prompts_review", _approving_reviewer)
+    h.job()
+
+    assert h.provider.of("spellwright") == [] and h.count("spellwright") == 3
+    (prompts_verdict,) = [v for v in h.store.verdicts if v.review_mode == "prompts"]
+    assert prompts_verdict.artifact_version_id == seeded.id
+    assert "genuine_fork" not in h.kinds()
+    assert (h.run.status, h.run.phase) == ("complete", "planning_complete")
+
+
+# --- each gate clause alone ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("clause", ["design", "no_verdict", "stale_verdict", "raised_blocker"])
+def test_the_prompts_gate_refuses_on_each_clause_alone(tmp_path: Path, clause: str) -> None:
+    """Spec and plan pass `check_spec_plan` in every case; one other clause fails."""
+    h = _approved(tmp_path)
+    if clause == "design":
+        _seed_verdict(h, "APPROVED")
+        h.store.seed_checkpoint(kind="design_model", question="Design?", decision="revise")
+    elif clause == "stale_verdict":
+        _seed_verdict(h, "APPROVED")
+        _seed_planning(h, "spec.md", SPEC_OK)
+    elif clause == "raised_blocker":
+        _seed_verdict(h, "BLOCKED", ("spec-gap-1", "blocker"))
+    _at(h, "prompts")
+    h.job()
+    _assert_refused(h, "a design-approved spec.md that passed its cold review", "spellwright")
+
+
+def test_a_spec_plan_review_never_runs_before_design_approval(tmp_path: Path) -> None:
+    h = _approved(tmp_path)
+    h.store.seed_checkpoint(kind="design_model", question="Design?", decision="revise")
+    _at(h, "spec_plan_review")
+    h.job()
+    _assert_refused(h, "never runs before design approval", "cold_reviewer")
+
+
+def test_a_spec_plan_pair_that_fails_preflight_is_never_reviewed(tmp_path: Path) -> None:
+    h = _approved(tmp_path)
+    _seed_planning(h, "spec.md", SPEC_OK)
+    _seed_planning(h, "plan.md", PLAN_UNMAPPED)
+    _at(h, "spec_plan_review")
+    h.job()
+    _assert_refused(h, "spec.md has no planning version that passed preflight", "cold_reviewer")
+
+
+def test_a_prompts_md_that_fails_preflight_is_never_reviewed(tmp_path: Path) -> None:
+    h = _approved(tmp_path)
+    _seed_verdict(h, "APPROVED")
+    _seed_planning(h, "prompts.md", PROMPTS_MERGE)
+    _at(h, "prompts_review")
+    h.job()
+    _assert_refused(h, "prompts.md has no planning version that passed preflight", "cold_reviewer")
+
+
+# --- warnings -----------------------------------------------------------------------------------
+
+
+def test_accept_overrules_the_raised_blockers_and_leaves_a_warning_alone(tmp_path: Path) -> None:
+    h = _approved(tmp_path)
+    h.provider.add(
+        "cold_reviewer",
+        "spec_plan_review",
+        _reviewer("BLOCKED", ("spec-gap-1", "blocker"), ("spec-note-1", "warning")),
+    )
+    h.provider.add("conductor", "spec_plan_review", _routes(("spec-gap-1", "fork", None, (3,))))
+    h.job()
+    cp = _assert_fork(h, "awaiting_spec_plan_fork", ["revise", "accept", "cancel"], (3,))
+
+    h.store.decide("accept")
+    _finish(h)
+    h.job()
+    reason = f"operator accepted at checkpoint {cp.seq_no}"
+    assert {f.code: (f.status, f.overrule_reason) for f in h.store.verdicts[0].findings} == {
+        "spec-gap-1": ("overruled", reason),
+        "spec-note-1": ("raised", None),
+    }
+    assert (h.run.status, h.run.phase) == ("complete", "planning_complete")
+
+
+def test_approved_with_warnings_advances_both_stages_without_adjudicate(tmp_path: Path) -> None:
+    h = _approved(tmp_path)
+    warned = _reviewer("APPROVED_WITH_WARNINGS", ("note-1", "warning"))
+    h.provider.add("cold_reviewer", "spec_plan_review", warned)
+    h.provider.add("spellwright", "prompts", SPELL_OK)
+    h.provider.add("cold_reviewer", "prompts_review", warned)
+    h.job()
+
+    assert [s.phase for s in h.provider.of("conductor")] == ["triage"]
+    assert [v.decision for v in h.store.verdicts] == ["APPROVED_WITH_WARNINGS"] * 2
+    assert [f.status for v in h.store.verdicts for f in v.findings] == ["raised", "raised"]
+    assert "genuine_fork" not in h.kinds()
+    assert (h.run.status, h.run.phase) == ("complete", "planning_complete")
+
+
+# --- AC-4, spec_plan half after approval --------------------------------------------------------
+
+
+def test_a_failing_architect_rework_is_never_reviewed_and_the_passing_one_is(
+    tmp_path: Path,
+) -> None:
+    h = _approved(tmp_path)
+    h.provider.add(
+        "cold_reviewer", "spec_plan_review", _blocking("spec-gap-1"), _approving_reviewer
+    )
+    h.provider.add("conductor", "spec_plan_review", _fix("spec-gap-1"))
+    h.provider.add("architect", "architecture", ARCH_BAD, _architect())
+    _finish(h)
+    n = len(h.store.spawns)
+    h.job()
+
+    assert h.roles_after(n) == [
+        "cold_reviewer",
+        "conductor",
+        "architect",
+        "architect",
+        "cold_reviewer",
+        "spellwright",
+        "cold_reviewer",
+    ]
+    first, failing, passing = h.planning_specs()
+    plans = [a for a in h.store.artifacts if a.name == "plan.md"]
+    assert check_spec_plan(failing.content_text, plans[-2].content_text) != ()
+    assert check_spec_plan(passing.content_text, plans[-1].content_text) == ()
+    assert UNMAPPED_REPORT in h.provider.prompts("architect")[-1]
+    spec_verdicts = [v for v in h.store.verdicts if v.review_mode == "spec_plan"]
+    assert [v.artifact_version_id for v in spec_verdicts] == [first.id, passing.id]
+    assert failing.id not in {v.artifact_version_id for v in h.store.verdicts}
+    assert (h.run.status, h.run.phase) == ("complete", "planning_complete")

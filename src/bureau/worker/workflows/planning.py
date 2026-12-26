@@ -23,9 +23,11 @@ only through the brief.
 The bounce window comes from stored state only: it opens at the most recently resolved checkpoint
 of any kind (else at run creation) and counts this role's spawns started after it.
 
-Rework notes are rebuilt from stored state every round: the still-`raised` blockers of the stage's
-latest verdict (overrules are persisted before any rework, so these are the `fix`-routed ones),
-the preflight report of the latest version, and the parse error of the last malformed reply.
+Rework notes come from two places. Rebuilt from stored state every round: the still-`raised`
+blockers of the stage's latest verdict (overrules are persisted before any rework, so these are
+the `fix`-routed ones) and the preflight report of the latest version. Held in the producer loop
+only: the parse error of a malformed reply, which saves nothing, so it reaches the next spawn of
+the same job and no other. A restarted job, or a `revise` after an F-C3 fork, respawns without it.
 """
 
 from __future__ import annotations
