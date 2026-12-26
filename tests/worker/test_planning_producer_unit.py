@@ -9,9 +9,10 @@ for the read-only checkout. The stub refuses a `grill` checkpoint and any phase 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -27,8 +28,11 @@ from bureau.models import (
     CheckpointOption,
     Command,
     CommandKind,
+    FindingInput,
+    FindingRecord,
     LeasedJob,
     Project,
+    ReviewMode,
     RolePolicyConfig,
     RoutingPolicySnapshot,
     Run,
@@ -36,6 +40,8 @@ from bureau.models import (
     SpawnStatus,
     TierName,
     TokenUsage,
+    VerdictDecision,
+    VerdictRecord,
     WorkflowId,
 )
 from bureau.providers.base import ProviderResult, SpawnSpec
@@ -78,6 +84,7 @@ INTERVIEW_SPEC = "# Spec: Atlas usage export\n\nRATIFIED-INTERVIEW-TEXT\n"
 PARSE_ERROR_ARCHITECT = "architect reply is not valid JSON"
 PARSE_ERROR_ANALIZER = "analizer reply is not valid JSON"
 MALFORMED = f"not json at all {SECRET}"
+PROMPTS_OK = "# Prompts\n\n## 01 rows\n\nBuild the row writer for AC-1.\n"
 
 
 def _architect(spec: str = SPEC_OK, plan: str = PLAN_OK) -> str:
@@ -117,6 +124,7 @@ class _StubStore:
         self.artifacts: list[ArtifactVersion] = []
         self.spawns: list[SpawnRecord] = []
         self.scope: list[str] = []
+        self.verdicts: list[VerdictRecord] = []
         self.updates: list[dict[str, Any]] = []
         self.completed: list[int] = []
         self.failed: list[str] = []
@@ -235,6 +243,8 @@ class _StubStore:
                 "conductor": role("conductor", "strong"),
                 "analizer": role("analizer", "standard"),
                 "architect": role("architect", "strong"),
+                "spellwright": role("spellwright", "standard"),
+                "cold_reviewer": role("cold_reviewer", "strong"),
             },
             escalation_rungs={("claude", 1): "strong", ("claude", 2): "escalated"},
         )
@@ -369,6 +379,56 @@ class _StubStore:
     def list_checkpoints(self, run_id: int, *, open_only: bool = False) -> list[Checkpoint]:
         return [cp for cp in self.checkpoints if not open_only or cp.status == "open"]
 
+    def record_verdict(
+        self,
+        *,
+        run_id: int,
+        spawn_id: int,
+        review_mode: ReviewMode,
+        decision: VerdictDecision,
+        findings: Sequence[FindingInput] = (),
+        checkpoint_id: int | None = None,
+        artifact_version_id: int | None = None,
+        git_head_sha: str | None = None,
+        diff_sha: str | None = None,
+    ) -> VerdictRecord:
+        verdict_id = len(self.verdicts) + 900
+        now = self.clock.tick()
+        verdict = VerdictRecord(
+            id=verdict_id,
+            run_id=run_id,
+            checkpoint_id=checkpoint_id,
+            spawn_id=spawn_id,
+            review_mode=review_mode,
+            artifact_version_id=artifact_version_id,
+            git_head_sha=git_head_sha,
+            diff_sha=diff_sha,
+            decision=decision,
+            findings=tuple(
+                FindingRecord(
+                    id=verdict_id * 10 + n,
+                    verdict_id=verdict_id,
+                    code=f.code,
+                    severity=f.severity,
+                    root_domain=f.root_domain,
+                    anchor_path=f.anchor_path,
+                    anchor_quote=f.anchor_quote,
+                    summary=f.summary,
+                    status="raised",
+                    closed_by_spawn_id=None,
+                    overrule_reason=None,
+                    created_at=now,
+                )
+                for n, f in enumerate(findings)
+            ),
+            created_at=now,
+        )
+        self.verdicts.append(verdict)
+        return verdict
+
+    def list_verdicts(self, run_id: int, *, git_head_sha: str | None = None) -> list[VerdictRecord]:
+        return list(self.verdicts)
+
     def replace_run_scope_paths(self, run_id: int, globs: Sequence[str]) -> list[str]:
         self.scope = list(globs)
         return list(self.scope)
@@ -377,7 +437,7 @@ class _StubStore:
         return list(self.scope)
 
 
-Reply = str | ProviderResult
+Reply = str | ProviderResult | Callable[[SpawnSpec], str]
 
 
 class _ScriptedProvider:
@@ -398,6 +458,8 @@ class _ScriptedProvider:
         reply = queue.pop(0)
         if isinstance(reply, ProviderResult):
             return reply
+        if callable(reply):
+            reply = reply(spec)
         return ProviderResult(status="complete", output_text=reply, usage=TokenUsage())
 
     def prompts(self, role: str) -> list[str]:
@@ -493,6 +555,24 @@ class _Harness:
 
     def count(self, role: str) -> int:
         return sum(1 for s in self.store.spawns if s.role == role)
+
+
+def _approving_reviewer(spec: SpawnSpec) -> str:
+    """An `APPROVED` cold verdict whose manifest is computed from the staged packet."""
+    files = {
+        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in spec.cwd.iterdir()
+        if p.name != "artifacts.sha256"
+    }
+    primary = "prompts.md" if spec.phase == "prompts_review" else "spec.md"
+    return json.dumps(
+        {
+            "decision": "APPROVED",
+            "diff_sha": files[primary],
+            "artifacts_read": files,
+            "findings": [],
+        }
+    )
 
 
 def _keys(cp: Checkpoint) -> list[str]:
@@ -621,13 +701,20 @@ def test_design_model_parks_bound_to_the_latest_planning_spec(tmp_path: Path) ->
 
 def test_design_model_approve_leaves_the_gate(tmp_path: Path) -> None:
     h = _Harness(tmp_path)
-    _to_design_model(h)
+    design = _to_design_model(h)
     spawns_before = len(h.store.spawns)
     h.store.decide("approve")
+    h.provider.add("cold_reviewer", "spec_plan_review", _approving_reviewer)
+    h.provider.add("spellwright", "prompts", json.dumps({"prompts_md": PROMPTS_OK}))
+    h.provider.add("cold_reviewer", "prompts_review", _approving_reviewer)
     h.job()
-    assert {"status": "running", "phase": "spec_plan_review"} in h.store.updates
-    assert h.store.failed == ["spec_plan_review lands in prompt 07"]
-    assert len(h.store.spawns) == spawns_before
+    assert h.store.failed == []
+    after = h.store.spawns[spawns_before:]
+    assert (after[0].role, after[0].phase) == ("cold_reviewer", "spec_plan_review")
+    assert [s.phase for s in after].count("spec_plan_review") == 1
+    first_verdict = h.store.verdicts[0]
+    assert first_verdict.review_mode == "spec_plan"
+    assert first_verdict.artifact_version_id == design.artifact_version_id
 
 
 def test_revise_sends_every_note_to_the_next_architect(tmp_path: Path) -> None:
