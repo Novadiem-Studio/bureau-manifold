@@ -14,6 +14,9 @@ Completes all six engineering workflows (`bureau-lite`, `bug-fix`, `code-review`
 - **C2** `bug-fix` (repro artifact capture -> fix + regression test -> repro re-verify -> cold diff review) and `code-review` (read-only target diff cold audit).
 - **C3** Hard `allow_third_party_review` code gate in provider dispatch + Conductor token-share accounting assertion (`< 10%`, `AC-11`).
 
+## Carried issues
+- [#35](https://github.com/Novadiem-Studio/bureau-manifold/issues/35): store the provider's actual model id in `spawns.actual_model`, not the requested alias. Moved from `3a` on 2026-12-26 by the operator. It fits C3's token-share accounting, which needs to know which model really ran.
+
 ## Acceptance criteria owned
 `AC-10` and `AC-11`.
 
