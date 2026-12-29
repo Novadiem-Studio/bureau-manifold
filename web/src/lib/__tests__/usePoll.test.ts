@@ -380,6 +380,39 @@ describe("usePoll", () => {
     }
   });
 
+  it("is not expired when stopWhen finished the poll before the deadline", async () => {
+    const api = telemetryApi(() => ({ status: 200, body: telemetry }));
+    const { result } = mount({ intervalMs: BASE_MS, stopWhen: () => true, deadlineMs: 5000 });
+
+    await advance(0);
+    expect(vi.getTimerCount()).toBe(0); // no next load and no deadline left armed
+    await advance(6000);
+    expect(result.current.expired).toBe(false);
+    expect(api.requestLog).toHaveLength(1);
+  });
+
+  it("re-arms the deadline when refresh restarts a poll stopWhen finished", async () => {
+    let stop = true;
+    const api = telemetryApi(() => ({ status: 200, body: telemetry }));
+    const { result } = mount({ intervalMs: BASE_MS, stopWhen: () => stop, deadlineMs: 5000 });
+    await advance(0);
+    await advance(6000);
+    expect(result.current.expired).toBe(false);
+
+    stop = false;
+    act(() => result.current.refresh());
+    await advance(0);
+    expect(api.requestLog).toHaveLength(2);
+    // Loads at 1 s steps after the refresh, then expires 5 s after it, not 5 s after mount.
+    await advance(4999);
+    expect(result.current.expired).toBe(false);
+    expect(api.requestLog).toHaveLength(6);
+    await advance(1);
+    expect(result.current.expired).toBe(true);
+    await advance(5000);
+    expect(api.requestLog).toHaveLength(6);
+  });
+
   it("does nothing while disabled", async () => {
     const api = telemetryApi(() => ({ status: 200, body: telemetry }));
     const { result } = mount({ intervalMs: BASE_MS, enabled: false });

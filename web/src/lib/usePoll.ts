@@ -98,16 +98,24 @@ export function usePoll<T>(
       }
     };
 
-    const armDeadline = () => {
+    const clearDeadline = () => {
       if (deadlineTimer !== null) {
         clearTimeout(deadlineTimer);
         deadlineTimer = null;
       }
+    };
+
+    const armDeadline = () => {
+      clearDeadline();
       if (deadlineMs === undefined) {
         return;
       }
       deadlineTimer = setTimeout(() => {
         deadlineTimer = null;
+        // A poll stopWhen already finished is done, not expired.
+        if (halted) {
+          return;
+        }
         halted = true;
         clearTimer();
         controller?.abort();
@@ -145,6 +153,7 @@ export function usePoll<T>(
           setLoading(false);
           if (stopWhenRef.current?.(result) === true) {
             halted = true;
+            clearDeadline();
             return;
           }
           schedule();
@@ -195,9 +204,7 @@ export function usePoll<T>(
     return () => {
       disposed = true;
       clearTimer();
-      if (deadlineTimer !== null) {
-        clearTimeout(deadlineTimer);
-      }
+      clearDeadline();
       controller?.abort();
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
