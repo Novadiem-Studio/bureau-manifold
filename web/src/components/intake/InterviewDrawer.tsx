@@ -20,6 +20,7 @@ import type {
   ExternalContext,
   InterviewStart,
   InterviewStartBody,
+  Run,
   RunDecision,
   RunDetail,
   SlotAnswer,
@@ -31,6 +32,9 @@ import { useProjects } from "../../lib/useProjects";
 import { DEFAULT_WORKFLOW, WORKFLOW_IDS } from "../../lib/workflows";
 import type { DecideResult } from "../checkpoints/OptionButtons";
 import { Skeleton } from "../ui/Skeleton";
+import { loadWidget } from "../voice/loadWidget";
+import { VoiceInterview, type WidgetState } from "../voice/VoiceInterview";
+import { VoiceTrigger } from "../voice/VoiceTrigger";
 import { RatificationView, type RatificationData } from "./RatificationView";
 
 // The run phase interview_finish moves a run into (src/bureau/rules/interview.py).
@@ -124,13 +128,19 @@ const primaryButton =
 const secondaryButton =
   "rounded-md border border-line px-3 py-2 text-sm text-ink disabled:opacity-50";
 
+type StartMode = "text" | "voice";
+
 interface StartStepProps {
   open: boolean;
-  onStarted: (reply: InterviewStart) => void;
+  voiceAgentId: string | null;
+  onStarted: (reply: InterviewStart, mode: StartMode) => void;
 }
 
-/** Step 1: the run's identity. It starts an interview and never creates a run directly. */
-function StartStep({ open, onStarted }: StartStepProps) {
+/**
+ * Step 1: the run's identity. It starts an interview and never creates a run directly. The voice
+ * trigger, shown only when an agent id is configured, starts the same interview with the same body.
+ */
+function StartStep({ open, voiceAgentId, onStarted }: StartStepProps) {
   // Loads only while the drawer is open.
   const { state: projectsState, retry: retryProjects } = useProjects(open);
   const [projectSlug, setProjectSlug] = useState("");
@@ -138,8 +148,11 @@ function StartStep({ open, onStarted }: StartStepProps) {
   const [title, setTitle] = useState("");
   const [workflow, setWorkflow] = useState<WorkflowId>(DEFAULT_WORKFLOW);
   const [brief, setBrief] = useState("");
-  const [sending, setSending] = useState(false);
+  const [sending, setSending] = useState<StartMode | null>(null);
   const [error, setError] = useState<ErrorState>(null);
+  // State alone can let a second click through before React re-renders the disabled buttons.
+  const inFlight = useRef(false);
+  const formRef = useRef<HTMLFormElement>(null);
   const ids = {
     project: useId(),
     slug: useId(),
@@ -177,9 +190,9 @@ function StartStep({ open, onStarted }: StartStepProps) {
   }
   const selectedProject = projectSlug || (projects[0]?.slug ?? "");
 
-  const onSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (sending) {
+  // One start for both modes. A failed start reports here and loads nothing.
+  const begin = (mode: StartMode) => {
+    if (inFlight.current) {
       return;
     }
     const body: InterviewStartBody = {
@@ -191,16 +204,39 @@ function StartStep({ open, onStarted }: StartStepProps) {
     if (brief.trim() !== "") {
       body.initial_prompt = brief;
     }
-    setSending(true);
+    inFlight.current = true;
+    setSending(mode);
     setError(null);
-    startInterview(body).then(onStarted, (err: unknown) => {
-      setSending(false);
-      setError(errorFor(err));
-    });
+    startInterview(body).then(
+      (reply) => onStarted(reply, mode),
+      (err: unknown) => {
+        inFlight.current = false;
+        setSending(null);
+        setError(errorFor(err));
+      },
+    );
+  };
+
+  const onSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    begin("text");
+  };
+
+  // A plain button skips the form's own required-field check, so ask for it first.
+  const onVoice = () => {
+    if (formRef.current?.reportValidity() === false) {
+      return;
+    }
+    begin("voice");
   };
 
   return (
-    <form onSubmit={onSubmit} aria-label="Start text interview" className="flex flex-col gap-3">
+    <form
+      ref={formRef}
+      onSubmit={onSubmit}
+      aria-label="Start text interview"
+      className="flex flex-col gap-3"
+    >
       <div className="grid gap-3 md:grid-cols-2">
         <div className="flex flex-col gap-1">
           <label htmlFor={ids.project}>Project</label>
@@ -265,10 +301,16 @@ function StartStep({ open, onStarted }: StartStepProps) {
           className={inputClass}
         />
       </div>
-      <div>
-        <button type="submit" disabled={sending} aria-busy={sending} className={primaryButton}>
-          {sending ? "Starting..." : "Start text interview"}
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="submit"
+          disabled={sending !== null}
+          aria-busy={sending === "text"}
+          className={primaryButton}
+        >
+          {sending === "text" ? "Starting..." : "Start text interview"}
         </button>
+        <VoiceTrigger voiceAgentId={voiceAgentId} busy={sending !== null} onClick={onVoice} />
       </div>
       <ErrorBlock error={error} />
     </form>
@@ -473,17 +515,20 @@ type Step =
     }
   // `preloaded` after a finish; `detail` when a resume already read the run.
   | { kind: "ratify"; slug: string; preloaded?: RatificationData; detail?: RunDetail }
-  | { kind: "past"; slug: string; phase: string };
+  | { kind: "past"; slug: string; phase: string }
+  // A voice interview on the run step 1 created; the agent writes the sections over MCP.
+  | { kind: "voice"; run: Run; agentId: string; decisions: RunDecision[]; widget: WidgetState };
 
 interface DrawerBodyProps {
   open: boolean;
   resumeSlug: string | null;
+  voiceAgentId: string | null;
   onClose: () => void;
   // Nothing is left to do here: a build was queued, or the run is past the interview.
   onEnded: () => void;
 }
 
-function DrawerBody({ open, resumeSlug, onClose, onEnded }: DrawerBodyProps) {
+function DrawerBody({ open, resumeSlug, voiceAgentId, onClose, onEnded }: DrawerBodyProps) {
   const [step, setStep] = useState<Step>(
     resumeSlug === null ? { kind: "start" } : { kind: "loading", slug: resumeSlug },
   );
@@ -525,8 +570,29 @@ function DrawerBody({ open, resumeSlug, onClose, onEnded }: DrawerBodyProps) {
     return () => controller.abort();
   }, [loadSlug, onEnded]);
 
-  const onStarted = (reply: InterviewStart) => {
+  // Runs only after the voice trigger's start succeeded: the one place the widget script loads.
+  const loadVoiceWidget = (slug: string) => {
+    const settle = (widget: WidgetState) =>
+      setStep((prev) => (prev.kind === "voice" && prev.run.slug === slug ? { ...prev, widget } : prev));
+    loadWidget().then(
+      () => settle("ready"),
+      () => settle("error"),
+    );
+  };
+
+  const onStarted = (reply: InterviewStart, mode: StartMode) => {
     setExternalContext(reply.external_context);
+    if (mode === "voice" && voiceAgentId !== null) {
+      setStep({
+        kind: "voice",
+        run: reply.run,
+        agentId: voiceAgentId,
+        decisions: reply.decisions,
+        widget: "loading",
+      });
+      loadVoiceWidget(reply.run.slug);
+      return;
+    }
     round.current += 1;
     setStep({
       kind: "answers",
@@ -548,9 +614,30 @@ function DrawerBody({ open, resumeSlug, onClose, onEnded }: DrawerBodyProps) {
     }
   };
 
+  const ratification = (
+    slug: string,
+    extra: { preloaded?: RatificationData; detail?: RunDetail },
+  ) => (
+    <RatificationView
+      key={extra.preloaded?.checkpoint.id ?? "load"}
+      runSlug={slug}
+      preloaded={extra.preloaded}
+      runDetail={extra.detail}
+      onDecided={onDecided(slug)}
+      onClose={onClose}
+      onNoOpenGrill={(detail) => {
+        if (detail.run.phase === INTERVIEW_PHASE) {
+          toAnswers(slug, detail.decisions);
+        } else {
+          onEnded();
+        }
+      }}
+    />
+  );
+
   switch (step.kind) {
     case "start":
-      return <StartStep open={open} onStarted={onStarted} />;
+      return <StartStep open={open} voiceAgentId={voiceAgentId} onStarted={onStarted} />;
     case "loading":
       return <Skeleton label="Loading the interview" lines={5} />;
     case "load-error":
@@ -587,23 +674,25 @@ function DrawerBody({ open, resumeSlug, onClose, onEnded }: DrawerBodyProps) {
         />
       );
     case "ratify":
+      return ratification(step.slug, { preloaded: step.preloaded, detail: step.detail });
+    case "voice": {
+      const slug = step.run.slug;
       return (
-        <RatificationView
-          key={step.preloaded?.checkpoint.id ?? "load"}
-          runSlug={step.slug}
-          preloaded={step.preloaded}
-          runDetail={step.detail}
-          onDecided={onDecided(step.slug)}
-          onClose={onClose}
-          onNoOpenGrill={(detail) => {
-            if (detail.run.phase === INTERVIEW_PHASE) {
-              toAnswers(step.slug, detail.decisions);
-            } else {
-              onEnded();
-            }
+        <VoiceInterview
+          open={open}
+          agentId={step.agentId}
+          run={step.run}
+          initialDecisions={step.decisions}
+          widget={step.widget}
+          onRetryWidget={() => {
+            setStep((prev) => (prev.kind === "voice" ? { ...prev, widget: "loading" } : prev));
+            loadVoiceWidget(slug);
           }}
+          onFinishByText={(decisions) => toAnswers(slug, decisions)}
+          renderRatification={(detail) => ratification(slug, { detail })}
         />
       );
+    }
   }
 }
 
@@ -611,17 +700,19 @@ export interface InterviewDrawerProps {
   open: boolean;
   onClose: () => void;
   resumeSlug: string | null;
+  // The ElevenLabs agent id read at server start; null hides the voice trigger.
+  voiceAgentId: string | null;
 }
 
 const FOCUSABLE = "a[href], button, input, select, textarea";
 
 /**
- * "New Build Interview": the text interview and its written ratification. It stays mounted
+ * "New Build Interview": the text or voice interview and its written ratification. It stays mounted
  * while closed, so typed answers survive a close. Once nothing is left to do (a build queued,
  * or the run found past the interview) the next close resets it, and "Start a new interview"
  * resets it at any time.
  */
-export function InterviewDrawer({ open, onClose, resumeSlug }: InterviewDrawerProps) {
+export function InterviewDrawer({ open, onClose, resumeSlug, voiceAgentId }: InterviewDrawerProps) {
   const [session, setSession] = useState(0);
   const [ended, setEnded] = useState(false);
   // Set by "Start a new interview": ignore the resume target from then on.
@@ -715,6 +806,7 @@ export function InterviewDrawer({ open, onClose, resumeSlug }: InterviewDrawerPr
           key={session}
           open={open}
           resumeSlug={fresh ? null : resumeSlug}
+          voiceAgentId={voiceAgentId}
           onClose={close}
           onEnded={markEnded}
         />

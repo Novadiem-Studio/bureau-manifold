@@ -82,6 +82,7 @@ export function Console({ voiceAgentId }: ConsoleProps) {
         open={interviewOpen}
         onClose={closeInterview}
         resumeSlug={resumeSlug}
+        voiceAgentId={voiceAgentId}
       />
       <TokenDialog />
     </div>

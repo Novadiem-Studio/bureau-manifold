@@ -114,7 +114,7 @@ async function click(name: string | RegExp) {
 }
 
 function renderDrawer(resumeSlug: string | null = null) {
-  return render(<InterviewDrawer open onClose={() => {}} resumeSlug={resumeSlug} />);
+  return render(<InterviewDrawer open onClose={() => {}} resumeSlug={resumeSlug} voiceAgentId={null} />);
 }
 
 // `root` scopes the step 1 fields; the Console's New Build form has the same labels.
@@ -485,8 +485,8 @@ describe("text interview drawer", () => {
   it("sends nothing while closed", async () => {
     const api = installFakeApi([]);
     // Neither a resume nor a fresh drawer (which would load projects) reads anything while closed.
-    render(<InterviewDrawer open={false} onClose={() => {}} resumeSlug={SLUG} />);
-    render(<InterviewDrawer open={false} onClose={() => {}} resumeSlug={null} />);
+    render(<InterviewDrawer open={false} onClose={() => {}} resumeSlug={SLUG} voiceAgentId={null} />);
+    render(<InterviewDrawer open={false} onClose={() => {}} resumeSlug={null} voiceAgentId={null} />);
     await act(async () => {});
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(api.requestLog).toEqual([]);
