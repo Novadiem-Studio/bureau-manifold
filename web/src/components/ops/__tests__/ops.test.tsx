@@ -535,3 +535,136 @@ describe("Probe write coordination and refusals", () => {
     expect(within(alert).getByText("body.expected_status: Input should be less than or equal to 599")).toBeTruthy();
   });
 });
+
+const jsonReply = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+/** A probe list route whose n-th answer comes from `answer(n)` (1-based). */
+function listRoute(answer: (n: number) => Response | Promise<Response>): FakeRoute {
+  let n = 0;
+  return {
+    method: "GET",
+    path: PROBES_PATH,
+    raw: () => {
+      n += 1;
+      return answer(n);
+    },
+  };
+}
+
+describe("Probe write lock, reload failures and token waits", () => {
+  it("refuses a form save while a card write or its reload is pending, and marks only the busy control", async () => {
+    let releaseToggle: () => void = () => undefined;
+    let releaseReload: () => void = () => undefined;
+    let lists = 0;
+    const api = await renderPanel([
+      {
+        method: "POST",
+        path: PROBES_PATH,
+        raw: () =>
+          new Promise<Response>((resolve) => {
+            releaseToggle = () => resolve(jsonReply({ probe: { ...atlasHealth, enabled: false } }));
+          }),
+      },
+      listRoute((n) => {
+        lists = n;
+        if (n === 2) {
+          return new Promise<Response>((resolve) => {
+            releaseReload = () => resolve(jsonReply({ probes }));
+          });
+        }
+        return jsonReply({ probes });
+      }),
+      ...routes().filter((r) => r.path !== PROBES_PATH),
+    ]);
+    const posts = () => api.requestLog.filter((r) => r.method === "POST").length;
+    const form = fillForm({
+      slug: "atlas-api",
+      name: "Atlas API",
+      url: "https://api.atlas.invalid/ready",
+      status: "200",
+      enabled: true,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Disable atlas-health" }));
+    await waitFor(() => expect(posts()).toBe(1));
+    // Only the toggle that runs is busy.
+    expect(screen.getByRole("button", { name: "Disable atlas-health" }).getAttribute("aria-busy")).toBe("true");
+    expect(screen.getByRole("button", { name: "Delete atlas-health" }).getAttribute("aria-busy")).toBe("false");
+    expect(screen.getByRole("button", { name: "Enable atlas-docs" }).getAttribute("aria-busy")).toBe("false");
+    expect(screen.getByRole("button", { name: "Delete atlas-docs" }).getAttribute("aria-busy")).toBe("false");
+    expect(screen.getByRole("button", { name: "Run now" }).getAttribute("aria-busy")).toBe("false");
+
+    // A submit event reaches the form's handler even with its controls disabled: claim() refuses.
+    fireEvent.submit(form);
+    expect(posts()).toBe(1);
+
+    releaseToggle();
+    await waitFor(() => expect(lists).toBe(2));
+    // Written, reload pending: still refused.
+    fireEvent.submit(form);
+    expect(posts()).toBe(1);
+
+    releaseReload();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Disable atlas-health" }).matches(":disabled")).toBe(false),
+    );
+    expect(posts()).toBe(1);
+  });
+
+  it("a failed reload after a write releases the lock and shows the error with Retry", async () => {
+    const api = await renderPanel([
+      { method: "DELETE", path: "/v1/ops/probes/atlas-docs", response: { body: { deleted: true } } },
+      listRoute((n) => (n === 2 ? jsonReply({ error: "internal" }, 500) : jsonReply({ probes }))),
+      ...routes().filter((r) => r.path !== PROBES_PATH),
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Delete atlas-docs" }));
+
+    const panel = screen.getByRole("region", { name: "Health probes" });
+    const alert = await within(panel).findByRole("alert");
+    expect(alert.textContent).toContain("Could not reload probes.");
+    expect(alert.textContent).toContain(ERROR_MESSAGES.internal);
+    for (const name of ["Run now", "Disable atlas-health", "Delete atlas-health", "Delete atlas-docs"]) {
+      expect(screen.getByRole("button", { name }).matches(":disabled"), name).toBe(false);
+    }
+    const form = screen.getByRole("form", { name: "Add probe" });
+    expect(within(form).getByRole("button", { name: "Add probe" }).matches(":disabled")).toBe(false);
+
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry probes" }));
+    await waitFor(() => expect(probeLists(api)).toBe(3));
+    await waitFor(() => expect(within(panel).queryByRole("alert")).toBeNull());
+  });
+
+  it("the probe list waits on a 401 and loads once a token is saved", async () => {
+    await renderPanel([
+      listRoute((n) => (n === 1 ? jsonReply({ error: "unauthorized" }, 401) : jsonReply({ probes }))),
+      ...routes().filter((r) => r.path !== PROBES_PATH),
+    ]);
+    expect(await screen.findByText("Waiting for a bearer token to load probes.")).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Probes" })).toBeNull();
+    tokenStore.set("ops-test-token");
+    expect(await screen.findByRole("list", { name: "Probes" })).toBeTruthy();
+    expect(screen.queryByText("Waiting for a bearer token to load probes.")).toBeNull();
+  });
+
+  it("the routing panel waits on a 401 and loads once a token is saved", async () => {
+    let n = 0;
+    installFakeApi([
+      {
+        method: "GET",
+        path: ROUTING_PATH,
+        raw: () => {
+          n += 1;
+          return n === 1 ? jsonReply({ error: "unauthorized" }, 401) : jsonReply(routing);
+        },
+      },
+      ...routes().filter((r) => r.path !== ROUTING_PATH),
+    ]);
+    render(<OpsPanel />);
+    expect(await screen.findByText("Waiting for a bearer token to load the routing policy.")).toBeTruthy();
+    expect(screen.queryByRole("table", { name: "Model tiers" })).toBeNull();
+    tokenStore.set("ops-test-token");
+    expect(await screen.findByRole("table", { name: "Model tiers" })).toBeTruthy();
+    expect(screen.queryByText("Waiting for a bearer token to load the routing policy.")).toBeNull();
+  });
+});

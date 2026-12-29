@@ -12,7 +12,8 @@ import { isProbesDisabled } from "./probesDisabled";
 
 type ActionState =
   | { status: "idle" }
-  | { status: "pending"; label: string }
+  // `key` names the one control whose action runs: "run", "toggle:<slug>" or "delete:<slug>".
+  | { status: "pending"; key: string; label: string }
   | { status: "error"; message: string; details: string[] };
 
 const smallButton = "rounded-md border border-line px-3 py-1 text-sm text-ink disabled:opacity-50";
@@ -44,7 +45,7 @@ function ProbeFields({ probe }: { probe: Probe }) {
 
 /** Health probes: one card per probe as listed, with enable/disable, delete, Run now and add. */
 export function ProbeCards() {
-  const { value, error, waitingForToken, refresh } = useArtifactLoad(listProbes);
+  const { value, error, reloadError, waitingForToken, refresh } = useArtifactLoad(listProbes);
   // Held for the session: once the API says probes_disabled, add, toggle and run stay off.
   const [probesDisabled, setProbesDisabled] = useState(false);
   const [action, setAction] = useState<ActionState>({ status: "idle" });
@@ -55,14 +56,16 @@ export function ProbeCards() {
   // After a write, the cards hold the old probe fields until the reload lands. A toggle sends
   // those fields back, so it could undo a save made a moment ago: every write waits for it.
   const [awaitingReload, setAwaitingReload] = useState(false);
-  const [seenLoad, setSeenLoad] = useState({ value, error, waitingForToken });
+  const [seenLoad, setSeenLoad] = useState({ value, error, reloadError, waitingForToken });
   if (
     seenLoad.value !== value ||
     seenLoad.error !== error ||
+    seenLoad.reloadError !== reloadError ||
     seenLoad.waitingForToken !== waitingForToken
   ) {
-    // refresh() supersedes any older load, so a change after a write is the reload's answer.
-    setSeenLoad({ value, error, waitingForToken });
+    // refresh() supersedes any older load, so a change after a write is the reload's answer,
+    // a failed one included: the lock never outlives a reload that settled.
+    setSeenLoad({ value, error, reloadError, waitingForToken });
     if (awaitingReload) {
       setAwaitingReload(false);
     }
@@ -82,11 +85,11 @@ export function ProbeCards() {
     refresh();
   };
 
-  const act = (label: string, send: () => Promise<unknown>) => {
+  const act = (key: string, label: string, send: () => Promise<unknown>) => {
     if (!claim()) {
       return;
     }
-    setAction({ status: "pending", label });
+    setAction({ status: "pending", key, label });
     send().then(
       () => {
         setAction({ status: "idle" });
@@ -107,7 +110,7 @@ export function ProbeCards() {
   // Exactly the probe's own upsert fields, with `enabled` flipped. Never spread the probe: the
   // API refuses unknown keys such as `id` and the `last_*` results.
   const toggle = (probe: Probe) =>
-    act(`${probe.enabled ? "Disabling" : "Enabling"} ${probe.slug}...`, () =>
+    act(`toggle:${probe.slug}`, `${probe.enabled ? "Disabling" : "Enabling"} ${probe.slug}...`, () =>
       upsertProbe({
         slug: probe.slug,
         display_name: probe.display_name,
@@ -120,7 +123,9 @@ export function ProbeCards() {
   const pending = action.status === "pending";
   // Any write in flight, from a card or the form, or a reload still to land after one.
   const locked = pending || formSaving || awaitingReload;
+  const busy = (key: string) => pending && action.key === key;
   const failure = error === null ? null : describeError(error);
+  const reloadFailure = reloadError === null ? null : describeError(reloadError);
   const probes = value?.probes ?? null;
 
   return (
@@ -130,8 +135,8 @@ export function ProbeCards() {
         <button
           type="button"
           disabled={probesDisabled || locked}
-          aria-busy={pending}
-          onClick={() => act("Running probes...", () => runProbes())}
+          aria-busy={busy("run")}
+          onClick={() => act("run", "Running probes...", () => runProbes())}
           className={smallButton}
         >
           Run now
@@ -169,6 +174,14 @@ export function ProbeCards() {
           </button>
         </div>
       )}
+      {reloadFailure !== null && (
+        <div role="alert" className="flex flex-col items-start gap-1 text-danger">
+          <p>Could not reload probes. {reloadFailure.message} Showing the last list received.</p>
+          <button type="button" onClick={refresh} className={smallButton}>
+            Retry probes
+          </button>
+        </div>
+      )}
       {probes === null && failure === null && !waitingForToken && (
         <Skeleton label="Loading probes" lines={3} />
       )}
@@ -192,7 +205,7 @@ export function ProbeCards() {
                 <button
                   type="button"
                   disabled={probesDisabled || locked}
-                  aria-busy={pending}
+                  aria-busy={busy(`toggle:${probe.slug}`)}
                   aria-label={`${probe.enabled ? "Disable" : "Enable"} ${probe.slug}`}
                   onClick={() => toggle(probe)}
                   className={smallButton}
@@ -202,9 +215,13 @@ export function ProbeCards() {
                 <button
                   type="button"
                   disabled={locked}
-                  aria-busy={pending}
+                  aria-busy={busy(`delete:${probe.slug}`)}
                   aria-label={`Delete ${probe.slug}`}
-                  onClick={() => act(`Deleting ${probe.slug}...`, () => deleteProbe(probe.slug))}
+                  onClick={() =>
+                    act(`delete:${probe.slug}`, `Deleting ${probe.slug}...`, () =>
+                      deleteProbe(probe.slug),
+                    )
+                  }
                   className={smallButton}
                 >
                   Delete

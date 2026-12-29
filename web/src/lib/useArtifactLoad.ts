@@ -26,6 +26,9 @@ export interface ArtifactLoadState<T> {
   value: T | null;
   // A refusal (4xx) or the last transient failure (5xx, network); null once loaded.
   error: unknown;
+  // A reload (after `refresh`) failed transiently while the earlier value is still shown. It
+  // keeps retrying on usePoll's backoff; the next success clears this.
+  reloadError: unknown;
   // The load got a 401. It waits, sending nothing, and reloads once a token is saved.
   waitingForToken: boolean;
   // Load again now (the Retry button).
@@ -60,10 +63,16 @@ export function useArtifactLoad<T>(
   }, [waitingForToken, refresh]);
 
   if (data !== null && data.ok) {
-    return { value: data.value, error: null, waitingForToken: false, refresh };
+    return { value: data.value, error: null, reloadError: error, waitingForToken: false, refresh };
   }
   if (data !== null && !waitingForToken) {
-    return { value: null, error: data.error, waitingForToken: false, refresh };
+    return { value: null, error: data.error, reloadError: null, waitingForToken: false, refresh };
   }
-  return { value: null, error: waitingForToken ? null : error, waitingForToken, refresh };
+  return {
+    value: null,
+    error: waitingForToken ? null : error,
+    reloadError: null,
+    waitingForToken,
+    refresh,
+  };
 }
