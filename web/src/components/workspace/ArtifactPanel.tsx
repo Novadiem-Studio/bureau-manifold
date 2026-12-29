@@ -66,6 +66,8 @@ const LINE_CLASS: Readonly<Record<DiffLineKind, string>> = {
 
 const smallButton = "rounded-md border border-line px-3 py-1 text-sm text-ink";
 // A one-shot load: stop after the first success. Failures retry on the poll's backoff.
+// shortcut: a pair the API always refuses keeps retrying (backoff capped at 60 s) until the
+// operator picks another pair; stop on 4xx if that ever shows up as load.
 const once = () => true;
 
 interface ArtifactTarget {

@@ -589,6 +589,30 @@ describe("checkpoints in the workspace (AC-26)", () => {
     expect(decideBodies(api)).toEqual([{ decision: "revise" }]);
     expect(onGrillRevise).not.toHaveBeenCalled();
   });
+  it("keeps an open review, a draft and the loaded diff through a second run load", async () => {
+    const api = installFakeApi(grillRoutes());
+    render(<RunWorkspace slug={SLUG} onGrillRevise={vi.fn()} />);
+    const region = await workspace();
+    await within(region).findByLabelText("Diff v1 to v2");
+    await click(within(region).getByRole("button", { name: "Review spec" }));
+    const review = await within(region).findByRole("region", { name: `Spec review for ${SLUG}` });
+    await within(review).findByRole("heading", { name: "Written spec v2" });
+    fireEvent.change(within(region).getByLabelText("Message to the run"), {
+      target: { value: "Draft in progress" },
+    });
+
+    // A saved bearer makes the run poll load at once.
+    act(() => {
+      tokenStore.set("test-bearer-token");
+    });
+    await waitFor(() => expect(count(api, `GET ${RUN_PATH}`)).toBe(2));
+    expect(count(api, `GET ${SPEC_DIFF_PATH}`)).toBe(1);
+    expect(within(region).getByRole("heading", { name: "Written spec v2" })).toBeTruthy();
+    expect((within(region).getByLabelText("Message to the run") as HTMLTextAreaElement).value).toBe(
+      "Draft in progress",
+    );
+    expect(decideBodies(api)).toEqual([]);
+  });
 });
 
 describe("Zone 3 in the console", () => {
@@ -615,5 +639,60 @@ describe("Zone 3 in the console", () => {
     expect(within(card).getByRole("button", { pressed: true })).toBeTruthy();
     expect(card.className).toContain("border-accent");
     expect(count(api, `GET ${RUN_PATH}`)).toBe(1);
+  });
+
+  it("reopens the interview drawer after Request Edits on the workspace's grill review", async () => {
+    let revised = false;
+    const decisions = [
+      { key: "outcome", value: "Exports stay under the gateway timeout." },
+      { key: "scope", value: "The export endpoint only." },
+    ];
+    const interviewDetail: RunDetail = {
+      ...RAT,
+      run: { ...RAT.run, phase: "interview" },
+      checkpoints: [RAT.checkpoints[0]!, { ...GRILL, status: "resolved", decision_text: "revise" }],
+      decisions,
+    };
+    const api = installFakeApi([
+      { method: "GET", path: "/v1/ops/telemetry", response: { body: telemetry } },
+      { method: "GET", path: "/v1/projects", response: { body: projects } },
+      { method: "GET", path: BOARD_RUNS_PATHS.awaiting_human!, response: { body: { runs: [RAT.run] } } },
+      runRoute(() => (revised ? interviewDetail : RAT)),
+      diffRoute,
+      { method: "GET", path: SPEC_V2_PATH, response: { body: artifactV2 } },
+      {
+        method: "POST",
+        path: decidePath(GRILL.id),
+        handler: (request) => {
+          revised = true;
+          return {
+            body: {
+              checkpoint: {
+                ...GRILL,
+                status: "resolved",
+                decision_text: (request.body as { decision: string }).decision,
+              },
+              applied: true,
+            },
+          };
+        },
+      },
+      ...emptyZone2Routes(),
+    ]);
+    render(<Console voiceAgentId={null} />);
+    const card = await screen.findByRole("listitem", { name: `Run ${SLUG}` });
+    await click(within(card).getByRole("button", { pressed: false }));
+    const region = await workspace();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await click(within(region).getByRole("button", { name: "Review spec" }));
+    const review = await within(region).findByRole("region", { name: `Spec review for ${SLUG}` });
+    await click(await within(review).findByRole("button", { name: "Request Edits" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "New Build Interview" });
+    const outcome = (await within(dialog).findByLabelText("Outcome")) as HTMLTextAreaElement;
+    expect(outcome.value).toBe(decisions[0]!.value);
+    expect(decideBodies(api)).toEqual([{ decision: "revise" }]);
+    expect(calls(api)).not.toContain("POST /v1/interviews");
   });
 });
