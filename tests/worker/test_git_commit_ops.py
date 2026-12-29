@@ -241,6 +241,39 @@ def test_lone_carriage_return_does_not_split_an_added_line(tmp_path: Path) -> No
     assert "S1" in classify_risk_surfaces(snap.changed_paths, snap.diff_text)
 
 
+def test_non_utf8_path_is_listed_and_still_flags(tmp_path: Path) -> None:
+    """Built through the index, since some filesystems refuse a non-UTF-8 file name."""
+    repo = _init_repo(tmp_path / "work")
+    _commit(repo, "base")
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=str(repo),
+        input=b"create table t (id int);\n",
+        check=True,
+        capture_output=True,
+    ).stdout.strip()
+    subprocess.run(
+        [
+            "git",
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            b"100644," + blob + b",migrations/caf\xe9.sql",
+        ],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    _git(["commit", "-m", "latin-1 name"], repo)
+    sha = _git(["rev-parse", "HEAD"], repo).strip()
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    snap = manager.capture_commit_diff(repo, sha)
+
+    assert snap.changed_paths == ("migrations/caf\ufffd.sql",)
+    assert "S1" in classify_risk_surfaces(snap.changed_paths, "")
+
+
 @pytest.mark.parametrize("kind", ["worktree", "bare"])
 def test_carriage_return_in_a_path_is_kept(tmp_path: Path, kind: str) -> None:
     repo = _init_repo(tmp_path / "work")
