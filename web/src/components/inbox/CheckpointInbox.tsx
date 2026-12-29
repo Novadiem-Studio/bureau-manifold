@@ -33,10 +33,20 @@ export function CheckpointInbox({ onGrillRevise }: CheckpointInboxProps) {
   const { data, error, refresh } = usePoll(loadInbox, { intervalMs: INBOX_POLL_MS });
   // Held here, not in a row: the refresh after a decision drops the decided row.
   const [reviewSlug, setReviewSlug] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  // `pending` while the reload that follows the decide is still to land: the notice outlives that
+  // load (which drops the row) and clears on the next successful one.
+  const [notice, setNotice] = useState<{ text: string; pending: boolean } | null>(null);
+  const [seenData, setSeenData] = useState(data);
+  if (seenData !== data) {
+    setSeenData(data);
+    if (data !== null && notice !== null) {
+      setNotice(notice.pending ? { ...notice, pending: false } : null);
+    }
+  }
 
   const afterDecide = (slug: string, result: DecideResult) => {
-    setNotice(result.applied ? null : `Already decided elsewhere: ${slug}`);
+    setNotice(result.applied ? null : { text: `Already decided elsewhere: ${slug}`, pending: true });
+    // Supersedes any load in flight, so the next result is the post-decide one.
     refresh();
   };
 
@@ -73,9 +83,14 @@ export function CheckpointInbox({ onGrillRevise }: CheckpointInboxProps) {
         </div>
       )}
       {notice !== null && (
-        <p role="status" className="text-warn">
-          {notice}
-        </p>
+        <div className="flex items-baseline gap-2">
+          <p role="status" className="text-warn">
+            {notice.text}
+          </p>
+          <button type="button" onClick={() => setNotice(null)} className={smallButton}>
+            Dismiss
+          </button>
+        </div>
       )}
       {reviewSlug !== null && (
         <div
@@ -125,6 +140,7 @@ export function CheckpointInbox({ onGrillRevise }: CheckpointInboxProps) {
                 <OptionButtons
                   checkpoint={checkpoint}
                   onDecided={(_optionKey, result) => afterDecide(run.slug, result)}
+                  onRefresh={refresh}
                 />
               )}
             </li>

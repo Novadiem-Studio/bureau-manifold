@@ -271,6 +271,64 @@ describe("checkpoint inbox (AC-10, AC-25(iii))", () => {
     expect(screen.getByRole("status").textContent).toBe("Already decided elsewhere: atlas-push");
     expect(count(api, `GET ${INBOX_RUNS_PATH}`)).toBe(2);
     expect(decideBodies(api)).toEqual([{ decision: "approve" }]);
+
+    // The next successful load clears it. A saved bearer makes the poll load at once.
+    act(() => {
+      tokenStore.set("test-bearer-token");
+    });
+    await waitFor(() => expect(count(api, `GET ${INBOX_RUNS_PATH}`)).toBe(3));
+    await waitFor(() => expect(screen.queryByText(/Already decided elsewhere/)).toBeNull());
+  });
+
+  it("lets the operator dismiss the Already decided notice", async () => {
+    installFakeApi([
+      decideRoute(pushCp, false),
+      telemetryRoute,
+      { method: "GET", path: INBOX_RUNS_PATH, response: { body: { runs: [pushRun] } } },
+      { method: "GET", path: checkpointsPath(pushRun.slug), response: { body: { checkpoints: [pushCp] } } },
+    ]);
+    render(<CheckpointInbox onGrillRevise={vi.fn()} />);
+    await screen.findByText(`1 shown of ${OPEN_TOTAL} open`);
+    await click(within(row("external_action", "atlas-push")).getByRole("button", { name: "Approve the push" }));
+    await screen.findByText("Already decided elsewhere: atlas-push");
+
+    await click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText(/Already decided elsewhere/)).toBeNull();
+  });
+
+  it("offers Refresh on an inline 409 and reloads the inbox once", async () => {
+    let decided = false;
+    const replacement = { ...pushCp, id: 99, question: "Push again with the new head?" };
+    const api = installFakeApi([
+      {
+        method: "POST",
+        path: decidePath(pushCp.id),
+        handler: () => {
+          decided = true;
+          return { status: 409, body: { error: "wrong_phase" } };
+        },
+      },
+      telemetryRoute,
+      { method: "GET", path: INBOX_RUNS_PATH, response: { body: { runs: [pushRun] } } },
+      {
+        method: "GET",
+        path: checkpointsPath(pushRun.slug),
+        handler: () => ({ body: { checkpoints: [decided ? replacement : pushCp] } }),
+      },
+    ]);
+    render(<CheckpointInbox onGrillRevise={vi.fn()} />);
+    await screen.findByText(pushCp.question);
+
+    await click(within(row("external_action", "atlas-push")).getByRole("button", { name: "Approve the push" }));
+    const refreshButton = await within(row("external_action", "atlas-push")).findByRole("button", {
+      name: "Refresh",
+    });
+    expect(count(api, `GET ${INBOX_RUNS_PATH}`)).toBe(1);
+
+    await click(refreshButton);
+    expect(await screen.findByText(replacement.question)).toBeTruthy();
+    expect(screen.queryByText(pushCp.question)).toBeNull();
+    expect(count(api, `GET ${INBOX_RUNS_PATH}`)).toBe(2);
   });
 
   it("shows No open checkpoints for an empty fan-out, with M from telemetry", async () => {
