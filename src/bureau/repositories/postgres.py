@@ -1715,13 +1715,13 @@ class PostgresStore:
             if inserted is not None:
                 # Children only for a new scan: a repeat scan keeps what was first stored.
                 scan_id = int(inserted[0])
-                for code in sorted(set(surfaces)):
+                for code in dict.fromkeys(surfaces):
                     conn.execute(
                         "insert into bureau.commit_scan_surfaces (commit_scan_id, surface_code)"
                         " values (%s, %s)",
                         (scan_id, code),
                     )
-                for tag in sorted(set(risk_tags)):
+                for tag in dict.fromkeys(risk_tags):
                     conn.execute(
                         "insert into bureau.commit_scan_tags (commit_scan_id, tag_id)"
                         " values (%s, %s)",

@@ -149,6 +149,7 @@ def test_read_file_at_absent_present_and_oversize(tmp_path: Path, kind: str) -> 
     (repo / CONTEXT_PATH).write_text(text, encoding="utf-8")
     (repo / "docs").mkdir()
     (repo / "docs" / CONTEXT_PATH).write_text("nested\n", encoding="utf-8")
+    (repo / "binary.md").write_bytes(b"\xff\xfe not utf-8\n")
     with_file = _commit(repo, "add context file")
     if kind == "bare":
         target = tmp_path / "clone.git"
@@ -170,6 +171,8 @@ def test_read_file_at_absent_present_and_oversize(tmp_path: Path, kind: str) -> 
         manager.read_file_at(target, sha=with_file, path=CONTEXT_PATH, max_bytes=len(text))
     with pytest.raises(InvalidRequestError):
         manager.read_file_at(target, sha=with_file, path="docs", max_bytes=size)
+    with pytest.raises(InvalidRequestError):
+        manager.read_file_at(target, sha=with_file, path="binary.md", max_bytes=size)
 
 
 def test_read_base_tip_file_follows_the_origin_branch(tmp_path: Path) -> None:
