@@ -1,0 +1,15 @@
+{
+  "projects": [
+    {
+      "id": 3,
+      "slug": "atlas-service",
+      "github_repo": "acme-org/atlas-service",
+      "default_base_branch": "main",
+      "allow_third_party_review": false,
+      "ci_covers_full_suite": true,
+      "gates": [{ "name": "unit", "command": "make test", "local_only": false }],
+      "stack_tags": ["python"],
+      "created_at": "2026-12-01T09:00:00+00:00"
+    }
+  ]
+}

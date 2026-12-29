@@ -1,0 +1,83 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { installFakeApi } from "../../../../tests/fakeApi";
+import runsFixture from "../../../../tests/fixtures/runs.json";
+import { tokenStore } from "../../auth/token";
+import { ApiError, apiFetch } from "../client";
+import { listRuns } from "../endpoints";
+
+beforeEach(() => {
+  tokenStore.clear();
+});
+
+describe("apiFetch", () => {
+  it("sends no Authorization header before a token is set", async () => {
+    const api = installFakeApi([
+      { method: "GET", path: "/v1/runs?status=running&limit=50", response: { body: runsFixture } },
+    ]);
+
+    const body = await listRuns({ status: "running", limit: 50 });
+
+    expect(body.runs[0]?.slug).toBe("atlas-login-audit");
+    expect(api.requestLog).toHaveLength(1);
+    expect(api.requestLog[0]?.headers).not.toHaveProperty("authorization");
+  });
+
+  it("clears the token and notifies subscribers with null on a 401", async () => {
+    installFakeApi([
+      { method: "GET", path: "/v1/projects", response: { status: 401, body: { error: "unauthorized" } } },
+    ]);
+    tokenStore.set("stale-bearer");
+    const listener = vi.fn();
+    const unsubscribe = tokenStore.subscribe(listener);
+
+    const failure = apiFetch("GET", "/v1/projects");
+
+    await expect(failure).rejects.toBeInstanceOf(ApiError);
+    await expect(failure).rejects.toMatchObject({ status: 401, code: "unauthorized" });
+    expect(tokenStore.get()).toBeNull();
+    expect(listener).toHaveBeenCalledWith(null);
+    unsubscribe();
+  });
+
+  it("sends the bearer once a token is set", async () => {
+    const api = installFakeApi([{ method: "GET", path: "/v1/projects", response: { body: { projects: [] } } }]);
+
+    tokenStore.set("test-bearer-token");
+    await apiFetch("GET", "/v1/projects");
+
+    expect(api.requestLog[0]?.headers.authorization).toBe("Bearer test-bearer-token");
+  });
+
+  it("throws on any path that is not a relative /v1/ path", async () => {
+    const api = installFakeApi([]);
+
+    await expect(apiFetch("GET", "https://api.invalid/v1/runs")).rejects.toThrow();
+    await expect(apiFetch("GET", "/health")).rejects.toThrow();
+    expect(api.requestLog).toHaveLength(0);
+  });
+
+  it("turns a 422 into an ApiError carrying its fields", async () => {
+    installFakeApi([
+      {
+        method: "POST",
+        path: "/v1/runs",
+        response: {
+          status: 422,
+          body: { error: "invalid_request", fields: [{ loc: ["body", "slug"], msg: "Field required" }] },
+        },
+      },
+    ]);
+
+    await expect(apiFetch("POST", "/v1/runs", {})).rejects.toMatchObject({
+      status: 422,
+      code: "invalid_request",
+      fields: [{ loc: ["body", "slug"], msg: "Field required" }],
+    });
+  });
+
+  it("falls back to a generic code when the error body is not a Bureau error", async () => {
+    installFakeApi([{ method: "GET", path: "/v1/nowhere", response: { status: 404, body: { detail: "Not Found" } } }]);
+
+    await expect(apiFetch("GET", "/v1/nowhere")).rejects.toMatchObject({ status: 404, code: "http_error" });
+  });
+});
