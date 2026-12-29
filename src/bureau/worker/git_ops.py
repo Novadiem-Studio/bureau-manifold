@@ -89,6 +89,28 @@ def _git(args: list[str], *, cwd: Path | None = None, timeout_seconds: float = 1
     return proc.stdout
 
 
+def _git_bytes(
+    args: list[str], *, cwd: Path | None = None, timeout_seconds: float = 120.0
+) -> bytes:
+    """`_git` without text mode: raw stdout, so no locale decoding and no newline translation."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+            capture_output=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitOperationError(f"git {' '.join(args[:3])} timed out") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+        raise GitOperationError(f"git {' '.join(args[:3])} failed: {detail}")
+    return proc.stdout
+
+
 class GitWorktreeManager:
     """Manages bare mirrors under `mirrors_root` and isolated per-run worktrees."""
 
@@ -229,16 +251,28 @@ class GitWorktreeManager:
 
         `--no-renames` on both calls, whatever the local git config says, so a rename lists both
         the old and the new path and each side is scanned.
+
+        The patch and the names are read as bytes and decoded as UTF-8 with `errors="replace"`,
+        with no newline translation. A commit holding non-UTF-8 text is still scanned rather than
+        refused, and the decode can never unflag it: the S1..S5 keywords are ASCII, ASCII bytes
+        always decode as themselves, and U+FFFD is not a word character, so no `\b` match is
+        lost. Text mode would also turn a lone CR inside an added line into a new line without
+        its leading `+`, hiding whatever follows from the diff rules. `replace` (not
+        `surrogateescape`) keeps `diff_text` encodable, so `diff_sha` and later writes work.
         """
         head_sha = _git(["rev-parse", "--verify", f"{commit_sha}^{{commit}}"], cwd=worktree)
         head_sha = head_sha.strip()
         base_sha = _git(["rev-parse", "--verify", f"{head_sha}^1"], cwd=worktree).strip()
-        diff_text = _git(["diff", "--binary", "--no-renames", base_sha, head_sha], cwd=worktree)
+        diff_text = _git_bytes(
+            ["diff", "--binary", "--no-renames", base_sha, head_sha], cwd=worktree
+        ).decode("utf-8", errors="replace")
         # NUL-separated, so a path with unusual characters is not returned quoted.
-        names_raw = _git(
+        names_raw = _git_bytes(
             ["diff", "--name-only", "-z", "--no-renames", base_sha, head_sha], cwd=worktree
         )
-        changed_paths = tuple(p for p in names_raw.split("\0") if p)
+        changed_paths = tuple(
+            p.decode("utf-8", errors="replace") for p in names_raw.split(b"\0") if p
+        )
         diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
         return DiffSnapshot(
             base_sha=base_sha,
@@ -256,15 +290,17 @@ class GitWorktreeManager:
         not UTF-8, raises `InvalidRequestError` with fixed text.
         """
         commit = _git(["rev-parse", "--verify", f"{sha}^{{commit}}"], cwd=repo_path).strip()
-        listing = _git(
+        # Bytes, compared exactly: text mode would turn a CR in a name into a newline.
+        listing = _git_bytes(
             ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path],
             cwd=repo_path,
         )
+        wanted = path.encode("utf-8")
         entry: tuple[str, str] | None = None
-        for record in listing.split("\0"):
-            meta, sep, name = record.partition("\t")
-            if sep and name == path:
-                _mode, obj_type, obj_id = meta.split(" ", 2)
+        for record in listing.split(b"\0"):
+            meta, sep, name = record.partition(b"\t")
+            if sep and name == wanted:
+                _mode, obj_type, obj_id = meta.decode("ascii").split(" ", 2)
                 entry = (obj_type, obj_id)
         if entry is None:
             return None

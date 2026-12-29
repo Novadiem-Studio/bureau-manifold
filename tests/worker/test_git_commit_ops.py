@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from bureau.exceptions import InvalidRequestError
+from bureau.rules.risk_surfaces import classify_risk_surfaces
 from bureau.worker.git_ops import GitOperationError, GitWorktreeManager
 
 GITHUB_REPO = "acme-org/atlas-service"
@@ -209,3 +210,50 @@ def test_read_base_tip_file_absent_path_returns_tip_and_none(tmp_path: Path) -> 
 
     assert tip == _git(["rev-parse", "HEAD"], seed).strip()
     assert text is None
+
+
+def test_non_utf8_content_is_scanned_not_refused(tmp_path: Path) -> None:
+    """A Latin-1 byte on the flagged line decodes as U+FFFD and the line still flags S1."""
+    repo = _init_repo(tmp_path / "work")
+    _commit(repo, "base")
+    (repo / "notes.txt").write_bytes(b"caf\xe9 drop table users\n")
+    sha = _commit(repo, "latin-1 note")
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    snap = manager.capture_commit_diff(repo, sha)
+
+    assert snap.changed_paths == ("notes.txt",)
+    assert "+caf\ufffd drop table users" in snap.diff_text
+    assert "S1" in classify_risk_surfaces(snap.changed_paths, snap.diff_text)
+
+
+def test_lone_carriage_return_does_not_split_an_added_line(tmp_path: Path) -> None:
+    """Newline translation would turn the CR into a new line without the leading `+`."""
+    repo = _init_repo(tmp_path / "work")
+    _commit(repo, "base")
+    (repo / "notes.txt").write_bytes(b"note\rdrop table users\n")
+    sha = _commit(repo, "cr note")
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    snap = manager.capture_commit_diff(repo, sha)
+
+    assert "+note\rdrop table users\n" in snap.diff_text
+    assert "S1" in classify_risk_surfaces(snap.changed_paths, snap.diff_text)
+
+
+@pytest.mark.parametrize("kind", ["worktree", "bare"])
+def test_carriage_return_in_a_path_is_kept(tmp_path: Path, kind: str) -> None:
+    repo = _init_repo(tmp_path / "work")
+    _commit(repo, "base")
+    (repo / "a\rb.txt").write_text("cr path\n", encoding="utf-8")
+    sha = _commit(repo, "cr path")
+    if kind == "bare":
+        target = tmp_path / "clone.git"
+        _git(["clone", "--bare", str(repo), str(target)], tmp_path)
+    else:
+        target = repo
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    assert manager.capture_commit_diff(target, sha).changed_paths == ("a\rb.txt",)
+    assert manager.read_file_at(target, sha=sha, path="a\rb.txt", max_bytes=100) == "cr path\n"
+    assert manager.read_file_at(target, sha=sha, path="a\nb.txt", max_bytes=100) is None
