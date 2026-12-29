@@ -7,7 +7,7 @@ interface SkeletonProps {
 /** Placeholder bars for content whose shape is known. The container carries `aria-busy`. */
 export function Skeleton({ label, lines = 3 }: SkeletonProps) {
   return (
-    <div aria-busy="true" aria-label={label} className="flex flex-col gap-2">
+    <div role="group" aria-busy="true" aria-label={label} className="flex flex-col gap-2">
       {Array.from({ length: lines }, (_, i) => (
         <div key={i} aria-hidden="true" data-testid="skeleton-bar" className="skeleton-bar" />
       ))}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { tokenStore } from "../../lib/auth/token";
 
 /**
@@ -22,15 +22,50 @@ export function TokenDialog() {
     [],
   );
 
+  // Move focus into the dialog on open and hand it back to where it was on close.
   useEffect(() => {
-    if (open) {
-      inputRef.current?.focus();
+    if (!open) {
+      return;
     }
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    inputRef.current?.focus();
+    return () => {
+      if (previous !== null && previous.isConnected) {
+        previous.focus();
+      }
+    };
   }, [open]);
 
   if (!open) {
     return null;
   }
+
+  // Keep Tab and Shift+Tab inside the dialog; Escape closes it.
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setOpen(false);
+      return;
+    }
+    if (event.key !== "Tab") {
+      return;
+    }
+    const focusable = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>("input, button:not([disabled])"),
+    );
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (first === undefined || last === undefined) {
+      return;
+    }
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
 
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -48,6 +83,7 @@ export function TokenDialog() {
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        onKeyDown={onKeyDown}
         className="w-full max-w-sm rounded-lg border border-line bg-panel p-6"
       >
         <h2 id={titleId} className="text-base font-semibold">

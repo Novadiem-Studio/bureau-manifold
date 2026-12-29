@@ -53,4 +53,36 @@ describe("TokenDialog", () => {
     await act(() => listProjects());
     expect(api.requestLog[1]?.headers.authorization).toBe("Bearer test-bearer-token");
   });
+
+  it("holds focus inside while open and hands it back on close", async () => {
+    installFakeApi([
+      { method: "GET", path: "/v1/projects", response: { status: 401, body: { error: "unauthorized" } } },
+    ]);
+    render(
+      <>
+        <button type="button">Outside</button>
+        <TokenDialog />
+      </>,
+    );
+    const outside = screen.getByRole("button", { name: "Outside" });
+    outside.focus();
+
+    await act(async () => {
+      await expect(listProjects()).rejects.toMatchObject({ status: 401 });
+    });
+
+    const input = screen.getByLabelText("Bearer token");
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: "test-bearer-token" } });
+    const save = screen.getByRole("button", { name: "Save token" });
+    save.focus();
+    fireEvent.keyDown(save, { key: "Tab" });
+    expect(document.activeElement).toBe(input);
+    fireEvent.keyDown(input, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(save);
+
+    fireEvent.keyDown(save, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(outside);
+  });
 });

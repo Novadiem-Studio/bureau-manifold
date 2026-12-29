@@ -78,6 +78,39 @@ describe("apiFetch", () => {
     });
   });
 
+  it("clears the token on a 401 even when its body fails to read", async () => {
+    const broken = () =>
+      new ReadableStream({
+        start(controller) {
+          controller.error(new TypeError("connection dropped"));
+        },
+      });
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(broken(), { status: 401 })));
+    tokenStore.set("stale-bearer");
+
+    await expect(apiFetch("GET", "/v1/projects")).rejects.toMatchObject({ status: 401 });
+    expect(tokenStore.get()).toBeNull();
+
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(broken(), { status: 200 })));
+    await expect(apiFetch("GET", "/v1/projects")).rejects.toMatchObject({
+      status: 200,
+      code: "network_error",
+    });
+  });
+
+  it("clears the token on a 401 even when the body read is aborted", async () => {
+    const aborted = new ReadableStream({
+      start(controller) {
+        controller.error(new DOMException("aborted", "AbortError"));
+      },
+    });
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(aborted, { status: 401 })));
+    tokenStore.set("stale-bearer");
+
+    await expect(apiFetch("GET", "/v1/projects")).rejects.toMatchObject({ name: "AbortError" });
+    expect(tokenStore.get()).toBeNull();
+  });
+
   it("falls back to a generic code when the error body is not a Bureau error", async () => {
     installFakeApi([{ method: "GET", path: "/v1/nowhere", response: { status: 404, body: { detail: "Not Found" } } }]);
 

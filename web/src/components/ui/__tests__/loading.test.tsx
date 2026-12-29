@@ -33,7 +33,7 @@ describe("Skeleton", () => {
   it("hides its bars from assistive tech and marks its container busy", () => {
     render(<Skeleton label="Loading board" lines={2} />);
 
-    const container = screen.getByLabelText("Loading board");
+    const container = screen.getByRole("group", { name: "Loading board" });
     expect(container.getAttribute("aria-busy")).toBe("true");
     const bars = screen.getAllByTestId("skeleton-bar");
     expect(bars).toHaveLength(2);

@@ -45,15 +45,31 @@ function toApiError(status: number, body: unknown): ApiError {
   return new ApiError(status, HTTP_ERROR_CODE);
 }
 
-async function readJson(response: Response): Promise<{ ok: true; value: unknown } | { ok: false }> {
-  const text = await response.text();
+function isAbort(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
+type ReadResult = { ok: true; value: unknown } | { ok: false; code: string };
+
+// A body that fails mid-read is a network failure; one that is not JSON is a bad response.
+// Cancellation still rejects with the AbortError itself.
+async function readJson(response: Response): Promise<ReadResult> {
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (err: unknown) {
+    if (isAbort(err)) {
+      throw err;
+    }
+    return { ok: false, code: NETWORK_ERROR_CODE };
+  }
   if (text === "") {
     return { ok: true, value: null };
   }
   try {
     return { ok: true, value: JSON.parse(text) as unknown };
   } catch {
-    return { ok: false };
+    return { ok: false, code: BAD_RESPONSE_CODE };
   }
 }
 
@@ -86,22 +102,22 @@ export async function apiFetch<T>(
   try {
     response = await fetch(path, init);
   } catch (err: unknown) {
-    if (err instanceof DOMException && err.name === "AbortError") {
+    if (isAbort(err)) {
       throw err;
     }
     throw new ApiError(0, NETWORK_ERROR_CODE);
   }
 
-  const parsed = await readJson(response);
+  // Clear before reading the body, so a failed or aborted read cannot skip the invalidation.
   if (response.status === 401) {
     tokenStore.clear();
-    throw toApiError(401, parsed.ok ? parsed.value : null);
   }
+  const parsed = await readJson(response);
   if (!response.ok) {
     throw toApiError(response.status, parsed.ok ? parsed.value : null);
   }
   if (!parsed.ok) {
-    throw new ApiError(response.status, BAD_RESPONSE_CODE);
+    throw new ApiError(response.status, parsed.code);
   }
   // Cast: the API is first-party and `T` mirrors its serializer (see types.ts); no runtime schema.
   return parsed.value as T;
