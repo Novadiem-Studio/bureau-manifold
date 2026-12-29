@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { getArtifact, getRun } from "../../lib/api/endpoints";
 import type { Artifact, Checkpoint, RunDecision, RunDetail } from "../../lib/api/types";
 import { describeError } from "../../lib/errors";
@@ -20,6 +20,12 @@ interface RatificationViewProps {
   preloaded?: RatificationData;
   onDecided: (optionKey: string, result: DecideResult) => void;
   onClose?: () => void;
+  /**
+   * Called when a load finds no open grill checkpoint, with the run as just read, so a parent
+   * can follow the run's phase (back to the interview form, for one). The empty state shows
+   * unless the parent moves on.
+   */
+  onNoOpenGrill?: (detail: RunDetail) => void;
 }
 
 type LoadState =
@@ -41,11 +47,13 @@ function openGrill(detail: RunDetail): Checkpoint | null {
   return best;
 }
 
-async function loadRatification(slug: string, signal: AbortSignal): Promise<RatificationData | null> {
+type Loaded = { kind: "ready"; data: RatificationData } | { kind: "none"; detail: RunDetail };
+
+async function loadRatification(slug: string, signal: AbortSignal): Promise<Loaded> {
   const detail = await getRun(slug, signal);
   const checkpoint = openGrill(detail);
   if (checkpoint === null) {
-    return null;
+    return { kind: "none", detail };
   }
   // The exact version the checkpoint points at; never the latest spec as a stand-in.
   const listed = detail.artifacts.find((a) => a.id === checkpoint.artifact_version_id);
@@ -53,16 +61,27 @@ async function loadRatification(slug: string, signal: AbortSignal): Promise<Rati
     throw new SpecMissingError();
   }
   const { artifact } = await getArtifact(slug, "spec", "spec.md", listed.version_no, signal);
-  return { spec: artifact, checkpoint, decisions: detail.decisions };
+  return { kind: "ready", data: { spec: artifact, checkpoint, decisions: detail.decisions } };
 }
 
 /** Written spec ratification: decisions, the rendered spec and the checkpoint's own options. */
-export function RatificationView({ runSlug, preloaded, onDecided, onClose }: RatificationViewProps) {
+export function RatificationView({
+  runSlug,
+  preloaded,
+  onDecided,
+  onClose,
+  onNoOpenGrill,
+}: RatificationViewProps) {
   const [load, setLoad] = useState<LoadState>(
     preloaded ? { status: "ready", data: preloaded } : { status: "loading" },
   );
   const [buildQueued, setBuildQueued] = useState(false);
   const headingId = useId();
+  // The latest callback, read when a load lands, so a new parent closure never restarts a load.
+  const onNoOpenGrillRef = useRef(onNoOpenGrill);
+  useEffect(() => {
+    onNoOpenGrillRef.current = onNoOpenGrill;
+  }, [onNoOpenGrill]);
 
   const needsLoad = load.status === "loading";
   useEffect(() => {
@@ -71,7 +90,14 @@ export function RatificationView({ runSlug, preloaded, onDecided, onClose }: Rat
     }
     const controller = new AbortController();
     loadRatification(runSlug, controller.signal).then(
-      (data) => setLoad(data === null ? { status: "empty" } : { status: "ready", data }),
+      (loaded) => {
+        if (loaded.kind === "ready") {
+          setLoad({ status: "ready", data: loaded.data });
+          return;
+        }
+        setLoad({ status: "empty" });
+        onNoOpenGrillRef.current?.(loaded.detail);
+      },
       (err: unknown) => {
         if (controller.signal.aborted) {
           return;

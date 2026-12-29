@@ -35,6 +35,7 @@ import { RatificationView, type RatificationData } from "./RatificationView";
 
 // The run phase interview_finish moves a run into (src/bureau/rules/interview.py).
 const RATIFICATION_PHASE = "spec_ratification";
+const INTERVIEW_PHASE = "interview";
 
 // The five spec sections in the API's canonical order, each with its fixed prompt line.
 const SLOTS: readonly { slot: SpecSlot; label: string; prompt: string }[] = [
@@ -439,6 +440,9 @@ function AnswersStep(props: AnswersStepProps) {
               id={id}
               rows={3}
               value={values[slot]}
+              // Finish snapshots the sections it sends; an edit typed after that would be lost.
+              // A save keeps edits: anything typed during it stays changed for the next turn.
+              disabled={busy === "finishing"}
               aria-describedby={`${id}-prompt`}
               onChange={(event) => {
                 const next = event.target.value;
@@ -516,6 +520,12 @@ function DrawerBody({ open, resumeSlug, onClose, onBuildQueued }: DrawerBodyProp
   // Bumped on every return to step 2, so a revise starts the form from the API's decisions.
   const round = useRef(0);
 
+  // A run back in the interview phase (revised elsewhere, found on a Refresh) goes to the form.
+  const toAnswers = (slug: string, decisions: RunDecision[]) => {
+    round.current += 1;
+    setStep({ kind: "answers", slug, round: round.current, decisions, missing: null });
+  };
+
   // Resume and revise both reload the run; nothing loads while the drawer is closed.
   const loadSlug = open && step.kind === "loading" ? step.slug : null;
   useEffect(() => {
@@ -529,14 +539,7 @@ function DrawerBody({ open, resumeSlug, onClose, onBuildQueued }: DrawerBodyProp
           setStep({ kind: "ratify", slug: loadSlug });
           return;
         }
-        round.current += 1;
-        setStep({
-          kind: "answers",
-          slug: loadSlug,
-          round: round.current,
-          decisions: detail.decisions,
-          missing: null,
-        });
+        toAnswers(loadSlug, detail.decisions);
       },
       (err: unknown) => {
         if (!controller.signal.aborted) {
@@ -609,6 +612,11 @@ function DrawerBody({ open, resumeSlug, onClose, onBuildQueued }: DrawerBodyProp
           preloaded={step.preloaded}
           onDecided={onDecided(step.slug)}
           onClose={onClose}
+          onNoOpenGrill={(detail) => {
+            if (detail.run.phase === INTERVIEW_PHASE) {
+              toAnswers(step.slug, detail.decisions);
+            }
+          }}
         />
       );
   }

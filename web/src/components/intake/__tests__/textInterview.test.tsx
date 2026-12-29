@@ -11,6 +11,7 @@ import { tokenStore } from "../../../lib/auth/token";
 import { Console } from "../../Console";
 import { InterviewDrawer } from "../InterviewDrawer";
 import { RatificationView } from "../RatificationView";
+import { SpecMarkdown } from "../SpecMarkdown";
 
 const SLUG = startFixture.run.slug;
 const XSS = "<img src=x onerror=alert(1)>";
@@ -428,6 +429,39 @@ describe("text interview drawer", () => {
     expect(calls(api)).toEqual([`GET ${RUN_PATH}`, `POST ${FINISH_PATH}`]);
   });
 
+  it("locks the sections while finishing and unlocks them when finish fails", async () => {
+    const reply = deferred<Response>();
+    installFakeApi([
+      projectsRoute,
+      startRoute,
+      answersRoute(),
+      { method: "POST", path: FINISH_PATH, raw: () => reply.promise },
+    ]);
+    renderDrawer();
+    await startInterview();
+    for (const slot of SLOT_ORDER) {
+      setSlot(slot, ANSWERS[slot]);
+    }
+    await click("Save answers");
+    await screen.findByText("Still needed: nothing. Every section has an answer.");
+
+    await click("Finish and draft spec");
+    for (const slot of SLOT_ORDER) {
+      expect(slotBox(slot)).toHaveProperty("disabled", true);
+    }
+
+    await act(async () => {
+      reply.resolve(jsonResponse({ error: "wrong_phase" }, 409));
+    });
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "The run is not in a phase that allows this action.",
+    );
+    for (const slot of SLOT_ORDER) {
+      expect(slotBox(slot)).toHaveProperty("disabled", false);
+    }
+    expect(slotBox("scope").value).toBe(ANSWERS.scope);
+  });
+
   it("sends nothing while closed", async () => {
     const api = installFakeApi([]);
     render(<InterviewDrawer open={false} onClose={() => {}} resumeSlug={SLUG} />);
@@ -482,6 +516,54 @@ describe("option replies", () => {
       await screen.findByText("This run has no written spec waiting for ratification."),
     ).toBeTruthy();
     expect(calls(api)).not.toContain("POST /v1/runs");
+  });
+});
+
+describe("refresh follows the run's phase", () => {
+  it("returns to the prefilled form when a refresh finds the run back in the interview", async () => {
+    installFakeApi([
+      projectsRoute,
+      startRoute,
+      answersRoute(),
+      finishV1Route,
+      { method: "POST", path: DECIDE_PATH, response: { status: 409, body: { error: "wrong_phase" } } },
+    ]);
+    renderDrawer();
+    await startInterview();
+    await answerAllAndFinish();
+    await click("Ratify Spec & Start Build");
+    await screen.findByRole("alert");
+
+    // Revised from another channel: the grill is resolved and the run is in the interview again.
+    const revised = {
+      ...runRatification,
+      run: { ...runRatification.run, status: "awaiting_human", phase: "interview" },
+      checkpoints: [runRatification.checkpoints[0]],
+      decisions: allDecisions,
+    };
+    const api = installFakeApi([{ method: "GET", path: RUN_PATH, response: { body: revised } }]);
+    await click("Refresh");
+
+    expect(await screen.findByLabelText(LABELS.non_goals)).toBeTruthy();
+    for (const slot of SLOT_ORDER) {
+      expect(slotBox(slot).value).toBe(ANSWERS[slot]);
+    }
+    expect(screen.queryByText("This run has no written spec waiting for ratification.")).toBeNull();
+    expect(calls(api)).toEqual([`GET ${RUN_PATH}`]);
+  });
+});
+
+describe("SpecMarkdown", () => {
+  it("renders image syntax as a plain link: no img element and no request", async () => {
+    const api = installFakeApi([]);
+    const { container } = render(
+      <SpecMarkdown source={"Before ![x](https://tracker.invalid/p.png) after"} />,
+    );
+    await act(async () => {});
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("a")?.textContent).toBe("x");
+    expect(container.textContent).toBe("Before !x after\n");
+    expect(api.requestLog).toEqual([]);
   });
 });
 

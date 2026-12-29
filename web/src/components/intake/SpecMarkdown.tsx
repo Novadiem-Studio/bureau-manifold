@@ -5,6 +5,10 @@ import { useMemo } from "react";
 
 // html: false escapes raw HTML in the source; linkify: false keeps bare text from becoming links.
 const markdown = new MarkdownIt({ html: false, linkify: false });
+// No images: spec text comes from interview answers (voice included), and a remote image would
+// make the operator's browser fetch whatever URL an answer names. `![alt](url)` renders as "!"
+// followed by an ordinary link, which loads nothing until clicked.
+markdown.disable("image");
 
 // Tailwind's preflight flattens headings and lists, so the rendered elements are styled here.
 const proseClass =
@@ -17,9 +21,10 @@ interface SpecMarkdownProps {
 /** Renders spec Markdown. The only component in web/ that sets inner HTML. */
 export function SpecMarkdown({ source }: SpecMarkdownProps) {
   const html = useMemo(() => markdown.render(source), [source]);
-  // shortcut: trust boundary. The spec text is operator-written slot content, so markdown-it
-  // with html: false (raw HTML escaped, its default link validation dropping javascript: and
-  // similar URLs) is what keeps it inert. Markdown image syntax still renders an img that loads
-  // its URL; add a sanitizer or an image rule if specs ever hold third-party text.
+  // shortcut: trust boundary. Spec text is interview answer content, typed or spoken, so treat it
+  // as untrusted. What keeps it inert is markdown-it with html: false (raw HTML escaped), its
+  // default link validation (javascript: and similar URLs dropped) and the image rule turned
+  // off (no img, so nothing loads by itself). There is no general sanitizer: add one before
+  // enabling any rule that emits markup or fetches a URL.
   return <div className={proseClass} dangerouslySetInnerHTML={{ __html: html }} />;
 }
