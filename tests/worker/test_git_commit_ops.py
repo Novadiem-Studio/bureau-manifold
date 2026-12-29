@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import locale
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -60,6 +62,20 @@ def _stage_entry(repo: Path, path: bytes, obj_id: bytes, *, mode: bytes) -> None
         check=True,
         capture_output=True,
     )
+
+
+def _default_text_encoding(monkeypatch: pytest.MonkeyPatch, encoding: str) -> None:
+    """Make `encoding` Python's default text encoding for the rest of the test.
+
+    Patched in-process: `LC_ALL` on a git call changes git, not Python's decode. UTF-8 mode
+    (on by default under a C or POSIX locale) ignores the locale, so it is switched off too;
+    every other flag keeps its real value.
+    """
+    real = sys.flags
+    names = [n for n in dir(real) if not n.startswith("_") and not n.startswith("n_")]
+    flags = {n: getattr(real, n) for n in names if n not in ("count", "index")}
+    monkeypatch.setattr(sys, "flags", SimpleNamespace(**{**flags, "utf8_mode": 0}))
+    monkeypatch.setattr(locale, "getencoding", lambda: encoding)
 
 
 def _manager(tmp_path: Path, origin: Path) -> GitWorktreeManager:
@@ -228,18 +244,13 @@ def test_read_file_at_keeps_crlf_and_lone_cr(tmp_path: Path, kind: str) -> None:
 def test_read_file_at_utf8_refusal_ignores_the_locale(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Under a Latin-1 default every byte decodes, so only a strict UTF-8 decode refuses.
-
-    Patched in-process rather than through the env: `LC_ALL` on the git call changes git, not
-    Python's decode. (Under `PYTHONUTF8=1` text mode ignores the locale, so there this test
-    still passes but loses its power.)
-    """
+    """Under a Latin-1 default every byte decodes, so only a strict UTF-8 decode refuses."""
     repo = _init_repo(tmp_path / "work")
     (repo / "binary.md").write_bytes(b"\xff\xfe not utf-8\n")
     (repo / "accented.md").write_text("caf\u00e9\n", encoding="utf-8")
     sha = _commit(repo, "mixed encodings")
     manager = _manager(tmp_path, tmp_path / "unused")
-    monkeypatch.setattr(locale, "getencoding", lambda: "iso8859-1")
+    _default_text_encoding(monkeypatch, "iso8859-1")
 
     with pytest.raises(InvalidRequestError, match="not valid UTF-8"):
         manager.read_file_at(repo, sha=sha, path="binary.md", max_bytes=100)
@@ -258,6 +269,24 @@ def test_text_mode_reads_still_translate_newlines(tmp_path: Path) -> None:
 
     assert "\r" not in snap.diff_text
     assert "+one\n" in snap.diff_text and "two\nthree\n" in snap.diff_text
+
+
+def test_text_mode_reads_decode_with_the_locale_strictly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`capture_diff` keeps text mode's decode: the default encoding, and strict."""
+    repo = _init_repo(tmp_path / "work")
+    base = _commit(repo, "base")
+    (repo / "notes.txt").write_bytes(b"caf\xe9\n")
+    _commit(repo, "latin-1 note")
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    _default_text_encoding(monkeypatch, "utf-8")
+    with pytest.raises(UnicodeDecodeError):
+        manager.capture_diff(repo, base_sha=base)
+
+    _default_text_encoding(monkeypatch, "iso8859-1")
+    assert "+caf\u00e9\n" in manager.capture_diff(repo, base_sha=base).diff_text
 
 
 def test_read_base_tip_file_follows_the_origin_branch(tmp_path: Path) -> None:
