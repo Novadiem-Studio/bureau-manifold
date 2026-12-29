@@ -353,9 +353,25 @@ describe("text interview drawer", () => {
 
     // Clearing a saved section is a blank value: it is not sent (the API refuses blanks).
     setSlot("scope", "  \n ");
+    expect(
+      screen.getByText("A saved section cannot be cleared; the API keeps its last answer for: Scope."),
+    ).toBeTruthy();
     await click("Save answers");
     expect(screen.getByText("No section changed since the last save.")).toBeTruthy();
     expect(bodiesFor(api, "POST", ANSWERS_PATH)).toHaveLength(1);
+  });
+
+  it("resumes a run already at ratification on the written spec it points at", async () => {
+    const artifactPath = `/v1/runs/${SLUG}/artifacts/spec/spec.md?version_no=2`;
+    const api = installFakeApi([
+      { method: "GET", path: RUN_PATH, response: { body: runRatification } },
+      { method: "GET", path: artifactPath, response: { body: artifactV2 } },
+    ]);
+    renderDrawer(SLUG);
+
+    expect(await screen.findByRole("heading", { name: "Written spec v2" })).toBeTruthy();
+    expect(screen.queryByLabelText(LABELS.outcome)).toBeNull();
+    expect(calls(api)).toEqual([`GET ${RUN_PATH}`, `GET ${RUN_PATH}`, `GET ${artifactPath}`]);
   });
 
   it("keeps a refused section dirty and shows the mapped error", async () => {

@@ -403,6 +403,10 @@ function AnswersStep(props: AnswersStepProps) {
 
   const canFinish = missing === null || missing.length === 0;
   const pending = busy !== null;
+  // A blank answer is never sent, so a saved section emptied here keeps its saved text.
+  const cleared = SLOTS.filter(
+    ({ slot }) => tidy(values[slot]) === "" && tidy(saved[slot]) !== "",
+  ).map(({ label }) => label);
 
   return (
     <div className="flex flex-col gap-4">
@@ -445,6 +449,12 @@ function AnswersStep(props: AnswersStepProps) {
           </div>
         );
       })}
+      {cleared.length > 0 && (
+        <p className="text-warn">
+          A saved section cannot be cleared; the API keeps its last answer for:{" "}
+          {cleared.join(", ")}.
+        </p>
+      )}
       <div role="status" aria-label="Still needed" className="text-ink-muted">
         {missing === null
           ? "Still needed: known after the next save."
