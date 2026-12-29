@@ -5,7 +5,7 @@ When this file grows past ~120 lines, rotate older ticks into `HANDOFF.md`.
 
 ## Active Run
 
-None. `3a` merged 2026-12-26 10:16 MST (`414631e`, PR #52). Next in sequence: **`2c`** (`runs/2c-web-console-and-voice.md`), not launched; waits for the operator's go and a fresh Envoy.
+None. `2c` merged 2026-12-29 05:24 MST (`0ba15db`). Next is `3b`, waiting for the operator's go.
 
 ## Parallel Eval
 
@@ -13,6 +13,10 @@ None. Held-out replay trials wait until `4a` (`ops/replay.py`) lands and the ope
 
 ## Latest Tick
 
+2026-12-29 05:24 MST: `2c` merged (`0ba15db`) after the Envoy's second-pass cold Challenger PROCEED (0 blockers, 4 warnings), paired with the green final gate on `fe125b4` (whole-PR review 07-2 PROCEED). CI `verify` 1297 passed, `web` 217 passed. Follow-ups #64 to #73 filed. coderabbit-gate reported no CodeRabbit review (app not active on the repo, as for every earlier run; #71). Usage weekly all models 75%, Fable 82%; resets 1 pm Tue. `2c` checkpoint history moved to the run card.
+2026-12-28 23:45 MST: operator (relayed by the parent session): "It's only at 81%. It's going to reset tomorrow anyway. It's fine to run it out."
+2026-12-27 23:36 MST: `2c` found stopped since 2026-12-26 22:02 MST (an app restart killed the Delegate, Conductor and Architect mid-spec); resumed from `state.json`.
+2026-12-26 21:42 MST: Envoy adopted, `2c` launched. Usage weekly 50%, no 5-hour window open.
 2026-12-26 10:16 MST: `3a` merged (`414631e`) after the Envoy's second-pass cold Challenger PROCEED (0 blockers, 5 warnings), paired with the green final gate on `ccdd5a0`. PR body Risks corrected before merge. Follow-ups #53 to #59 filed, #33 closed. Loopback test container torn down. Usage weekly 37%.
 2026-12-26 10:15 MST: terminal checkpoint 06 verified by the Envoy: PR #52 ready on `ccdd5a0`, CI green (run 51978165993, 1293 passed), final gate in CI mode with final_gate true, cold review 06-1 proceed (hash match with `git diff 390a945..ccdd5a0`), terminal-pairing paired, main untouched, cleanroom grep clean. Envoy second-pass Challenger started on `ccdd5a0`.
 2026-12-26 09:55 MST: checkpoint 05 (P3 integration) PROCEED, gate green in CI mode on `dfc4038` (1293 passed, 0 skipped; 1180 + 113 skipped without DB), scope clean (38 allowed paths), regression PASS 01-08, Delegate evidence staged as named reviewer artifacts, cold review 05-1 verified (hash match). AC-8 proven on Postgres; AC-9 proven at worker level. Usage weekly 37%.
@@ -41,4 +45,4 @@ None. Held-out replay trials wait until `4a` (`ops/replay.py`) lands and the ope
 
 ## Outstanding
 
-- Open follow-ups: #7, #10, #11 (from `2a`); #9 and #20 to #26 (from `2b`); #31 to #47 (from `2d`). #9, #20, #21, #24, #25, #44 and #47 belong with plan 08 (`4b`); #40 and #46 with `3b`; the report gaps #31, #32 and #34 to #39 and #45 with `3b` or `4a` as each issue says (#33 closed by `3a`). From `3a`: #53 to #56, #58 and #59 (mostly `3b`); #57 is an operator decision.
+- Open follow-ups: #7, #10, #11 (from `2a`); #9 and #20 to #26 (from `2b`); #31 to #47 (from `2d`). #9, #20, #21, #24, #25, #44 and #47 belong with plan 08 (`4b`); #40 and #46 with `3b`; the report gaps #31, #32 and #34 to #39 and #45 with `3b` or `4a` as each issue says (#33 closed by `3a`). From `3a`: #53 to #56, #58 and #59 (mostly `3b`); #57 is an operator decision. From `2c`: #64 to #71 and #73 (#69 with plan 08, `4b`); #72 is an operator decision. #35 moved to `3b` on 2026-12-26.
