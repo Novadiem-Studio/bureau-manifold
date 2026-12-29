@@ -1,0 +1,430 @@
+"""`bureau-lite` driver: per-commit risk scan, unit cold review, phase-boundary coverage (D-1..D-5).
+
+`drive` runs one phase per run (D-1):
+
+- `queued`: tag pre-check at the mirror's base-branch tip (a malformed block refuses the run
+  before any issue, branch or PR), then `setup_delivery`.
+- `coding`: the reused coder pass, which leaves the run in `local_gates`.
+- `risk_scan` (`local_gates` is treated as `risk_scan`): read the tags at `base_sha` (the
+  authoritative read, so the coder cannot weaken them) and scan every listed commit without a row.
+- `unit_review`: one cold review of `next_review_window`, when there is one. The window always
+  runs to HEAD, so a pass reviews at most once; a gap left after an approval (an unresolvable
+  range) is caught at the boundary, never retried in a loop.
+- `phase_gates`: the reused local gates at HEAD.
+- `phase_boundary`: `close_phase`. A coverage gap parks at its own `genuine_fork`
+  (`awaiting_boundary_adjudication`); `retry` there resumes at `risk_scan` with no coder spawn.
+
+BLOCKED reviews, red gates and a dirty tree bounce to `coding` while the coder budget lasts, then
+park at the bounce-exhaustion fork (`awaiting_adjudication`), whose `retry` resumes at `coding`.
+Each step writes its phase as it starts, so a restarted job resumes there and every spawn is
+stamped with it.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import Final
+
+from bureau.exceptions import BureauError, GatePairingError, InvalidRequestError
+from bureau.models import CheckpointOption, CommitScan, Project, Run
+from bureau.providers.base import GuaranteedSpawnRunner
+from bureau.repositories.protocols import Store
+from bureau.rules.coverage import (
+    COVERAGE_REVIEW_MODE,
+    CoverageReport,
+    ReviewEvidence,
+    assert_phase_coverage,
+    check_phase_coverage,
+    covered_commits,
+    next_review_window,
+    verdict_range,
+)
+from bureau.rules.pairing import PASSING_DECISIONS
+from bureau.rules.risk_surfaces import (
+    MAX_RISK_TAGS_BYTES,
+    RISK_TAGS_PATH,
+    parse_risk_tags,
+    scan_commit,
+)
+from bureau.rules.routing import resolve_role_model
+from bureau.worker.git_ops import GitOperationError, GitWorktreeManager
+from bureau.worker.stager import run_cold_diff_review
+from bureau.worker.workflows.build_steps import BuildHost
+from bureau.worker.workflows.planning import Heartbeat
+
+# Same budget as `build-review-cold` (`runner.MAX_CODER_BOUNCES`; a test pins the two equal).
+# Not imported from `runner`, which imports this module.
+MAX_CODER_BOUNCES: Final = 2
+
+PHASE_QUEUED: Final = "queued"
+PHASE_CODING: Final = "coding"
+PHASE_LOCAL_GATES: Final = "local_gates"
+PHASE_RISK_SCAN: Final = "risk_scan"
+PHASE_UNIT_REVIEW: Final = "unit_review"
+PHASE_PHASE_GATES: Final = "phase_gates"
+PHASE_BOUNDARY: Final = "phase_boundary"
+PHASE_AWAITING_ADJUDICATION: Final = "awaiting_adjudication"
+PHASE_AWAITING_BOUNDARY: Final = "awaiting_boundary_adjudication"
+PHASE_AWAITING_MERGE: Final = "awaiting_merge_approval"
+
+BUREAU_LITE_PHASES: Final = frozenset(
+    {
+        PHASE_QUEUED,
+        PHASE_CODING,
+        PHASE_LOCAL_GATES,
+        PHASE_RISK_SCAN,
+        PHASE_UNIT_REVIEW,
+        PHASE_PHASE_GATES,
+        PHASE_BOUNDARY,
+        PHASE_AWAITING_ADJUDICATION,
+        PHASE_AWAITING_BOUNDARY,
+        PHASE_AWAITING_MERGE,
+    }
+)
+_POST_CODER_PHASES: Final = frozenset(
+    {PHASE_LOCAL_GATES, PHASE_RISK_SCAN, PHASE_UNIT_REVIEW, PHASE_PHASE_GATES, PHASE_BOUNDARY}
+)
+
+UNIT_PATCH_NAME: Final = "unit.patch"
+# Until prompt 05 lands the merge unlock, a passing boundary stops here: no untested merge path.
+MERGE_UNLOCK_PENDING: Final = "bureau-lite merge unlock pending"
+UNKNOWN_PHASE: Final = "bureau-lite run is in a phase this workflow does not own"
+UNDECODABLE_WINDOW: Final = "unit review window diff is not valid text; cannot stage it for review"
+WINDOW_HEAD_MOVED: Final = "worktree HEAD does not match the unit review window head"
+
+_BOUNDARY_OPTIONS: Final = (
+    CheckpointOption(ordinal=1, option_key="retry", label="Rescan and review again"),
+    CheckpointOption(ordinal=2, option_key="cancel", label="Cancel run"),
+)
+
+
+class _Bounce(Exception):
+    """A step failed in a way the coder can fix; carries the rework notes and the park text."""
+
+    def __init__(self, feedback: str, question: str) -> None:
+        super().__init__(question)
+        self.feedback = feedback
+        self.question = question
+
+
+class BureauLiteDriver:
+    """Drives one `bureau-lite` run from its stored phase until it parks, closes or raises."""
+
+    def __init__(
+        self,
+        store: Store,
+        spawn_runner: GuaranteedSpawnRunner,
+        git: GitWorktreeManager,
+        stage_root: Path,
+        host: BuildHost,
+    ) -> None:
+        # No store or git call here: `StepWorker` builds this on a partial store.
+        self._store = store
+        self._spawn_runner = spawn_runner
+        self._git = git
+        self._stage_root = stage_root
+        self._host = host
+
+    # --- driving ---------------------------------------------------------------------------------
+
+    def drive(self, run: Run, project: Project, heartbeat: Heartbeat) -> None:
+        phase = run.phase
+        if phase not in BUREAU_LITE_PHASES:
+            raise InvalidRequestError(UNKNOWN_PHASE)
+        if phase == PHASE_AWAITING_MERGE:
+            raise InvalidRequestError(MERGE_UNLOCK_PENDING)
+
+        current = run
+        prior_spawns = self._host.count_prior_coder_spawns(current.id)
+        max_attempts = 1 + MAX_CODER_BOUNCES
+        feedback_notes = (
+            self._host.latest_failure_feedback(current)
+            if phase == PHASE_CODING and prior_spawns > 0
+            else ""
+        )
+
+        if phase == PHASE_AWAITING_ADJUDICATION:
+            proceed, feedback_notes = self._host.handle_adjudication_decision(current, project)
+            if not proceed:
+                return
+            max_attempts = prior_spawns + 1 + MAX_CODER_BOUNCES
+            current = self._store.update_run_state(
+                current.id, status="running", phase=PHASE_CODING
+            )
+        elif phase == PHASE_AWAITING_BOUNDARY:
+            proceed, _ = self._host.handle_adjudication_decision(
+                current, project, park_phase=PHASE_AWAITING_BOUNDARY
+            )
+            if not proceed:
+                return
+            # A gap is a scan or review gap, not a code defect: rescan first, no coder spawn.
+            max_attempts = prior_spawns + 1 + MAX_CODER_BOUNCES
+            feedback_notes = ""
+            current = self._store.update_run_state(
+                current.id, status="running", phase=PHASE_RISK_SCAN
+            )
+
+        if current.phase == PHASE_QUEUED:
+            self._precheck_base_tip_tags(project)
+            heartbeat.assert_active()
+            current = self._host.setup_delivery(current, project)
+
+        while True:
+            heartbeat.assert_active()
+            if current.phase not in _POST_CODER_PHASES:
+                bounce_no = self._host.count_prior_coder_spawns(current.id)
+                current, dirty_error = self._host.run_coder_pass(
+                    current, project, bounce_no=bounce_no, feedback_notes=feedback_notes
+                )
+                if dirty_error:
+                    used = self._host.count_prior_coder_spawns(current.id)
+                    if used >= max_attempts:
+                        self._host.park_for_human_escalation(
+                            current,
+                            question=(
+                                f"Coder left uncommitted files after {used} attempt(s)."
+                                " Retry or cancel?"
+                            ),
+                        )
+                        return
+                    current = self._store.update_run_state(current.id, phase=PHASE_CODING)
+                    feedback_notes = f"Fix uncommitted working-tree state:\n{dirty_error}"
+                    continue
+
+            try:
+                passed = self._after_coder(current, project, heartbeat)
+            except _Bounce as bounce:
+                used = self._host.count_prior_coder_spawns(current.id)
+                if used >= max_attempts:
+                    self._host.park_for_human_escalation(
+                        current,
+                        question=(
+                            f"{bounce.question} after {used} coder attempt(s). Retry or cancel?"
+                        ),
+                    )
+                    return
+                current = self._store.update_run_state(current.id, phase=PHASE_CODING)
+                feedback_notes = bounce.feedback
+                continue
+
+            if not passed:
+                return
+            # Prompt 05 replaces this with `host.open_merge_checkpoint`.
+            raise InvalidRequestError(MERGE_UNLOCK_PENDING)
+
+    def _after_coder(self, run: Run, project: Project, heartbeat: Heartbeat) -> bool:
+        """Scan, unit review, gates and boundary from any post-coder phase. True when the
+        boundary passes, False when it parked at the boundary fork; `_Bounce` to rework."""
+        current = run
+        if current.phase in (PHASE_LOCAL_GATES, PHASE_RISK_SCAN, PHASE_UNIT_REVIEW):
+            current = self._store.update_run_state(current.id, phase=PHASE_RISK_SCAN)
+            self._risk_scan(current, heartbeat)
+            heartbeat.assert_active()
+            current = self._unit_review(current)
+
+        if current.phase == PHASE_PHASE_GATES:
+            heartbeat.assert_active()
+            gates_ok, gate_summary = self._host.run_local_gates(current, project)
+            if not gates_ok:
+                raise _Bounce(
+                    f"Fix failing local gate(s):\n{gate_summary}",
+                    f"Local gates failed at HEAD {(current.head_sha or '')[:8]}",
+                )
+            current = self._store.update_run_state(current.id, phase=PHASE_BOUNDARY)
+
+        heartbeat.assert_active()
+        return self.close_phase(current, project)
+
+    def _precheck_base_tip_tags(self, project: Project) -> None:
+        """Refuse a malformed tag block before `setup_delivery` creates an issue, branch or PR."""
+        _tip, text = self._git.read_base_tip_file(
+            github_repo=project.github_repo,
+            base_branch=project.default_base_branch,
+            path=RISK_TAGS_PATH,
+            max_bytes=MAX_RISK_TAGS_BYTES,
+        )
+        if text is not None:
+            parse_risk_tags(text)
+
+    # --- scan and review -------------------------------------------------------------------------
+
+    def _risk_scan(self, run: Run, heartbeat: Heartbeat) -> None:
+        worktree, base_sha, head_sha = _bound(run)
+        # The authoritative tag read (D-2): at `base_sha`, never at a commit the coder made.
+        text = self._git.read_file_at(
+            worktree, sha=base_sha, path=RISK_TAGS_PATH, max_bytes=MAX_RISK_TAGS_BYTES
+        )
+        tags = parse_risk_tags(text) if text is not None else ()
+        commits = self._git.list_commits(worktree, base_sha=base_sha, head_sha=head_sha)
+        scanned = {scan.commit_sha for scan in self._store.list_commit_scans(run.id)}
+        for sha in commits:
+            if sha in scanned:
+                continue
+            heartbeat.assert_active()
+            snap = self._git.capture_commit_diff(worktree, sha)
+            risk = scan_commit(sha, snap.changed_paths, snap.diff_text, tags)
+            self._store.record_commit_scan(
+                run_id=run.id,
+                commit_sha=risk.commit_sha,
+                surfaces=risk.surfaces,
+                risk_tags=risk.risk_tags,
+            )
+
+    def _unit_review(self, run: Run) -> Run:
+        """Review the next window once, if any; return the run in `phase_gates`. A BLOCKED
+        verdict raises `_Bounce` with its findings."""
+        worktree, base_sha, head_sha = _bound(run)
+        commits = self._git.list_commits(worktree, base_sha=base_sha, head_sha=head_sha)
+        flagged = {
+            scan.commit_sha for scan in self._store.list_commit_scans(run.id) if scan.flagged
+        }
+        covered = covered_commits(self._evidence(run.id, worktree))
+        window = next_review_window(commits, flagged, covered, base_sha)
+        if window is None:
+            return self._store.update_run_state(run.id, phase=PHASE_PHASE_GATES)
+
+        current = self._store.update_run_state(run.id, phase=PHASE_UNIT_REVIEW)
+        window_base, window_head = window
+        try:
+            diff_snap = self._git.capture_diff(worktree, base_sha=window_base)
+        except UnicodeDecodeError as exc:
+            # `capture_diff` decodes strictly; a window can hold bytes the scan read lossily
+            # (a non-UTF-8 line a later commit removed). Fail with fixed text, not a bare crash.
+            raise BureauError(UNDECODABLE_WINDOW) from exc
+        if diff_snap.head_sha != window_head:
+            raise BureauError(WINDOW_HEAD_MOVED)
+
+        unit_art = self._store.save_artifact(
+            run_id=current.id,
+            kind="diff",
+            name=UNIT_PATCH_NAME,
+            content_text=diff_snap.diff_text,
+            git_base_sha=window_base,
+            git_head_sha=window_head,
+        )
+        route = resolve_role_model(
+            self._store.get_routing_snapshot(), runtime=current.runtime, role="cold_reviewer"
+        )
+        prior_reviews = sum(
+            1 for s in self._store.list_spawns(current.id) if s.role == "cold_reviewer"
+        )
+        with tempfile.TemporaryDirectory(dir=str(self._stage_root), prefix="bureau-src-") as src_d:
+            src_dir = Path(src_d)
+            diff_file = src_dir / "diff.patch"
+            task_file = src_dir / "task.md"
+            diff_file.write_text(diff_snap.diff_text, encoding="utf-8")
+            task_file.write_text(self._host.cold_task_markdown(current), encoding="utf-8")
+            outcome = run_cold_diff_review(
+                run_id=current.id,
+                inputs={"diff.patch": diff_file, "task.md": task_file},
+                spawn_runner=self._spawn_runner,
+                host=current.runtime,
+                configured_model=route.configured_model,
+                actual_model=route.actual_model,
+                attempt_no=prior_reviews + 1,
+                override_reason=route.override_reason,
+                stage_root=self._stage_root,
+                phase=PHASE_UNIT_REVIEW,
+            )
+
+        verdict = self._store.record_verdict(
+            run_id=current.id,
+            spawn_id=outcome.spawn.record.id,
+            review_mode=COVERAGE_REVIEW_MODE,
+            decision=outcome.decision,
+            findings=outcome.findings,
+            artifact_version_id=unit_art.id,
+            git_head_sha=window_head,
+            diff_sha=outcome.diff_sha,
+        )
+        open_blockers = [
+            f for f in verdict.findings if f.severity == "blocker" and f.status == "raised"
+        ]
+        if verdict.decision in PASSING_DECISIONS and not open_blockers:
+            return self._store.update_run_state(current.id, phase=PHASE_PHASE_GATES)
+
+        summary = "\n".join(
+            f"- [{f.code}] ({f.severity}) {f.anchor_path}: {f.summary}" for f in verdict.findings
+        )
+        raise _Bounce(
+            f"Address Cold Challenger blocker(s):\n{summary}",
+            f"Cold Challenger blocked unit window {window_base[:8]}..{window_head[:8]}",
+        )
+
+    def _evidence(self, run_id: int, worktree: Path) -> list[ReviewEvidence]:
+        """One entry per `build_diff` verdict bound to a `diff` artifact (D-4): it covers
+        `rev-list artifact base..artifact head`, head included; unresolvable covers nothing."""
+        evidence: list[ReviewEvidence] = []
+        for verdict in self._store.list_verdicts(run_id):
+            if verdict.review_mode != COVERAGE_REVIEW_MODE or verdict.artifact_version_id is None:
+                continue
+            art = self._store.get_artifact_by_id(verdict.artifact_version_id)
+            if art is None or art.kind != "diff":
+                continue
+            covered: frozenset[str] = frozenset()
+            if art.git_base_sha is not None and art.git_head_sha is not None:
+                try:
+                    listed = self._git.list_commits(
+                        worktree, base_sha=art.git_base_sha, head_sha=art.git_head_sha
+                    )
+                except GitOperationError:
+                    listed = ()
+                covered = verdict_range(listed, head_sha=art.git_head_sha)
+            evidence.append(
+                ReviewEvidence(
+                    verdict_id=verdict.id,
+                    review_mode=verdict.review_mode,
+                    decision=verdict.decision,
+                    open_blocker_codes=tuple(
+                        f.code
+                        for f in verdict.findings
+                        if f.severity == "blocker" and f.status == "raised"
+                    ),
+                    covered_commits=covered,
+                )
+            )
+        return evidence
+
+    # --- boundary --------------------------------------------------------------------------------
+
+    def _coverage_inputs(
+        self, run: Run
+    ) -> tuple[tuple[str, ...], list[CommitScan], list[ReviewEvidence]]:
+        """A fresh `list_commits(base, HEAD)`, the stored scans and the verdict evidence."""
+        worktree, base_sha, head_sha = _bound(run)
+        commits = self._git.list_commits(worktree, base_sha=base_sha, head_sha=head_sha)
+        return commits, self._store.list_commit_scans(run.id), self._evidence(run.id, worktree)
+
+    def coverage_report(self, run: Run, project: Project) -> CoverageReport:
+        """The phase's coverage gaps; writes nothing."""
+        _ = project
+        return check_phase_coverage(*self._coverage_inputs(run))
+
+    def close_phase(self, run: Run, project: Project) -> bool:
+        """True when every listed commit is scanned and every flagged one covered. On a gap,
+        park at the boundary fork (`retry` / `cancel`) and return False; never a merge
+        checkpoint."""
+        _ = project
+        try:
+            assert_phase_coverage(*self._coverage_inputs(run))
+        except GatePairingError as gap:
+            # The message is fixed text: counts and at most five 8-char SHAs.
+            self._host.open_checkpoint(
+                run,
+                kind="genuine_fork",
+                question=f"{gap}. Rescan and review again, or cancel?",
+                options=_BOUNDARY_OPTIONS,
+                signals=(1,),
+                status="awaiting_human",
+                phase=PHASE_AWAITING_BOUNDARY,
+            )
+            return False
+        return True
+
+
+def _bound(run: Run) -> tuple[Path, str, str]:
+    """The worktree and `(base_sha, head_sha)` every scan, review and coverage check reads."""
+    if run.worktree_path is None or run.base_sha is None or run.head_sha is None:
+        raise InvalidRequestError("run missing worktree_path or SHAs for bureau-lite")
+    return Path(run.worktree_path), run.base_sha, run.head_sha

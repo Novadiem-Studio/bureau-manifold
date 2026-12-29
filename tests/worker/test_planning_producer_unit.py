@@ -1087,14 +1087,3 @@ def test_a_refused_conductor_staging_dir_fails_the_run(tmp_path: Path) -> None:
     _assert_failed(h)
     assert "Git tree" in h.store.failed[0]
     assert h.store.spawns == []
-
-
-# --- scope guards -------------------------------------------------------------------------------
-
-
-def test_bureau_lite_is_still_refused(tmp_path: Path) -> None:
-    h = _Harness(tmp_path, "bureau-lite")
-    h.job()
-    assert h.store.failed and "Milestone 3" in h.store.failed[0]
-    assert h.store.spawns == [] and h.git.removed == []
-    assert (h.run.status, h.run.phase) == ("failed", "failed")
