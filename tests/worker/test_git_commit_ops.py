@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import locale
 import subprocess
 from pathlib import Path
 
@@ -38,6 +39,27 @@ def _init_repo(path: Path) -> Path:
     _git(["config", "user.email", "worker@bureau.invalid"], path)
     _git(["config", "commit.gpgsign", "false"], path)
     return path
+
+
+def _stage_blob(repo: Path, path: bytes, content: bytes, *, mode: bytes = b"100644") -> None:
+    """Stage exact bytes at `path` through the index: no filesystem name and no autocrlf."""
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=str(repo),
+        input=content,
+        check=True,
+        capture_output=True,
+    ).stdout.strip()
+    _stage_entry(repo, path, blob, mode=mode)
+
+
+def _stage_entry(repo: Path, path: bytes, obj_id: bytes, *, mode: bytes) -> None:
+    subprocess.run(
+        ["git", "update-index", "--add", "--cacheinfo", mode + b"," + obj_id + b"," + path],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
 
 
 def _manager(tmp_path: Path, origin: Path) -> GitWorktreeManager:
@@ -151,7 +173,12 @@ def test_read_file_at_absent_present_and_oversize(tmp_path: Path, kind: str) -> 
     (repo / "docs").mkdir()
     (repo / "docs" / CONTEXT_PATH).write_text("nested\n", encoding="utf-8")
     (repo / "binary.md").write_bytes(b"\xff\xfe not utf-8\n")
-    with_file = _commit(repo, "add context file")
+    _git(["add", "-A"], repo)
+    # A gitlink (submodule) entry pointing at the first commit: a tree entry that is no blob.
+    # Staged after `add -A`, which would drop it for having no directory.
+    _stage_entry(repo, b"sub", without.encode("ascii"), mode=b"160000")
+    _git(["commit", "-m", "add context file"], repo)
+    with_file = _git(["rev-parse", "HEAD"], repo).strip()
     if kind == "bare":
         target = tmp_path / "clone.git"
         _git(["clone", "--bare", str(repo), str(target)], tmp_path)
@@ -168,12 +195,69 @@ def test_read_file_at_absent_present_and_oversize(tmp_path: Path, kind: str) -> 
         manager.read_file_at(target, sha=with_file, path=f"docs/{CONTEXT_PATH}", max_bytes=size)
         == "nested\n"
     )
-    with pytest.raises(InvalidRequestError):
+    with pytest.raises(InvalidRequestError, match="larger than the read limit"):
         manager.read_file_at(target, sha=with_file, path=CONTEXT_PATH, max_bytes=len(text))
-    with pytest.raises(InvalidRequestError):
-        manager.read_file_at(target, sha=with_file, path="docs", max_bytes=size)
-    with pytest.raises(InvalidRequestError):
+    # The bound is exact: one byte under refuses, `size` itself (above) returns the text.
+    with pytest.raises(InvalidRequestError, match="larger than the read limit"):
+        manager.read_file_at(target, sha=with_file, path=CONTEXT_PATH, max_bytes=size - 1)
+    # A limit far above any object size, so only the type check can refuse a tree or a gitlink.
+    for not_a_file in ("docs", "sub"):
+        with pytest.raises(InvalidRequestError, match="not a file"):
+            manager.read_file_at(target, sha=with_file, path=not_a_file, max_bytes=10**9)
+    with pytest.raises(InvalidRequestError, match="not valid UTF-8"):
         manager.read_file_at(target, sha=with_file, path="binary.md", max_bytes=size)
+
+
+@pytest.mark.parametrize("kind", ["worktree", "bare"])
+def test_read_file_at_keeps_crlf_and_lone_cr(tmp_path: Path, kind: str) -> None:
+    repo = _init_repo(tmp_path / "work")
+    content = "line one\r\nline two\rline three\n"
+    _stage_blob(repo, CONTEXT_PATH.encode("ascii"), content.encode("utf-8"))
+    _git(["commit", "-m", "crlf context"], repo)
+    sha = _git(["rev-parse", "HEAD"], repo).strip()
+    if kind == "bare":
+        target = tmp_path / "clone.git"
+        _git(["clone", "--bare", str(repo), str(target)], tmp_path)
+    else:
+        target = repo
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    assert manager.read_file_at(target, sha=sha, path=CONTEXT_PATH, max_bytes=100) == content
+
+
+def test_read_file_at_utf8_refusal_ignores_the_locale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under a Latin-1 default every byte decodes, so only a strict UTF-8 decode refuses.
+
+    Patched in-process rather than through the env: `LC_ALL` on the git call changes git, not
+    Python's decode. (Under `PYTHONUTF8=1` text mode ignores the locale, so there this test
+    still passes but loses its power.)
+    """
+    repo = _init_repo(tmp_path / "work")
+    (repo / "binary.md").write_bytes(b"\xff\xfe not utf-8\n")
+    (repo / "accented.md").write_text("caf\u00e9\n", encoding="utf-8")
+    sha = _commit(repo, "mixed encodings")
+    manager = _manager(tmp_path, tmp_path / "unused")
+    monkeypatch.setattr(locale, "getencoding", lambda: "iso8859-1")
+
+    with pytest.raises(InvalidRequestError, match="not valid UTF-8"):
+        manager.read_file_at(repo, sha=sha, path="binary.md", max_bytes=100)
+    assert manager.read_file_at(repo, sha=sha, path="accented.md", max_bytes=100) == "caf\u00e9\n"
+
+
+def test_text_mode_reads_still_translate_newlines(tmp_path: Path) -> None:
+    """`capture_diff` keeps the universal-newline text mode it had before the bytes runner."""
+    repo = _init_repo(tmp_path / "work")
+    base = _commit(repo, "base")
+    _stage_blob(repo, b"notes.txt", b"one\r\ntwo\rthree\n")
+    _git(["commit", "-m", "cr note"], repo)
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    snap = manager.capture_diff(repo, base_sha=base)
+
+    assert "\r" not in snap.diff_text
+    assert "+one\n" in snap.diff_text and "two\nthree\n" in snap.diff_text
 
 
 def test_read_base_tip_file_follows_the_origin_branch(tmp_path: Path) -> None:
@@ -245,25 +329,7 @@ def test_non_utf8_path_is_listed_and_still_flags(tmp_path: Path) -> None:
     """Built through the index, since some filesystems refuse a non-UTF-8 file name."""
     repo = _init_repo(tmp_path / "work")
     _commit(repo, "base")
-    blob = subprocess.run(
-        ["git", "hash-object", "-w", "--stdin"],
-        cwd=str(repo),
-        input=b"create table t (id int);\n",
-        check=True,
-        capture_output=True,
-    ).stdout.strip()
-    subprocess.run(
-        [
-            "git",
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            b"100644," + blob + b",migrations/caf\xe9.sql",
-        ],
-        cwd=str(repo),
-        check=True,
-        capture_output=True,
-    )
+    _stage_blob(repo, b"migrations/caf\xe9.sql", b"create table t (id int);\n")
     _git(["commit", "-m", "latin-1 name"], repo)
     sha = _git(["rev-parse", "HEAD"], repo).strip()
     manager = _manager(tmp_path, tmp_path / "unused")

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import locale
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,30 +71,21 @@ def _kill_pg(pgid: int) -> None:
         return
 
 
-def _git(args: list[str], *, cwd: Path | None = None, timeout_seconds: float = 120.0) -> str:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    try:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=str(cwd) if cwd is not None else None,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise GitOperationError(f"git {' '.join(args[:3])} timed out") from exc
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
-        raise GitOperationError(f"git {' '.join(args[:3])} failed: {detail}")
-    return proc.stdout
+def _text_mode_decode(data: bytes, *, errors: str = "strict") -> str:
+    """Decode the way `subprocess.run(..., text=True)` does: default text encoding, then
+    universal newlines (`\\r\\n` and a lone `\\r` both become `\\n`). Resolved per call."""
+    encoding = "utf-8" if sys.flags.utf8_mode else locale.getencoding()
+    return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _git_bytes(
     args: list[str], *, cwd: Path | None = None, timeout_seconds: float = 120.0
 ) -> bytes:
-    """`_git` without text mode: raw stdout, so no locale decoding and no newline translation."""
+    """Run git and return raw stdout: no locale decoding and no newline translation.
+
+    The failure detail is decoded with `errors="replace"`, so a failing command always raises
+    `GitOperationError`, never `UnicodeDecodeError`.
+    """
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     try:
         proc = subprocess.run(
@@ -106,9 +99,15 @@ def _git_bytes(
     except subprocess.TimeoutExpired as exc:
         raise GitOperationError(f"git {' '.join(args[:3])} timed out") from exc
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+        detail = _text_mode_decode(proc.stderr or proc.stdout, errors="replace").strip()
         raise GitOperationError(f"git {' '.join(args[:3])} failed: {detail}")
     return proc.stdout
+
+
+def _git(args: list[str], *, cwd: Path | None = None, timeout_seconds: float = 120.0) -> str:
+    """`_git_bytes` decoded as text mode would: strict, so undecodable stdout still raises."""
+    out = _git_bytes(args, cwd=cwd, timeout_seconds=timeout_seconds)
+    return _text_mode_decode(out)
 
 
 class GitWorktreeManager:
@@ -287,7 +286,8 @@ class GitWorktreeManager:
 
         `None` only when the commit has no such path; an unknown commit raises
         `GitOperationError`, so a bad SHA never reads as "file absent". Over `max_bytes`, or
-        not UTF-8, raises `InvalidRequestError` with fixed text.
+        not UTF-8, raises `InvalidRequestError` with fixed text. The blob is read as bytes and
+        decoded strictly as UTF-8 whatever the locale, with no newline translation.
         """
         commit = _git(["rev-parse", "--verify", f"{sha}^{{commit}}"], cwd=repo_path).strip()
         # Bytes, compared exactly: text mode would turn a CR in a name into a newline.
@@ -310,8 +310,9 @@ class GitWorktreeManager:
         size = int(_git(["cat-file", "-s", obj_id], cwd=repo_path).strip())
         if size > max_bytes:
             raise InvalidRequestError("file is larger than the read limit")
+        blob = _git_bytes(["cat-file", "blob", obj_id], cwd=repo_path)
         try:
-            return _git(["cat-file", "blob", obj_id], cwd=repo_path)
+            return blob.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise InvalidRequestError("file is not valid UTF-8") from exc
 
