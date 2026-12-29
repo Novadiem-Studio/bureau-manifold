@@ -283,6 +283,22 @@ class GateRun:
 
 
 @dataclass(frozen=True)
+class CommitScan:
+    """One stored per-commit risk scan on a `bureau-lite` run; surfaces and tags sorted."""
+
+    id: int
+    run_id: int
+    commit_sha: str
+    surfaces: tuple[SurfaceCode, ...]
+    risk_tags: tuple[str, ...]
+    scanned_at: datetime
+
+    @property
+    def flagged(self) -> bool:
+        return bool(self.surfaces or self.risk_tags)
+
+
+@dataclass(frozen=True)
 class FindingInput:
     code: str
     severity: FindingSeverity

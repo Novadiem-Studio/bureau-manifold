@@ -18,6 +18,7 @@ from bureau.models import (
     Command,
     CommandKind,
     CommandSource,
+    CommitScan,
     DecidedSource,
     FindingInput,
     FindingRecord,
@@ -357,6 +358,22 @@ class Store(Protocol):
     ) -> GateRun: ...
 
     def list_gate_runs(self, run_id: int, *, head_sha: str | None = None) -> list[GateRun]: ...
+
+    # Commit scans (bureau-lite)
+    def record_commit_scan(
+        self,
+        *,
+        run_id: int,
+        commit_sha: str,
+        surfaces: Sequence[SurfaceCode],
+        risk_tags: Sequence[str],
+    ) -> CommitScan:
+        """Store one commit's scan with its surfaces and tags in one transaction. A scan
+        already stored for `(run_id, commit_sha)` is kept as is: this call writes nothing and
+        returns the stored scan."""
+        ...
+
+    def list_commit_scans(self, run_id: int) -> list[CommitScan]: ...
 
     def record_verdict(
         self,

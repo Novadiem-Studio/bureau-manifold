@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from bureau.exceptions import BureauError
+from bureau.exceptions import BureauError, InvalidRequestError
 
 DEFAULT_GATE_TIMEOUT_SECONDS = 300.0
 
@@ -218,6 +218,82 @@ class GitWorktreeManager:
             diff_sha=diff_sha,
             changed_paths=changed_paths,
         )
+
+    def list_commits(self, worktree: Path, *, base_sha: str, head_sha: str) -> tuple[str, ...]:
+        """Commits in `(base_sha, head_sha]`, oldest first."""
+        out = _git(["rev-list", "--reverse", f"{base_sha}..{head_sha}"], cwd=worktree)
+        return tuple(line.strip() for line in out.splitlines() if line.strip())
+
+    def capture_commit_diff(self, worktree: Path, commit_sha: str) -> DiffSnapshot:
+        """One commit's own diff against its first parent (a merge commit included).
+
+        `--no-renames` on both calls, whatever the local git config says, so a rename lists both
+        the old and the new path and each side is scanned.
+        """
+        head_sha = _git(["rev-parse", "--verify", f"{commit_sha}^{{commit}}"], cwd=worktree)
+        head_sha = head_sha.strip()
+        base_sha = _git(["rev-parse", "--verify", f"{head_sha}^1"], cwd=worktree).strip()
+        diff_text = _git(["diff", "--binary", "--no-renames", base_sha, head_sha], cwd=worktree)
+        # NUL-separated, so a path with unusual characters is not returned quoted.
+        names_raw = _git(
+            ["diff", "--name-only", "-z", "--no-renames", base_sha, head_sha], cwd=worktree
+        )
+        changed_paths = tuple(p for p in names_raw.split("\0") if p)
+        diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+        return DiffSnapshot(
+            base_sha=base_sha,
+            head_sha=head_sha,
+            diff_text=diff_text,
+            diff_sha=diff_sha,
+            changed_paths=changed_paths,
+        )
+
+    def read_file_at(self, repo_path: Path, *, sha: str, path: str, max_bytes: int) -> str | None:
+        """The text of `path` at commit `sha` in a worktree or a bare mirror.
+
+        `None` only when the commit has no such path; an unknown commit raises
+        `GitOperationError`, so a bad SHA never reads as "file absent". Over `max_bytes`, or
+        not UTF-8, raises `InvalidRequestError` with fixed text.
+        """
+        commit = _git(["rev-parse", "--verify", f"{sha}^{{commit}}"], cwd=repo_path).strip()
+        listing = _git(
+            ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path],
+            cwd=repo_path,
+        )
+        entry: tuple[str, str] | None = None
+        for record in listing.split("\0"):
+            meta, sep, name = record.partition("\t")
+            if sep and name == path:
+                _mode, obj_type, obj_id = meta.split(" ", 2)
+                entry = (obj_type, obj_id)
+        if entry is None:
+            return None
+        obj_type, obj_id = entry
+        if obj_type != "blob":
+            raise InvalidRequestError("path is not a file at that commit")
+        size = int(_git(["cat-file", "-s", obj_id], cwd=repo_path).strip())
+        if size > max_bytes:
+            raise InvalidRequestError("file is larger than the read limit")
+        try:
+            return _git(["cat-file", "blob", obj_id], cwd=repo_path)
+        except UnicodeDecodeError as exc:
+            raise InvalidRequestError("file is not valid UTF-8") from exc
+
+    def read_base_tip_file(
+        self, *, github_repo: str, base_branch: str, path: str, max_bytes: int
+    ) -> tuple[str, str | None]:
+        """Fetch the mirror, then read `path` at the base branch's origin tip: `(tip_sha, text)`.
+
+        Reads only the bare mirror (no worktree, no write) and only the fully qualified
+        `refs/remotes/origin/<base_branch>`: the clone-time `refs/heads/*` copies in the mirror
+        are never updated by later fetches, so a bare branch name could resolve a stale tip.
+        """
+        mirror_path = self.ensure_mirror(github_repo)
+        tip_sha = _git(
+            ["rev-parse", "--verify", f"refs/remotes/origin/{base_branch}^{{commit}}"],
+            cwd=mirror_path,
+        ).strip()
+        return tip_sha, self.read_file_at(mirror_path, sha=tip_sha, path=path, max_bytes=max_bytes)
 
     def push_branch(self, worktree_path: Path, *, github_repo: str, branch: str) -> None:
         remote_url = self.resolve_remote_url(github_repo)

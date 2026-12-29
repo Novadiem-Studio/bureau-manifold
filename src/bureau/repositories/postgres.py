@@ -37,6 +37,7 @@ from bureau.models import (
     Command,
     CommandKind,
     CommandSource,
+    CommitScan,
     DecidedSource,
     FindingDomain,
     FindingInput,
@@ -1692,6 +1693,97 @@ class PostgresStore:
                     )
                 )
             return out
+
+    def record_commit_scan(
+        self,
+        *,
+        run_id: int,
+        commit_sha: str,
+        surfaces: Sequence[SurfaceCode],
+        risk_tags: Sequence[str],
+    ) -> CommitScan:
+        with self._tx() as conn:
+            inserted = conn.execute(
+                """
+                insert into bureau.commit_scans (run_id, commit_sha)
+                values (%s, %s)
+                on conflict (run_id, commit_sha) do nothing
+                returning id
+                """,
+                (run_id, commit_sha),
+            ).fetchone()
+            if inserted is not None:
+                # Children only for a new scan: a repeat scan keeps what was first stored.
+                scan_id = int(inserted[0])
+                for code in sorted(set(surfaces)):
+                    conn.execute(
+                        "insert into bureau.commit_scan_surfaces (commit_scan_id, surface_code)"
+                        " values (%s, %s)",
+                        (scan_id, code),
+                    )
+                for tag in sorted(set(risk_tags)):
+                    conn.execute(
+                        "insert into bureau.commit_scan_tags (commit_scan_id, tag_id)"
+                        " values (%s, %s)",
+                        (scan_id, tag),
+                    )
+            row = _must_row(
+                conn.execute(
+                    """
+                    select id, run_id, commit_sha, scanned_at
+                      from bureau.commit_scans
+                     where run_id = %s and commit_sha = %s
+                    """,
+                    (run_id, commit_sha),
+                ).fetchone()
+            )
+            return self._load_commit_scans(conn, [row])[0]
+
+    def list_commit_scans(self, run_id: int) -> list[CommitScan]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                select id, run_id, commit_sha, scanned_at
+                  from bureau.commit_scans
+                 where run_id = %s
+                 order by id
+                """,
+                (run_id,),
+            ).fetchall()
+            return self._load_commit_scans(conn, rows)
+
+    def _load_commit_scans(
+        self, conn: psycopg.Connection[Any], rows: Sequence[tuple[Any, ...]]
+    ) -> list[CommitScan]:
+        """Attach children with one query per child table; sorted in Python, not by the
+        database collation, so the order matches the rules layer's own sort."""
+        scan_ids = [int(r[0]) for r in rows]
+        surfaces: dict[int, list[SurfaceCode]] = {i: [] for i in scan_ids}
+        tags: dict[int, list[str]] = {i: [] for i in scan_ids}
+        if scan_ids:
+            for scan_id, code in conn.execute(
+                "select commit_scan_id, surface_code from bureau.commit_scan_surfaces"
+                " where commit_scan_id = any(%s)",
+                (scan_ids,),
+            ).fetchall():
+                surfaces[int(scan_id)].append(cast(SurfaceCode, str(code)))
+            for scan_id, tag in conn.execute(
+                "select commit_scan_id, tag_id from bureau.commit_scan_tags"
+                " where commit_scan_id = any(%s)",
+                (scan_ids,),
+            ).fetchall():
+                tags[int(scan_id)].append(str(tag))
+        return [
+            CommitScan(
+                id=int(r[0]),
+                run_id=int(r[1]),
+                commit_sha=str(r[2]),
+                surfaces=tuple(sorted(surfaces[int(r[0])])),
+                risk_tags=tuple(sorted(tags[int(r[0])])),
+                scanned_at=r[3],
+            )
+            for r in rows
+        ]
 
     def _load_verdict(self, conn: psycopg.Connection[Any], row: tuple[Any, ...]) -> VerdictRecord:
         verdict_id = int(row[0])
