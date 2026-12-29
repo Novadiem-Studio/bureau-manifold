@@ -71,3 +71,5 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      - run: sh scripts/rewrite-check.sh
+      - run: sh scripts/start-smoke.sh

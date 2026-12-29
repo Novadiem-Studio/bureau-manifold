@@ -1,0 +1,24 @@
+{
+  "run": {
+    "id": 42,
+    "slug": "atlas-retry-budget",
+    "project_id": 3,
+    "project_slug": "atlas-service",
+    "campaign_id": null,
+    "title": "Cap the retry budget",
+    "workflow": "build-review-cold",
+    "status": "queued",
+    "phase": "queued",
+    "runtime": "claude",
+    "full_tilt": false,
+    "worktree_path": null,
+    "branch": null,
+    "base_sha": null,
+    "head_sha": null,
+    "issue_number": null,
+    "pr_number": null,
+    "created_at": "2026-12-21T09:30:00+00:00",
+    "updated_at": "2026-12-21T09:30:00+00:00",
+    "closed_at": null
+  }
+}

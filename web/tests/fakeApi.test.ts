@@ -42,4 +42,14 @@ describe("installFakeApi", () => {
     // The check resets, so the shared afterEach passes.
     expect(() => assertNoUnmatchedRequests()).not.toThrow();
   });
+
+  it("keeps a replaced fake's misses when a second fake is installed in the same test", () => {
+    const first = installFakeApi([]);
+    expect(() => first.fetch("/v1/first-miss")).toThrow("no route");
+
+    const second = installFakeApi([{ method: "GET", path: "/v1/health", response: { body: {} } }]);
+    expect(second.unmatched).toEqual(["GET /v1/first-miss"]);
+    expect(() => assertNoUnmatchedRequests()).toThrow("GET /v1/first-miss");
+    expect(() => assertNoUnmatchedRequests()).not.toThrow();
+  });
 });

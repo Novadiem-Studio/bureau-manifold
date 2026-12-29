@@ -52,10 +52,13 @@ function parseBody(body: RequestInit["body"]): unknown {
 /**
  * Replaces the global fetch for one test. Every request is recorded; any URL that is not a
  * relative `/v1/` path throws before it is recorded, so no test can reach a real host.
+ *
+ * A second install in the same test shares the first one's `unmatched` list, so a miss on the
+ * replaced fake still fails the test in the shared afterEach.
  */
 export function installFakeApi(routes: FakeRoute[]): FakeApi {
   const requestLog: FakeRequest[] = [];
-  const unmatched: string[] = [];
+  const unmatched: string[] = active?.unmatched ?? [];
 
   const fakeFetch: FakeFetch = (input, init) => {
     const path = typeof input === "string" ? input : input.toString();

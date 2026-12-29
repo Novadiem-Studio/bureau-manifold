@@ -2,6 +2,8 @@
 
 import type { ReactNode } from "react";
 import { TokenDialog } from "./auth/TokenDialog";
+import { DispatchForm } from "./dispatch/DispatchForm";
+import { TelemetryBar } from "./telemetry/TelemetryBar";
 
 interface ConsoleProps {
   // ElevenLabs agent id read at server start; null means voice intake is off.
@@ -40,7 +42,10 @@ export function Console({ voiceAgentId }: ConsoleProps) {
         <h1 className="text-lg font-semibold text-ink">The Bureau: Manifold</h1>
       </header>
       <Zone id="zone-1" title="Zone 1: Telemetry and dispatch">
-        Nothing here yet.
+        <div className="flex flex-col gap-6">
+          <TelemetryBar />
+          <DispatchForm />
+        </div>
       </Zone>
       <div className="grid gap-4 lg:grid-cols-2">
         <Zone id="zone-2" title="Zone 2: Inbox and board">

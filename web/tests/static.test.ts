@@ -51,6 +51,14 @@ describe("static scan", () => {
     ).toEqual([]);
   });
 
+  it("fails any test with an unmatched fake request, from the shared afterEach", () => {
+    const setup = readFileSync(join(testsRoot, "setup.ts"), "utf8");
+    // A live statement inside the afterEach callback: not elsewhere, not commented out.
+    expect(setup).toMatch(
+      /afterEach\(\s*\(\)\s*=>\s*\{[^}]*\n[ \t]*assertNoUnmatchedRequests\(\);[^}]*\}\s*\)/,
+    );
+  });
+
   it("ships loader keyframes and a reduced-motion rule in globals.css", () => {
     const css = readFileSync(join(srcRoot, "app", "globals.css"), "utf8");
     expect(css).toMatch(/@keyframes\s+loader-/);
