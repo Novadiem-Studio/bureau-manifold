@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installFakeApi, type FakeApi, type FakeRequest } from "../../../tests/fakeApi";
 import telemetry from "../../../tests/fixtures/telemetry.json";
-import { getTelemetry } from "../api/endpoints";
+import { getTelemetry, listProjects } from "../api/endpoints";
 import { tokenStore } from "../auth/token";
 import { usePoll } from "../usePoll";
 
@@ -257,6 +257,127 @@ describe("usePoll", () => {
     await advance(0);
     expect(hook.result.current.expired).toBe(false);
     expect(hook.result.current.loading).toBe(false);
+  });
+
+  it("expires at the deadline itself and aborts a load in flight then", async () => {
+    let release: (response: Response) => void = () => undefined;
+    let calls = 0;
+    const api = installFakeApi([
+      {
+        method: "GET",
+        path: "/v1/ops/telemetry",
+        raw: () => {
+          calls += 1;
+          // The first load answers; the second hangs across the deadline.
+          return calls === 1
+            ? new Response(JSON.stringify(telemetry), { status: 200 })
+            : new Promise<Response>((resolve) => {
+                release = resolve;
+              });
+        },
+      },
+    ]);
+    const { result } = mount({ intervalMs: 20000, deadlineMs: 25000 });
+
+    await advance(0);
+    await advance(20000);
+    expect(api.requestLog).toHaveLength(2);
+    expect(result.current.loading).toBe(true);
+    const inFlight = api.requestLog[1]?.signal;
+
+    await advance(4999);
+    expect(result.current.expired).toBe(false);
+    await advance(1);
+    // At 25 s, though the next load would only be due at 40 s.
+    expect(result.current.expired).toBe(true);
+    expect(result.current.loading).toBe(false);
+    expect(inFlight?.aborted).toBe(true);
+
+    release(new Response(JSON.stringify(telemetry), { status: 200 }));
+    await advance(60000);
+    expect(api.requestLog).toHaveLength(2);
+  });
+
+  it("aborts, drops the old result and starts over when resetKey changes", async () => {
+    let telemetryCalls = 0;
+    const api = installFakeApi([
+      {
+        method: "GET",
+        path: "/v1/ops/telemetry",
+        raw: () => {
+          telemetryCalls += 1;
+          // The first load answers; the second is still in flight when the key changes.
+          return telemetryCalls === 1
+            ? new Response(JSON.stringify(telemetry), { status: 200 })
+            : new Promise<Response>(() => undefined);
+        },
+      },
+      { method: "GET", path: "/v1/projects", response: { body: { projects: [] } } },
+    ]);
+    let key = "telemetry";
+    const hook = renderHook(() =>
+      usePoll<unknown>((signal) => (key === "telemetry" ? getTelemetry(signal) : listProjects(signal)), {
+        intervalMs: BASE_MS,
+        resetKey: key,
+      }),
+    );
+    unmount = hook.unmount;
+    await advance(0);
+    await advance(BASE_MS);
+    expect(hook.result.current.data).toEqual(telemetry);
+    const inFlight = api.requestLog[1]?.signal;
+    expect(inFlight?.aborted).toBe(false);
+
+    key = "projects";
+    hook.rerender();
+    expect(inFlight?.aborted).toBe(true);
+    expect(hook.result.current.data).toBeNull();
+    expect(hook.result.current.error).toBeNull();
+
+    await advance(0);
+    expect(api.requestLog.at(-1)?.path).toBe("/v1/projects");
+    expect(hook.result.current.data).toEqual({ projects: [] });
+  });
+
+  it("leaves no token subscription, visibility listener or timer behind after unmount", async () => {
+    telemetryApi(() => ({ status: 200, body: telemetry }));
+    const original = tokenStore.subscribe.bind(tokenStore);
+    let subscriptions = 0;
+    const subscribe = vi.spyOn(tokenStore, "subscribe").mockImplementation((listener) => {
+      subscriptions += 1;
+      const off = original(listener);
+      return () => {
+        subscriptions -= 1;
+        off();
+      };
+    });
+    let listeners = 0;
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    const countVisibility = () => {
+      listeners =
+        add.mock.calls.filter(([type]) => type === "visibilitychange").length -
+        remove.mock.calls.filter(([type]) => type === "visibilitychange").length;
+    };
+    try {
+      const { unmount: stop } = mount({ intervalMs: BASE_MS, deadlineMs: 60000 });
+      await advance(0);
+      countVisibility();
+      expect(subscriptions).toBe(1);
+      expect(listeners).toBe(1);
+      expect(vi.getTimerCount()).toBe(2); // next poll + deadline
+
+      stop();
+      unmount = null;
+      countVisibility();
+      expect(subscriptions).toBe(0);
+      expect(listeners).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      subscribe.mockRestore();
+      add.mockRestore();
+      remove.mockRestore();
+    }
   });
 
   it("does nothing while disabled", async () => {

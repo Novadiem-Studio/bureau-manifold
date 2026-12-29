@@ -9,9 +9,12 @@ export interface PollOptions<T> {
   enabled?: boolean;
   // Checked after each successful load; true stops the poll until `refresh` is called.
   stopWhen?: (data: T) => boolean;
-  // Measured from the poll's start (or the last `refresh`); past it no new load starts and
-  // `expired` turns true.
+  // Measured from the poll's start (or the last `refresh`). At the deadline a timer aborts any
+  // load in flight, stops the poll and turns `expired` true.
   deadlineMs?: number;
+  // What the poll is about (a run slug, say). A change aborts the in-flight load, clears `data`
+  // and `error`, and starts a fresh poll.
+  resetKey?: string | number | null;
 }
 
 export interface PollState<T> {
@@ -40,17 +43,31 @@ export function pollDelay(intervalMs: number, failures: number): number {
  * doubles the delay on each consecutive error up to 60 s. When a bearer is saved (a token
  * set, never a clear), an active poll loads at once with its backoff reset.
  *
+ * With `deadlineMs`, a timer fires at the deadline itself (not at the next due load): it aborts
+ * a load in flight, stops polling and sets `expired`. `refresh` restarts the clock.
+ *
  * `load` and `stopWhen` may be inline functions: the latest ones are used without restarting.
+ * Changing `resetKey` is how a consumer switches target: the in-flight load is aborted, `data`
+ * and `error` go back to null and the poll starts over. Changing `enabled`, `intervalMs` or
+ * `deadlineMs` restarts the poll but keeps `data`.
  */
 export function usePoll<T>(
   load: (signal: AbortSignal) => Promise<T>,
   opts: PollOptions<T>,
 ): PollState<T> {
-  const { intervalMs, enabled = true, stopWhen, deadlineMs } = opts;
+  const { intervalMs, enabled = true, stopWhen, deadlineMs, resetKey = null } = opts;
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const [expired, setExpired] = useState(false);
+  const [seenResetKey, setSeenResetKey] = useState(resetKey);
+
+  // A new target drops the old one's result during render, so it is never shown for the new one.
+  if (seenResetKey !== resetKey) {
+    setSeenResetKey(resetKey);
+    setData(null);
+    setError(null);
+  }
 
   const loadRef = useRef(load);
   const stopWhenRef = useRef(stopWhen);
@@ -68,6 +85,7 @@ export function usePoll<T>(
     let disposed = false;
     let controller: AbortController | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
     let failures = 0;
     let startedAt = Date.now();
     let halted = false; // stopped by stopWhen or the deadline
@@ -80,6 +98,24 @@ export function usePoll<T>(
       }
     };
 
+    const armDeadline = () => {
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+      if (deadlineMs === undefined) {
+        return;
+      }
+      deadlineTimer = setTimeout(() => {
+        deadlineTimer = null;
+        halted = true;
+        clearTimer();
+        controller?.abort();
+        setExpired(true);
+        setLoading(false);
+      }, Math.max(0, startedAt + deadlineMs - Date.now()));
+    };
+
     const schedule = () => {
       clearTimer();
       timer = setTimeout(run, pollDelay(intervalMs, failures));
@@ -90,13 +126,6 @@ export function usePoll<T>(
       if (disposed || halted) {
         return;
       }
-      if (deadlineMs !== undefined && Date.now() - startedAt >= deadlineMs) {
-        halted = true;
-        controller?.abort();
-        setExpired(true);
-        setLoading(false);
-        return;
-      }
       if (document.hidden) {
         skippedWhileHidden = true;
         return;
@@ -104,8 +133,6 @@ export function usePoll<T>(
       controller?.abort();
       const current = new AbortController();
       controller = current;
-      // A restart (enabled toggled, interval or deadline changed) starts a fresh, unexpired poll.
-      setExpired(false);
       setLoading(true);
       loadRef.current(current.signal).then(
         (result) => {
@@ -156,15 +183,21 @@ export function usePoll<T>(
       halted = false;
       failures = 0;
       startedAt = Date.now();
+      setExpired(false);
+      armDeadline();
       run();
     };
 
     document.addEventListener("visibilitychange", onVisibility);
+    armDeadline();
     run();
 
     return () => {
       disposed = true;
       clearTimer();
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer);
+      }
       controller?.abort();
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
@@ -173,7 +206,7 @@ export function usePoll<T>(
       setExpired(false);
       setLoading(false);
     };
-  }, [enabled, intervalMs, deadlineMs]);
+  }, [enabled, intervalMs, deadlineMs, resetKey]);
 
   const refresh = useCallback(() => refreshRef.current(), []);
 

@@ -85,6 +85,22 @@ describe("DispatchForm", () => {
     expect(api.requestLog.some((r) => r.path.endsWith("/decide"))).toBe(false);
   });
 
+  it("sends the first project in the response when the menu is left alone", async () => {
+    const api = installFakeApi([projectsRoute, createRoute]);
+    render(<DispatchForm />);
+
+    await screen.findByLabelText("Slug");
+    fireEvent.change(screen.getByLabelText("Slug"), { target: { value: "atlas-retry-budget" } });
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Cap the retry budget" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Queue build" }));
+    });
+
+    await screen.findByRole("status");
+    expect(api.requestLog[1]?.body).toMatchObject({ project_slug: projects.projects[0]!.slug });
+    expect(projects.projects[0]!.slug).toBe("zephyr-gateway");
+  });
+
   it("adds initial_prompt only when a brief is given", async () => {
     const api = installFakeApi([projectsRoute, createRoute]);
     render(<DispatchForm />);

@@ -22,6 +22,32 @@ function offenders(files: string[], test: (text: string, file: string) => boolea
     .map((file) => relative(webRoot, file));
 }
 
+/**
+ * True when the first `afterEach(...)` callback's own body, found by brace matching, calls
+ * assertNoUnmatchedRequests() as a statement. Comments are stripped first.
+ * shortcut: braces inside string literals are not special-cased; setup.ts has none.
+ */
+function assertsInAfterEach(source: string): boolean {
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  const call = /afterEach\(\s*(?:async\s*)?(?:\(\)\s*=>|function\s*\w*\s*\(\))\s*\{/.exec(code);
+  if (call === null) {
+    return false;
+  }
+  const open = call.index + call[0].length - 1;
+  let depth = 0;
+  for (let i = open; i < code.length; i += 1) {
+    if (code[i] === "{") {
+      depth += 1;
+    } else if (code[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return /(^|[;{}\s])assertNoUnmatchedRequests\(\);/.test(code.slice(open + 1, i));
+      }
+    }
+  }
+  return false;
+}
+
 const srcFiles = listFiles(srcRoot);
 const scannedFiles = [...srcFiles, ...listFiles(testsRoot)];
 
@@ -52,16 +78,25 @@ describe("static scan", () => {
   });
 
   it("fails any test with an unmatched fake request, from the shared afterEach", () => {
-    // Comments stripped first, so a commented-out call cannot satisfy the check.
-    const setup = readFileSync(join(testsRoot, "setup.ts"), "utf8")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/\/\/[^\n]*/g, "");
-    // The body of the afterEach callback: arrow (async or not) or function form, up to the
-    // brace that closes the afterEach call.
-    const body = /afterEach\(\s*(?:async\s*)?(?:\(\)\s*=>|function\s*\w*\s*\(\))\s*\{([\s\S]*)\}\s*\)/.exec(
-      setup,
-    )?.[1];
-    expect(body).toMatch(/(^|[;{}\s])assertNoUnmatchedRequests\(\);/);
+    expect(assertsInAfterEach(readFileSync(join(testsRoot, "setup.ts"), "utf8"))).toBe(true);
+  });
+
+  it("refuses an unmatched-request check that sits anywhere but the afterEach body", () => {
+    const head = 'import { afterAll, afterEach } from "vitest";\n';
+    const good = `${head}afterEach(() => {\n  cleanup();\n  assertNoUnmatchedRequests();\n});\n`;
+    expect(assertsInAfterEach(good)).toBe(true);
+    expect(assertsInAfterEach(good.replace("afterEach(() =>", "afterEach(async () =>"))).toBe(true);
+    expect(assertsInAfterEach(good.replace("() =>", "function () "))).toBe(true);
+    // Moved into a later afterAll: the afterEach body no longer has it.
+    expect(
+      assertsInAfterEach(
+        `${head}afterEach(() => {\n  cleanup();\n});\nafterAll(() => {\n  assertNoUnmatchedRequests();\n});\n`,
+      ),
+    ).toBe(false);
+    expect(assertsInAfterEach(good.replace("  assertNoUnmatchedRequests();", "  // assertNoUnmatchedRequests();"))).toBe(false);
+    expect(
+      assertsInAfterEach(good.replace("  assertNoUnmatchedRequests();", "  /* assertNoUnmatchedRequests(); */")),
+    ).toBe(false);
   });
 
   it("ships loader keyframes and a reduced-motion rule in globals.css", () => {
