@@ -350,6 +350,12 @@ describe("text interview drawer", () => {
     await click("Save answers");
     expect(screen.getByText("No section changed since the last save.")).toBeTruthy();
     expect(bodiesFor(api, "POST", ANSWERS_PATH)).toHaveLength(1);
+
+    // Clearing a saved section is a blank value: it is not sent (the API refuses blanks).
+    setSlot("scope", "  \n ");
+    await click("Save answers");
+    expect(screen.getByText("No section changed since the last save.")).toBeTruthy();
+    expect(bodiesFor(api, "POST", ANSWERS_PATH)).toHaveLength(1);
   });
 
   it("keeps a refused section dirty and shows the mapped error", async () => {
