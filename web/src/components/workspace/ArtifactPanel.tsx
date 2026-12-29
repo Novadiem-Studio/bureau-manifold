@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { ApiError } from "../../lib/api/client";
 import { getArtifact, getArtifactDiff } from "../../lib/api/endpoints";
 import type { Artifact, ArtifactKind } from "../../lib/api/types";
 import { WORKSPACE_POLL_MS } from "../../lib/config";
@@ -39,21 +40,30 @@ export function groupArtifacts(artifacts: readonly Artifact[]): ArtifactGroup[] 
 
 export type DiffLineKind = "header" | "hunk" | "added" | "removed" | "context";
 
-/** Styles one line of the API's unified_diff by its prefix. No diffing happens here. */
-export function diffLineKind(line: string): DiffLineKind {
-  if (line.startsWith("+++") || line.startsWith("---")) {
-    return "header";
-  }
-  if (line.startsWith("@@")) {
-    return "hunk";
-  }
-  if (line.startsWith("+")) {
-    return "added";
-  }
-  if (line.startsWith("-")) {
-    return "removed";
-  }
-  return "context";
+/**
+ * Styles each line of the API's unified_diff by its prefix; no diffing happens here. Lines before
+ * the first hunk are the file header. Inside hunks only the first character counts, so a removed
+ * "--" Markdown rule or an added "++" line keeps its change style. The API diffs one artifact,
+ * so there is one file header.
+ */
+export function classifyDiffLines(lines: readonly string[]): DiffLineKind[] {
+  let inHunk = false;
+  return lines.map((line) => {
+    if (line.startsWith("@@")) {
+      inHunk = true;
+      return "hunk";
+    }
+    if (!inHunk) {
+      return "header";
+    }
+    if (line.startsWith("+")) {
+      return "added";
+    }
+    if (line.startsWith("-")) {
+      return "removed";
+    }
+    return "context";
+  });
 }
 
 const LINE_CLASS: Readonly<Record<DiffLineKind, string>> = {
@@ -65,9 +75,23 @@ const LINE_CLASS: Readonly<Record<DiffLineKind, string>> = {
 };
 
 const smallButton = "rounded-md border border-line px-3 py-1 text-sm text-ink";
-// A one-shot load: stop after the first success. Failures retry on the poll's backoff.
-// shortcut: a pair the API always refuses keeps retrying (backoff capped at 60 s) until the
-// operator picks another pair; stop on 4xx if that ever shows up as load.
+// A one-shot load: stop after the first answer. A refusal the API would repeat (see below) is an
+// answer too; other failures (5xx, network) retry on the poll's backoff. A 401 is not a refusal:
+// it clears the token, and the next saved token loads again.
+const REFUSED_STATUSES: ReadonlySet<number> = new Set([400, 403, 404, 409, 422]);
+
+type Settled<T> = { ok: true; value: T } | { ok: false; error: ApiError };
+
+async function settleRefusal<T>(load: Promise<T>): Promise<Settled<T>> {
+  try {
+    return { ok: true, value: await load };
+  } catch (err: unknown) {
+    if (err instanceof ApiError && REFUSED_STATUSES.has(err.status)) {
+      return { ok: false, error: err };
+    }
+    throw err;
+  }
+}
 const once = () => true;
 
 interface ArtifactTarget {
@@ -90,16 +114,20 @@ function LoadError({ what, error, onRetry }: { what: string; error: unknown; onR
 }
 
 function DiffView({ slug, kind, name, from, to }: ArtifactTarget & { from: number; to: number }) {
-  const { data, error, refresh } = usePoll(
-    (signal) => getArtifactDiff(slug, kind, name, from, to, signal),
+  const { data: settled, error, refresh } = usePoll(
+    (signal) => settleRefusal(getArtifactDiff(slug, kind, name, from, to, signal)),
     { intervalMs: WORKSPACE_POLL_MS, stopWhen: once },
   );
-  if (data === null && error !== null) {
+  if (settled !== null && !settled.ok) {
+    return <LoadError what="diff" error={settled.error} onRetry={refresh} />;
+  }
+  if (settled === null && error !== null) {
     return <LoadError what="diff" error={error} onRetry={refresh} />;
   }
-  if (data === null) {
+  if (settled === null) {
     return <Skeleton label="Loading the diff" lines={4} />;
   }
+  const data = settled.value;
   const lines = data.unified_diff.split("\n");
   if (lines.length > 0 && lines[lines.length - 1] === "") {
     lines.pop();
@@ -107,13 +135,14 @@ function DiffView({ slug, kind, name, from, to }: ArtifactTarget & { from: numbe
   if (lines.length === 0) {
     return <p className="text-ink-muted">No differences</p>;
   }
+  const kinds = classifyDiffLines(lines);
   return (
     <pre
       aria-label={`Diff v${data.from_version} to v${data.to_version}`}
       className="overflow-x-auto rounded-md border border-line bg-canvas p-2 font-mono text-xs"
     >
       {lines.map((line, i) => {
-        const lineKind = diffLineKind(line);
+        const lineKind = kinds[i]!;
         return (
           <span key={i} data-diff={lineKind} className={`block whitespace-pre ${LINE_CLASS[lineKind]}`}>
             {line === "" ? " " : line}
@@ -125,17 +154,20 @@ function DiffView({ slug, kind, name, from, to }: ArtifactTarget & { from: numbe
 }
 
 function ContentView({ slug, kind, name, version }: ArtifactTarget & { version: number }) {
-  const { data, error, refresh } = usePoll(
-    (signal) => getArtifact(slug, kind, name, version, signal),
+  const { data: settled, error, refresh } = usePoll(
+    (signal) => settleRefusal(getArtifact(slug, kind, name, version, signal)),
     { intervalMs: WORKSPACE_POLL_MS, stopWhen: once },
   );
-  if (data === null && error !== null) {
+  if (settled !== null && !settled.ok) {
+    return <LoadError what="artifact" error={settled.error} onRetry={refresh} />;
+  }
+  if (settled === null && error !== null) {
     return <LoadError what="artifact" error={error} onRetry={refresh} />;
   }
-  if (data === null) {
+  if (settled === null) {
     return <Skeleton label={`Loading ${name} v${version}`} lines={6} />;
   }
-  const text = data.artifact.content_text ?? "";
+  const text = settled.value.artifact.content_text ?? "";
   return (
     <div aria-label={`${name} v${version}`} role="region" className="rounded-md border border-line p-3">
       {kind === "spec" || kind === "plan" ? (

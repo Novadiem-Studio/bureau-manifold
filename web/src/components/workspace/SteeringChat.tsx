@@ -35,11 +35,13 @@ export function SteeringChat({ slug, sent, onSent }: SteeringChatProps) {
     inFlight.current = true;
     setPending(true);
     setFailure(null);
-    sendRunMessage(slug, message).then(
+    const submitted = message;
+    sendRunMessage(slug, submitted).then(
       ({ command }) => {
         inFlight.current = false;
         setPending(false);
-        setMessage("");
+        // Typing goes on while a send is in flight: clear only the text that was sent.
+        setMessage((current) => (current === submitted ? "" : current));
         onSent(slug, command);
       },
       (err: unknown) => {

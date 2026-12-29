@@ -17,6 +17,7 @@ import type {
 } from "../../../lib/api/types";
 import { tokenStore } from "../../../lib/auth/token";
 import { Console } from "../../Console";
+import { classifyDiffLines } from "../ArtifactPanel";
 import { RunWorkspace } from "../RunWorkspace";
 
 // run-ratification.json: run atlas-rate-limits, spec.md v1 (id 901) and v2 (id 902), an open
@@ -389,6 +390,74 @@ describe("artifacts and steering (AC-13)", () => {
     expect(calls(api).filter((c) => c.includes("/diff?"))).toEqual([`GET ${SPEC_DIFF_PATH}`]);
   });
 
+  it("styles header lines only before the first hunk, and changes inside hunks by first character", () => {
+    expect(
+      classifyDiffLines([
+        "--- spec.md v1",
+        "+++ spec.md v2",
+        "@@ -4,3 +4,3 @@",
+        "----",
+        "+++ plus marks kept",
+        " context",
+        "\\ No newline at end of file",
+      ]),
+    ).toEqual(["header", "header", "hunk", "removed", "added", "context", "context"]);
+  });
+
+  it("stops on a diff the API refuses with a 4xx and retries only when asked", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let refuse = true;
+      const api = installFakeApi([
+        runRoute(RAT),
+        {
+          method: "GET",
+          path: SPEC_DIFF_PATH,
+          handler: () =>
+            refuse
+              ? { status: 422, body: { error: "invalid_request", fields: [] } }
+              : diffRoute.response!,
+        },
+      ]);
+      render(<RunWorkspace slug={SLUG} onGrillRevise={vi.fn()} />);
+      const region = await workspace();
+      const alert = await within(region).findByText(/Could not load the diff\./);
+      expect(alert.textContent).toContain("The API refused the request as invalid.");
+
+      // Well past the 60 s backoff cap: a refusal is not retried by itself.
+      await act(async () => {
+        vi.advanceTimersByTime(130000);
+      });
+      expect(count(api, `GET ${SPEC_DIFF_PATH}`)).toBe(1);
+
+      refuse = false;
+      await click(within(region).getByRole("button", { name: "Retry" }));
+      expect(await within(region).findByLabelText("Diff v1 to v2")).toBeTruthy();
+      expect(count(api, `GET ${SPEC_DIFF_PATH}`)).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps retrying a diff that failed with a 5xx", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const api = installFakeApi([
+        runRoute(RAT),
+        { method: "GET", path: SPEC_DIFF_PATH, response: { status: 500, body: { error: "internal" } } },
+      ]);
+      render(<RunWorkspace slug={SLUG} onGrillRevise={vi.fn()} />);
+      const region = await workspace();
+      await within(region).findByText(/Could not load the diff\./);
+      await act(async () => {
+        vi.advanceTimersByTime(130000);
+      });
+      expect(count(api, `GET ${SPEC_DIFF_PATH}`)).toBeGreaterThan(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("defaults to the two highest versions and asks for the pair the operator picks", async () => {
     const versions = [1, 2, 3].map((n) => ({
       ...(RAT.artifacts[0] as Artifact),
@@ -485,6 +554,68 @@ describe("artifacts and steering (AC-13)", () => {
     rerender(<RunWorkspace slug={SLUG} onGrillRevise={vi.fn()} />);
     const back = await workspace();
     expect(within(within(back).getByRole("list", { name: "Sent this session" })).getAllByRole("listitem")).toHaveLength(1);
+  });
+});
+
+describe("steering drafts", () => {
+  it("keeps text typed while a send is in flight, and keeps the draft when a send fails", async () => {
+    let release: (r: Response) => void = () => undefined;
+    let fail = false;
+    installFakeApi([
+      runRoute(RAT),
+      diffRoute,
+      {
+        method: "POST",
+        path: MESSAGES_PATH,
+        raw: (request) => {
+          if (fail) {
+            return new Response(JSON.stringify({ error: "wrong_phase" }), {
+              status: 409,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const message = (request.body as { message: string }).message;
+          return new Promise<Response>((resolve) => {
+            release = resolve;
+          }).then(
+            () =>
+              new Response(
+                JSON.stringify({
+                  command: {
+                    id: 601,
+                    run_id: RAT.run.id,
+                    source: "web",
+                    kind: "message",
+                    actor: "web",
+                    body_text: message,
+                    processed_at: null,
+                    created_at: "2026-12-21T10:12:00+00:00",
+                  },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+          );
+        },
+      },
+    ]);
+    render(<RunWorkspace slug={SLUG} onGrillRevise={vi.fn()} />);
+    const region = await workspace();
+    const box = within(region).getByLabelText("Message to the run") as HTMLTextAreaElement;
+
+    fireEvent.change(box, { target: { value: "First message" } });
+    await click(within(region).getByRole("button", { name: "Send" }));
+    fireEvent.change(box, { target: { value: "Second, still typing" } });
+    await act(async () => {
+      release(new Response(null));
+    });
+    const sent = await within(region).findByRole("list", { name: "Sent this session" });
+    expect(within(sent).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["First message"]);
+    expect(box.value).toBe("Second, still typing");
+
+    fail = true;
+    await click(within(region).getByRole("button", { name: "Send" }));
+    expect((await within(region).findByRole("alert")).textContent).toContain("Could not send the message.");
+    expect(box.value).toBe("Second, still typing");
   });
 });
 
