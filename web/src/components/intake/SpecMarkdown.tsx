@@ -9,6 +9,17 @@ const markdown = new MarkdownIt({ html: false, linkify: false });
 // make the operator's browser fetch whatever URL an answer names. `![alt](url)` renders as "!"
 // followed by an ordinary link, which loads nothing until clicked.
 markdown.disable("image");
+// Every link opens in a new tab. The bearer lives in memory only and the drawer holds unsaved
+// answers in state, so a same-tab navigation would drop both. noreferrer also keeps the console
+// address out of the target's logs. markdown-it has no default link_open rule.
+markdown.renderer.rules.link_open = (tokens, idx, options, _env, self) => {
+  const token = tokens[idx];
+  if (token !== undefined) {
+    token.attrSet("target", "_blank");
+    token.attrSet("rel", "noopener noreferrer");
+  }
+  return self.renderToken(tokens, idx, options);
+};
 
 // Tailwind's preflight flattens headings and lists, so the rendered elements are styled here.
 const proseClass =

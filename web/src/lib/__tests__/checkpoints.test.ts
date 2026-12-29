@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { optionLabel, sortedOptions } from "../checkpoints";
+import { isDestructiveOption, isPrimaryOption, optionLabel, sortedOptions } from "../checkpoints";
 
 const option = (option_key: string, label = "From the API", ordinal = 1) => ({
   ordinal,
@@ -26,5 +26,29 @@ describe("sortedOptions", () => {
     const input = [option("b", "B", 2), option("a", "A", 1)];
     expect(sortedOptions(input).map((o) => o.option_key)).toEqual(["a", "b"]);
     expect(input.map((o) => o.option_key)).toEqual(["b", "a"]);
+  });
+});
+
+describe("isDestructiveOption", () => {
+  it("is true for cancel only", () => {
+    expect(isDestructiveOption("cancel")).toBe(true);
+    for (const key of ["approve", "hold", "retry", "revise", "accept", "keep", "shift", "Cancel"]) {
+      expect(isDestructiveOption(key)).toBe(false);
+    }
+  });
+
+  it("is false for prototype names", () => {
+    for (const key of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      expect(isDestructiveOption(key)).toBe(false);
+    }
+  });
+});
+
+describe("isPrimaryOption", () => {
+  it("is true for approve only", () => {
+    expect(isPrimaryOption("approve")).toBe(true);
+    for (const key of ["cancel", "retry", "revise", "hold", "constructor"]) {
+      expect(isPrimaryOption(key)).toBe(false);
+    }
   });
 });

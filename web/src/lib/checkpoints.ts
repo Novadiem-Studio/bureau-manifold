@@ -22,3 +22,22 @@ export function optionLabel(kind: Checkpoint["kind"], option: CheckpointOption):
 export function sortedOptions(options: readonly CheckpointOption[]): CheckpointOption[] {
   return [...options].sort((a, b) => a.ordinal - b.ordinal);
 }
+
+// Option keys whose decide cannot be taken back, so the UI asks once more before sending.
+// `cancel` ends the run: the worker's "Cancel run", the design checkpoint's "Cancel the run" and a
+// fork's "Cancel the run" all use it. No other key the API emits (approve, hold, retry, revise,
+// accept, keep, shift) ends or discards a run.
+const DESTRUCTIVE_KEYS: ReadonlySet<string> = new Set(["cancel"]);
+
+/** True when deciding this option ends the run, so it gets a danger style and a confirm step. */
+export function isDestructiveOption(optionKey: string): boolean {
+  return DESTRUCTIVE_KEYS.has(optionKey);
+}
+
+/**
+ * True for the option drawn as the filled primary button: `approve` (the grill checkpoint's
+ * "Ratify" included). Chosen by key, never by position, so a reordered list cannot fill Cancel.
+ */
+export function isPrimaryOption(optionKey: string): boolean {
+  return optionKey === "approve";
+}

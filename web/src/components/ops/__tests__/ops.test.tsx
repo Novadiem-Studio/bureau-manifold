@@ -55,6 +55,14 @@ function probeCard(slug: string): HTMLElement {
   return screen.getByRole("listitem", { name: `Probe ${slug}` });
 }
 
+/** Delete, then Confirm on the inline step that follows. */
+function confirmDelete(slug: string) {
+  const card = probeCard(slug);
+  fireEvent.click(within(card).getByRole("button", { name: `Delete ${slug}` }));
+  const confirm = within(card).getByRole("group", { name: `Delete probe ${slug}?` });
+  fireEvent.click(within(confirm).getByRole("button", { name: "Confirm" }));
+}
+
 /** The value shown under one label on a probe card. */
 function cardValue(slug: string, label: string): string | null {
   const term = within(probeCard(slug)).getByText(label, { selector: "dt" });
@@ -241,12 +249,26 @@ describe("Health probes (AC-14, AC-19)", () => {
     expect(run?.body).toBeNull();
   });
 
-  it("deletes with DELETE /v1/ops/probes/{slug} and reloads", async () => {
+  it("asks Confirm / Keep before a delete: Keep sends nothing", async () => {
+    const api = await renderPanel(routes());
+    const card = probeCard("atlas-docs");
+    fireEvent.click(within(card).getByRole("button", { name: "Delete atlas-docs" }));
+    const confirm = within(card).getByRole("group", { name: "Delete probe atlas-docs?" });
+    expect(document.activeElement).toBe(within(confirm).getByRole("button", { name: "Keep" }));
+    expect(api.requestLog.filter((r) => r.method === "DELETE")).toEqual([]);
+
+    fireEvent.click(within(confirm).getByRole("button", { name: "Keep" }));
+    expect(within(card).queryByRole("group", { name: "Delete probe atlas-docs?" })).toBeNull();
+    expect(api.requestLog.filter((r) => r.method === "DELETE")).toEqual([]);
+    expect(probeLists(api)).toBe(1);
+  });
+
+  it("deletes with DELETE /v1/ops/probes/{slug} after Confirm and reloads", async () => {
     const api = await renderPanel([
       { method: "DELETE", path: "/v1/ops/probes/atlas-docs", response: { body: { deleted: true } } },
       ...routes(),
     ]);
-    fireEvent.click(within(probeCard("atlas-docs")).getByRole("button", { name: "Delete atlas-docs" }));
+    confirmDelete("atlas-docs");
     await waitFor(() => expect(probeLists(api)).toBe(2));
     const del = api.requestLog.filter((r) => r.method === "DELETE");
     expect(del.map((r) => r.path)).toEqual(["/v1/ops/probes/atlas-docs"]);
@@ -300,7 +322,7 @@ describe("Health probes (AC-14, AC-19)", () => {
 
       const deleteButton = screen.getByRole("button", { name: "Delete atlas-health" });
       expect(deleteButton.matches(":disabled")).toBe(false);
-      fireEvent.click(deleteButton);
+      confirmDelete("atlas-health");
       await waitFor(() => expect(calls(api)).toContain("DELETE /v1/ops/probes/atlas-health"));
       // Still off after the next action and reload.
       await waitFor(() => expect(probeLists(api)).toBe(3));
@@ -618,7 +640,7 @@ describe("Probe write lock, reload failures and token waits", () => {
       listRoute((n) => (n === 2 ? jsonReply({ error: "internal" }, 500) : jsonReply({ probes }))),
       ...routes().filter((r) => r.path !== PROBES_PATH),
     ]);
-    fireEvent.click(screen.getByRole("button", { name: "Delete atlas-docs" }));
+    confirmDelete("atlas-docs");
 
     const panel = screen.getByRole("region", { name: "Health probes" });
     const alert = await within(panel).findByRole("alert");

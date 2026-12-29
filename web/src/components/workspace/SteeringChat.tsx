@@ -65,7 +65,7 @@ export function SteeringChat({ slug, sent, onSent }: SteeringChatProps) {
           maxLength={STEERING_MAX_CHARS}
           rows={3}
           onChange={(e) => setMessage(e.target.value)}
-          className="rounded-md border border-line bg-panel-raised p-2 text-sm text-ink"
+          className="rounded-md border border-line-strong bg-panel-raised p-2 text-sm text-ink"
         />
         <div>
           <button

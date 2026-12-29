@@ -206,7 +206,7 @@ export function ArtifactPanel({ slug, artifacts }: ArtifactPanelProps) {
       <select
         value={value}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="rounded border border-line bg-panel-raised px-1 py-0.5 text-ink"
+        className="rounded border border-line-strong bg-panel-raised px-1 py-0.5 text-ink"
       >
         {versions.map((v) => (
           <option key={v} value={v}>
@@ -226,7 +226,7 @@ export function ArtifactPanel({ slug, artifacts }: ArtifactPanelProps) {
           <select
             value={group.key}
             onChange={(e) => setGroupKey(e.target.value)}
-            className="rounded border border-line bg-panel-raised px-1 py-0.5 text-ink"
+            className="rounded border border-line-strong bg-panel-raised px-1 py-0.5 text-ink"
           >
             {groups.map((g) => (
               <option key={g.key} value={g.key}>

@@ -63,39 +63,41 @@ export function Console({ voiceAgentId }: ConsoleProps) {
       <header className="flex items-baseline justify-between">
         <h1 className="text-lg font-semibold text-ink">The Bureau: Manifold</h1>
       </header>
-      <Zone id="zone-1" title="Zone 1: Telemetry and dispatch">
-        <div className="flex flex-col gap-6">
-          <TelemetryBar />
-          <div>
-            <button
-              type="button"
-              onClick={() => openInterview(null)}
-              className="rounded-md border border-accent px-3 py-2 text-sm font-medium text-accent"
-            >
-              New Build Interview
-            </button>
-          </div>
-          <DispatchForm />
-        </div>
-      </Zone>
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Zone id="zone-2" title="Zone 2: Inbox and board">
+      <main className="flex flex-col gap-4">
+        <Zone id="zone-1" title="Zone 1: Telemetry and dispatch">
           <div className="flex flex-col gap-6">
-            <CheckpointInbox onGrillRevise={openInterview} />
-            <RunBoard
-              selectedSlug={selectedSlug}
-              onSelect={setSelectedSlug}
-              onResumeInterview={openInterview}
-            />
+            <TelemetryBar />
+            <div>
+              <button
+                type="button"
+                onClick={() => openInterview(null)}
+                className="rounded-md border border-accent px-3 py-2 text-sm font-medium text-accent"
+              >
+                New Build Interview
+              </button>
+            </div>
+            <DispatchForm />
           </div>
         </Zone>
-        <Zone id="zone-3" title="Zone 3: Run workspace">
-          <RunWorkspace slug={selectedSlug} onGrillRevise={openInterview} />
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Zone id="zone-2" title="Zone 2: Inbox and board">
+            <div className="flex flex-col gap-6">
+              <CheckpointInbox onGrillRevise={openInterview} />
+              <RunBoard
+                selectedSlug={selectedSlug}
+                onSelect={setSelectedSlug}
+                onResumeInterview={openInterview}
+              />
+            </div>
+          </Zone>
+          <Zone id="zone-3" title="Zone 3: Run workspace">
+            <RunWorkspace slug={selectedSlug} onGrillRevise={openInterview} />
+          </Zone>
+        </div>
+        <Zone id="zone-4" title="Zone 4: Ops">
+          <OpsPanel />
         </Zone>
-      </div>
-      <Zone id="zone-4" title="Zone 4: Ops">
-        <OpsPanel />
-      </Zone>
+      </main>
       <InterviewDrawer
         key={resumeSlug === null ? "new" : `run:${resumeSlug}:${resumeOpens}`}
         open={interviewOpen}

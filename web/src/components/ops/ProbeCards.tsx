@@ -5,6 +5,7 @@ import { deleteProbe, listProbes, runProbes, upsertProbe } from "../../lib/api/e
 import type { Probe } from "../../lib/api/types";
 import { describeError, messageForCode } from "../../lib/errors";
 import { useArtifactLoad } from "../../lib/useArtifactLoad";
+import { ConfirmInline } from "../ui/ConfirmInline";
 import { DelayedLoader } from "../ui/DelayedLoader";
 import { Skeleton } from "../ui/Skeleton";
 import { ProbeForm } from "./ProbeForm";
@@ -17,6 +18,8 @@ type ActionState =
   | { status: "error"; message: string; details: string[] };
 
 const smallButton = "rounded-md border border-line px-3 py-1 text-sm text-ink disabled:opacity-50";
+const dangerButton =
+  "rounded-md border border-danger px-3 py-1 text-sm text-danger disabled:opacity-50";
 
 const show = (value: string | number | null) => (value === null ? "n/a" : String(value));
 
@@ -50,6 +53,8 @@ export function ProbeCards() {
   const [probesDisabled, setProbesDisabled] = useState(false);
   const [action, setAction] = useState<ActionState>({ status: "idle" });
   const [formSaving, setFormSaving] = useState(false);
+  // The probe whose Delete waits on Confirm / Keep. Arming takes no lock; only Confirm writes.
+  const [armedDelete, setArmedDelete] = useState<string | null>(null);
   // One lock for every probe write, the form's included: state alone can let a second click
   // through before React re-renders the disabled controls.
   const inFlight = useRef(false);
@@ -210,7 +215,7 @@ export function ProbeCards() {
                 <span className="text-ink">{probe.display_name}</span>
               </div>
               <ProbeFields probe={probe} />
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   disabled={probesDisabled || locked || reloadError !== null}
@@ -226,16 +231,25 @@ export function ProbeCards() {
                   disabled={locked}
                   aria-busy={busy(`delete:${probe.slug}`)}
                   aria-label={`Delete ${probe.slug}`}
-                  onClick={() =>
-                    act(`delete:${probe.slug}`, `Deleting ${probe.slug}...`, () =>
-                      deleteProbe(probe.slug),
-                    )
-                  }
-                  className={smallButton}
+                  onClick={() => setArmedDelete(probe.slug)}
+                  className={dangerButton}
                 >
                   Delete
                 </button>
               </div>
+              {armedDelete === probe.slug && (
+                <ConfirmInline
+                  prompt={`Delete probe ${probe.slug}?`}
+                  confirmDisabled={locked}
+                  onConfirm={() => {
+                    setArmedDelete(null);
+                    act(`delete:${probe.slug}`, `Deleting ${probe.slug}...`, () =>
+                      deleteProbe(probe.slug),
+                    );
+                  }}
+                  onKeep={() => setArmedDelete(null)}
+                />
+              )}
             </li>
           ))}
         </ul>

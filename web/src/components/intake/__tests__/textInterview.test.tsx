@@ -302,7 +302,7 @@ describe("text interview drawer", () => {
     expect(screen.getByText("A 50k-row export completes in pages of 5k.", { selector: "p" })).toBeTruthy();
   });
 
-  it("holds the option buttons disabled and busy while a decide is pending", async () => {
+  it("holds the option buttons disabled while a decide is pending, busy only on the one clicked", async () => {
     const reply = deferred<Response>();
     const api = installFakeApi([
       projectsRoute,
@@ -317,9 +317,12 @@ describe("text interview drawer", () => {
 
     await click("Ratify Spec & Start Build");
     const group = screen.getByRole("group", { name: "Decision" });
-    for (const button of within(group).getAllByRole("button")) {
+    const buttons = within(group).getAllByRole("button");
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
       expect(button).toHaveProperty("disabled", true);
-      expect(button.getAttribute("aria-busy")).toBe("true");
+      const clicked = button.textContent === "Ratify Spec & Start Build";
+      expect(button.getAttribute("aria-busy")).toBe(clicked ? "true" : "false");
     }
     await click("Ratify Spec & Start Build");
     await click("Request Edits");
@@ -330,6 +333,44 @@ describe("text interview drawer", () => {
     });
     expect(await screen.findByText("Build queued")).toBeTruthy();
     expect(calls(api).filter((c) => c.includes("/decide"))).toHaveLength(1);
+  });
+
+  it("asks before Start a new interview drops unsaved answers: Keep holds them, Confirm discards", async () => {
+    installFakeApi([projectsRoute, startRoute, answersRoute()]);
+    renderDrawer();
+    await startInterview();
+    const confirmGroup = () =>
+      screen.queryByRole("group", { name: "Discard the unsaved answers and start a new interview?" });
+
+    setSlot("outcome", ANSWERS.outcome);
+    await click("Start a new interview");
+    expect(confirmGroup()).not.toBeNull();
+    expect(document.activeElement?.textContent).toBe("Keep");
+
+    await click("Keep");
+    expect(confirmGroup()).toBeNull();
+    expect(slotBox("outcome").value).toBe(ANSWERS.outcome);
+
+    await click("Start a new interview");
+    await click("Confirm");
+    expect(confirmGroup()).toBeNull();
+    expect(await screen.findByRole("button", { name: "Start text interview" })).toBeTruthy();
+    expect(screen.queryByLabelText(LABELS.outcome)).toBeNull();
+  });
+
+  it("starts a new interview at once when every answer is saved", async () => {
+    const api = installFakeApi([projectsRoute, startRoute, answersRoute()]);
+    renderDrawer();
+    await startInterview();
+
+    setSlot("outcome", ANSWERS.outcome);
+    await click("Save answers");
+    await screen.findByText("Saved.");
+    expect(bodiesFor(api, "POST", ANSWERS_PATH)).toHaveLength(1);
+
+    await click("Start a new interview");
+    expect(screen.queryByRole("group", { name: /Discard the unsaved answers/ })).toBeNull();
+    expect(await screen.findByRole("button", { name: "Start text interview" })).toBeTruthy();
   });
 
   it("sends no answers turn when nothing changed and never sends a blank section", async () => {
@@ -605,6 +646,32 @@ describe("SpecMarkdown", () => {
     expect(container.textContent).toBe("Before !x after\n");
     expect(api.requestLog).toEqual([]);
   });
+
+  it("opens every link in a new tab with noopener noreferrer", () => {
+    const { container } = render(
+      <SpecMarkdown
+        source={"See [the docs](https://docs.acme.invalid/page) and ![shot](https://tracker.invalid/p.png) here"}
+      />,
+    );
+    const links = Array.from(container.querySelectorAll("a"));
+    expect(links.map((a) => a.getAttribute("href"))).toEqual([
+      "https://docs.acme.invalid/page",
+      "https://tracker.invalid/p.png",
+    ]);
+    for (const link of links) {
+      expect(link.getAttribute("target")).toBe("_blank");
+      expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    }
+  });
+
+  it("still drops a javascript: link and escapes raw HTML", () => {
+    const { container } = render(
+      <SpecMarkdown source={`Click [me](javascript:alert(1)) or ${XSS}`} />,
+    );
+    expect(container.querySelector("a")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toContain(XSS);
+  });
 });
 
 describe("RatificationView loading by itself", () => {
@@ -768,6 +835,10 @@ describe("Console interview wiring", () => {
 
     await act(async () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Start a new interview" }));
+    });
+    // The half-typed section is unsaved, so the drawer asks before dropping it.
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Confirm" }));
     });
     expect(await within(dialog).findByRole("button", { name: "Start text interview" })).toBeTruthy();
     expect(within(dialog).queryByLabelText(LABELS.outcome)).toBeNull();

@@ -32,6 +32,7 @@ import { INTERVIEW_PHASE, RATIFICATION_PHASE } from "../../lib/runPhases";
 import { useProjects } from "../../lib/useProjects";
 import { DEFAULT_WORKFLOW, WORKFLOW_IDS } from "../../lib/workflows";
 import type { DecideResult } from "../checkpoints/OptionButtons";
+import { ConfirmInline } from "../ui/ConfirmInline";
 import { Skeleton } from "../ui/Skeleton";
 import { loadWidget } from "../voice/loadWidget";
 import { VoiceInterview, type WidgetState } from "../voice/VoiceInterview";
@@ -119,7 +120,7 @@ function ErrorBlock({ error }: { error: ErrorState }) {
   );
 }
 
-const inputClass = "rounded-md border border-line bg-panel-raised px-3 py-2 text-sm text-ink";
+const inputClass = "rounded-md border border-line-strong bg-panel-raised px-3 py-2 text-sm text-ink";
 const primaryButton =
   "rounded-md bg-accent px-3 py-2 text-sm font-medium text-canvas disabled:opacity-50";
 const secondaryButton =
@@ -321,13 +322,15 @@ interface AnswersStepProps {
   missing: SpecSlot[] | null;
   externalContext: ExternalContext | null;
   onFinished: (data: RatificationData) => void;
+  // Told whether any section holds text the API has not acknowledged; false again on unmount.
+  onUnsavedChange: (unsaved: boolean) => void;
 }
 
 type Busy = "saving" | "finishing" | null;
 
 /** Step 2: the five sections. Each save sends only the sections that changed. */
 function AnswersStep(props: AnswersStepProps) {
-  const { slug, externalContext, onFinished } = props;
+  const { slug, externalContext, onFinished, onUnsavedChange } = props;
   const [values, setValues] = useState<SlotValues>(() => slotsFromDecisions(props.decisions));
   // What the API last acknowledged for each section: the baseline for "changed".
   const [saved, setSaved] = useState<SlotValues>(() => slotsFromDecisions(props.decisions));
@@ -337,6 +340,12 @@ function AnswersStep(props: AnswersStepProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<ErrorState>(null);
   const baseId = useId();
+  // The same test a save uses: a section that would go out in the next turn is unsaved.
+  const unsaved = changedAnswers(values, saved).length > 0;
+  useEffect(() => {
+    onUnsavedChange(unsaved);
+  }, [unsaved, onUnsavedChange]);
+  useEffect(() => () => onUnsavedChange(false), [onUnsavedChange]);
 
   // One answers turn for the changed sections. Resolves to the turn's reply, or to null when
   // nothing changed (no request is sent: the API refuses an empty list).
@@ -523,9 +532,17 @@ interface DrawerBodyProps {
   onClose: () => void;
   // Nothing is left to do here: a build was queued, or the run is past the interview.
   onEnded: () => void;
+  onUnsavedChange: (unsaved: boolean) => void;
 }
 
-function DrawerBody({ open, resumeSlug, voiceAgentId, onClose, onEnded }: DrawerBodyProps) {
+function DrawerBody({
+  open,
+  resumeSlug,
+  voiceAgentId,
+  onClose,
+  onEnded,
+  onUnsavedChange,
+}: DrawerBodyProps) {
   const [step, setStep] = useState<Step>(
     resumeSlug === null ? { kind: "start" } : { kind: "loading", slug: resumeSlug },
   );
@@ -667,6 +684,7 @@ function DrawerBody({ open, resumeSlug, voiceAgentId, onClose, onEnded }: Drawer
           decisions={step.decisions}
           missing={step.missing}
           externalContext={externalContext}
+          onUnsavedChange={onUnsavedChange}
           onFinished={(data) => setStep({ kind: "ratify", slug: step.slug, preloaded: data })}
         />
       );
@@ -718,6 +736,13 @@ export function InterviewDrawer({ open, onClose, resumeSlug, voiceAgentId }: Int
   const [fresh, setFresh] = useState(false);
   // Stable, so the body's load effect does not restart on a drawer re-render.
   const markEnded = useCallback(() => setEnded(true), []);
+  // Whether the answers form holds unsaved text. Read only on a click, so a ref, not state.
+  const unsaved = useRef(false);
+  const setUnsaved = useCallback((value: boolean) => {
+    unsaved.current = value;
+  }, []);
+  // "Start a new interview" waiting on Confirm / Keep because unsaved answers would be lost.
+  const [confirmNew, setConfirmNew] = useState(false);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const titleId = useId();
 
@@ -736,6 +761,7 @@ export function InterviewDrawer({ open, onClose, resumeSlug, voiceAgentId }: Int
   }, [open]);
 
   const close = () => {
+    setConfirmNew(false);
     if (ended) {
       setEnded(false);
       setSession((s) => s + 1);
@@ -745,10 +771,20 @@ export function InterviewDrawer({ open, onClose, resumeSlug, voiceAgentId }: Int
 
   // Abandons whatever is on screen (the run itself stays in the API) for a blank first step.
   const startNew = () => {
+    setConfirmNew(false);
     setEnded(false);
     setFresh(true);
     setSession((s) => s + 1);
     titleRef.current?.focus();
+  };
+
+  // Nothing unsaved: start over at once. Otherwise ask before discarding the typed answers.
+  const requestNew = () => {
+    if (unsaved.current) {
+      setConfirmNew(true);
+    } else {
+      startNew();
+    }
   };
 
   // Keep Tab and Shift+Tab inside the drawer; Escape closes it.
@@ -793,7 +829,7 @@ export function InterviewDrawer({ open, onClose, resumeSlug, voiceAgentId }: Int
             New Build Interview
           </h2>
           <div className="flex gap-2">
-            <button type="button" onClick={startNew} className={secondaryButton}>
+            <button type="button" onClick={requestNew} className={secondaryButton}>
               Start a new interview
             </button>
             <button type="button" onClick={close} className={secondaryButton}>
@@ -801,6 +837,13 @@ export function InterviewDrawer({ open, onClose, resumeSlug, voiceAgentId }: Int
             </button>
           </div>
         </div>
+        {confirmNew && (
+          <ConfirmInline
+            prompt="Discard the unsaved answers and start a new interview?"
+            onConfirm={startNew}
+            onKeep={() => setConfirmNew(false)}
+          />
+        )}
         <DrawerBody
           key={session}
           open={open}
@@ -808,6 +851,7 @@ export function InterviewDrawer({ open, onClose, resumeSlug, voiceAgentId }: Int
           voiceAgentId={voiceAgentId}
           onClose={close}
           onEnded={markEnded}
+          onUnsavedChange={setUnsaved}
         />
       </div>
     </div>

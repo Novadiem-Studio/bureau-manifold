@@ -105,7 +105,7 @@ export function TokenDialog() {
             spellCheck={false}
             value={value}
             onChange={(event) => setValue(event.target.value)}
-            className="rounded-md border border-line bg-panel-raised px-3 py-2 font-mono text-sm"
+            className="rounded-md border border-line-strong bg-panel-raised px-3 py-2 font-mono text-sm"
           />
           <div className="flex justify-end gap-2">
             <button

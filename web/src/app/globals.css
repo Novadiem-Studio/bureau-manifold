@@ -9,6 +9,8 @@
   --color-panel: #171a21;
   --color-panel-raised: #1f232c;
   --color-line: #2c313c;
+  /* Form-control borders only: at least 3:1 against panel and panel-raised (WCAG 1.4.11). */
+  --color-line-strong: #6b7385;
   --color-ink: #e6e8ec;
   --color-ink-muted: #9aa1ad;
   --color-accent: #6ea8fe;
@@ -19,11 +21,30 @@
   --color-loader: var(--color-accent);
 }
 
+html {
+  /* Native controls (select popups, checkboxes, spinners, scrollbars) draw dark too. */
+  color-scheme: dark;
+}
+
 html,
 body {
   background-color: var(--color-canvas);
   color: var(--color-ink);
   font-family: var(--font-sans);
+}
+
+/* In the base layer so the utilities' border and background colours still win; only the
+   cursor and a brightness lift are added. Disabled buttons get neither. */
+@layer base {
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  @media (hover: hover) {
+    button:not(:disabled):hover {
+      filter: brightness(1.2);
+    }
+  }
 }
 
 /* Loader: three dots that scale and fade. Only transform and opacity animate. */

@@ -249,6 +249,48 @@ describe("checkpoint inbox (AC-10, AC-25(iii))", () => {
     expect(api.requestLog.find((r) => r.path === decidePath(pushCp.id))?.method).toBe("POST");
   });
 
+  it("asks Confirm / Keep before a cancel decide: Keep sends nothing, Confirm sends cancel", async () => {
+    const api = installFakeApi([decideRoute(pushCp), ...mixedRoutes()]);
+    render(<CheckpointInbox onGrillRevise={vi.fn()} />);
+    await screen.findByText(`3 shown of ${OPEN_TOTAL} open`);
+    const push = row("external_action", "atlas-push");
+    const confirmGroup = () => within(push).queryByRole("group", { name: "Cancel the push? This cannot be undone." });
+
+    await click(within(push).getByRole("button", { name: "Cancel the push" }));
+    expect(confirmGroup()).not.toBeNull();
+    expect(document.activeElement?.textContent).toBe("Keep");
+    expect(decideBodies(api)).toEqual([]);
+
+    await click(within(confirmGroup()!).getByRole("button", { name: "Keep" }));
+    expect(confirmGroup()).toBeNull();
+    expect(decideBodies(api)).toEqual([]);
+
+    await click(within(push).getByRole("button", { name: "Cancel the push" }));
+    await click(within(confirmGroup()!).getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(decideBodies(api)).toEqual([{ decision: "cancel" }]));
+  });
+
+  it("fills approve and marks cancel as danger by key, whatever the order", async () => {
+    const reordered = makeCheckpoint(11, pushRun, "external_action", [
+      opt(1, "cancel", "Cancel the push"),
+      opt(2, "approve", "Approve the push"),
+    ]);
+    installFakeApi([
+      telemetryRoute,
+      { method: "GET", path: INBOX_RUNS_PATH, response: { body: { runs: [pushRun] } } },
+      { method: "GET", path: checkpointsPath(pushRun.slug), response: { body: { checkpoints: [reordered] } } },
+    ]);
+    render(<CheckpointInbox onGrillRevise={vi.fn()} />);
+    const push = await screen.findByRole("listitem", { name: "external_action checkpoint on atlas-push" });
+    expect(buttonLabels(push)).toEqual(["Cancel the push", "Approve the push"]);
+    const cancel = within(push).getByRole("button", { name: "Cancel the push" });
+    const approve = within(push).getByRole("button", { name: "Approve the push" });
+    expect(approve.className.split(" ")).toContain("bg-accent");
+    expect(cancel.className.split(" ")).not.toContain("bg-accent");
+    expect(cancel.className.split(" ")).toContain("text-danger");
+    expect(approve.className.split(" ")).not.toContain("text-danger");
+  });
+
   it("says Already decided when the decide was not applied, even after the row is gone", async () => {
     let decided = false;
     const api = installFakeApi([

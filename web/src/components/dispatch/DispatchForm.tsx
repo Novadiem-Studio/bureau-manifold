@@ -14,7 +14,7 @@ type SubmitState =
   | { status: "queued"; slug: string }
   | { status: "error"; message: string; details: string[] };
 
-const inputClass = "rounded-md border border-line bg-panel-raised px-3 py-2 text-sm text-ink";
+const inputClass = "rounded-md border border-line-strong bg-panel-raised px-3 py-2 text-sm text-ink";
 
 /** The "New Build" form: the direct path. It creates a run and never starts an interview. */
 export function DispatchForm() {

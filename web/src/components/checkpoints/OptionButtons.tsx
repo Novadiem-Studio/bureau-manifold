@@ -4,8 +4,14 @@ import { useRef, useState } from "react";
 import { ApiError } from "../../lib/api/client";
 import { decideCheckpoint } from "../../lib/api/endpoints";
 import type { Checkpoint } from "../../lib/api/types";
-import { optionLabel, sortedOptions } from "../../lib/checkpoints";
+import {
+  isDestructiveOption,
+  isPrimaryOption,
+  optionLabel,
+  sortedOptions,
+} from "../../lib/checkpoints";
 import { describeError } from "../../lib/errors";
+import { ConfirmInline } from "../ui/ConfirmInline";
 
 export interface DecideResult {
   checkpoint: Checkpoint;
@@ -30,9 +36,25 @@ type DecideState =
   | { status: "done"; applied: boolean }
   | { status: "error"; message: string; details: string[]; stale: boolean };
 
-/** One button per option the checkpoint carries; each click sends one decide. */
+const optionBase = "rounded-md border px-3 py-2 text-sm font-medium disabled:opacity-50";
+const optionStyle = (optionKey: string): string => {
+  if (isDestructiveOption(optionKey)) {
+    return `${optionBase} border-danger bg-panel-raised text-danger`;
+  }
+  if (isPrimaryOption(optionKey)) {
+    return `${optionBase} border-accent bg-accent text-canvas`;
+  }
+  return `${optionBase} border-line bg-panel-raised text-ink`;
+};
+
+/**
+ * One button per option the checkpoint carries; each click sends one decide. A destructive
+ * option (Cancel run) asks Confirm / Keep first, and only Confirm sends.
+ */
 export function OptionButtons({ checkpoint, onDecided, onRefresh }: OptionButtonsProps) {
   const [state, setState] = useState<DecideState>({ status: "idle" });
+  // The destructive option waiting on Confirm / Keep, if any.
+  const [armed, setArmed] = useState<string | null>(null);
   // State alone can let a second click through before React re-renders the disabled buttons.
   const inFlight = useRef(false);
 
@@ -56,28 +78,50 @@ export function OptionButtons({ checkpoint, onDecided, onRefresh }: OptionButton
     );
   };
 
+  const choose = (optionKey: string) => {
+    if (isDestructiveOption(optionKey)) {
+      setArmed(optionKey);
+      return;
+    }
+    setArmed(null);
+    decide(optionKey);
+  };
+
   const pending = state.status === "pending";
   const locked = pending || state.status === "done";
+  const options = sortedOptions(checkpoint.options);
+  const armedOption = armed === null ? undefined : options.find((o) => o.option_key === armed);
   const offerRefresh =
     onRefresh !== undefined &&
     ((state.status === "done" && !state.applied) || (state.status === "error" && state.stale));
 
   return (
     <div className="flex flex-col gap-2">
-      <div role="group" aria-label="Decision" aria-busy={pending} className="flex flex-wrap gap-2">
-        {sortedOptions(checkpoint.options).map((option) => (
+      <div role="group" aria-label="Decision" className="flex flex-wrap gap-2">
+        {options.map((option) => (
           <button
             key={option.option_key}
             type="button"
             disabled={locked}
-            aria-busy={pending}
-            onClick={() => decide(option.option_key)}
-            className="rounded-md border border-line bg-panel-raised px-3 py-2 text-sm font-medium text-ink first:border-accent first:bg-accent first:text-canvas disabled:opacity-50"
+            // Busy marks the one choice going out; the rest are only disabled.
+            aria-busy={pending && state.optionKey === option.option_key}
+            onClick={() => choose(option.option_key)}
+            className={optionStyle(option.option_key)}
           >
             {optionLabel(checkpoint.kind, option)}
           </button>
         ))}
       </div>
+      {armedOption !== undefined && !locked && (
+        <ConfirmInline
+          prompt={`${optionLabel(checkpoint.kind, armedOption)}? This cannot be undone.`}
+          onConfirm={() => {
+            setArmed(null);
+            decide(armedOption.option_key);
+          }}
+          onKeep={() => setArmed(null)}
+        />
+      )}
       {state.status === "done" && !state.applied && (
         <p role="status" className="text-warn">
           Already decided

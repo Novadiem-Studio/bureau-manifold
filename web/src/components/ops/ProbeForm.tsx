@@ -25,7 +25,7 @@ type SaveState =
   | { status: "saved"; slug: string }
   | { status: "error"; message: string; details: string[] };
 
-const inputClass = "rounded-md border border-line bg-panel-raised px-3 py-2 text-sm text-ink";
+const inputClass = "rounded-md border border-line-strong bg-panel-raised px-3 py-2 text-sm text-ink";
 const DEFAULT_EXPECTED_STATUS = "200";
 
 /** Adds a probe (or replaces one with the same slug) through POST /v1/ops/probes. */
