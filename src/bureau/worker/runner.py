@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import tempfile
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
@@ -60,7 +60,7 @@ from bureau.worker.sandbox import (
     SandboxedRuntimeProvider,
 )
 from bureau.worker.stager import run_cold_diff_review
-from bureau.worker.workflows.planning import PlanningDriver
+from bureau.worker.workflows.planning import Heartbeat, PlanningDriver
 
 MAX_CODER_BOUNCES = 2
 PLANNING_WORKFLOWS = frozenset({"feature", "execute-plan"})
@@ -454,39 +454,46 @@ class StepWorker:
                 continue
 
             heartbeat.assert_active()
-            assert_wt = Path(current.worktree_path or "")
-            assert_branch = current.branch or ""
-            self._git.push_branch(
-                assert_wt, github_repo=project.github_repo, branch=assert_branch
-            )
-            diff_art = self._store.get_artifact(current.id, kind="diff", name="diff.patch")
-            self._open_checkpoint(
-                current,
-                kind="external_action",
-                artifact_version_id=diff_art.id if diff_art is not None else None,
-                question=(
-                    f"Approve merge commit (--merge) for PR #{current.pr_number}"
-                    f" at HEAD {(current.head_sha or '')[:8]}?"
-                ),
-                options=(
-                    CheckpointOption(
-                        ordinal=1,
-                        option_key="approve",
-                        label="Approve and merge commit (--merge)",
-                    ),
-                    CheckpointOption(
-                        ordinal=2,
-                        option_key="hold",
-                        label="Hold PR open without merging",
-                    ),
-                ),
-                status="awaiting_human",
-                phase="awaiting_merge_approval",
-            )
+            self._open_merge_checkpoint(current, project)
             return
 
+    def _open_merge_checkpoint(self, run: Run, project: Project) -> None:
+        assert_wt = Path(run.worktree_path or "")
+        assert_branch = run.branch or ""
+        self._git.push_branch(
+            assert_wt, github_repo=project.github_repo, branch=assert_branch
+        )
+        diff_art = self._store.get_artifact(run.id, kind="diff", name="diff.patch")
+        self._open_checkpoint(
+            run,
+            kind="external_action",
+            artifact_version_id=diff_art.id if diff_art is not None else None,
+            question=(
+                f"Approve merge commit (--merge) for PR #{run.pr_number}"
+                f" at HEAD {(run.head_sha or '')[:8]}?"
+            ),
+            options=(
+                CheckpointOption(
+                    ordinal=1,
+                    option_key="approve",
+                    label="Approve and merge commit (--merge)",
+                ),
+                CheckpointOption(
+                    ordinal=2,
+                    option_key="hold",
+                    label="Hold PR open without merging",
+                ),
+            ),
+            status="awaiting_human",
+            phase="awaiting_merge_approval",
+        )
+
     def _handle_adjudication_decision(
-        self, run: Run, project: Project
+        self,
+        run: Run,
+        project: Project,
+        *,
+        park_phase: str = "awaiting_adjudication",
     ) -> tuple[bool, str]:
         checkpoints = self._store.list_checkpoints(run.id, open_only=False)
         fork_cps = [cp for cp in checkpoints if cp.kind == "genuine_fork"]
@@ -496,7 +503,7 @@ class StepWorker:
         latest_cp = fork_cps[-1]
         if latest_cp.status == "open":
             self._store.update_run_state(
-                run.id, status="awaiting_human", phase="awaiting_adjudication"
+                run.id, status="awaiting_human", phase=park_phase
             )
             return False, ""
 
@@ -570,6 +577,7 @@ class StepWorker:
         *,
         bounce_no: int,
         feedback_notes: str,
+        extra_context: str = "",
     ) -> tuple[Run, str]:
         if run.worktree_path is None or run.base_sha is None or run.branch is None:
             raise InvalidRequestError("run missing worktree_path or base_sha")
@@ -586,6 +594,8 @@ class StepWorker:
         prompt = f"Task: {run.title}\n\nBrief:\n{brief}\n"
         if feedback_notes:
             prompt += f"\nRework instructions:\n{feedback_notes}\n"
+        if extra_context:
+            prompt += f"\nContext:\n{extra_context}\n"
 
         completed = self._spawn_runner.execute(
             SpawnSpec(
@@ -774,7 +784,12 @@ class StepWorker:
         )
 
     def _handle_merge_decision(
-        self, run: Run, project: Project, *, heartbeat: _LeaseHeartbeat
+        self,
+        run: Run,
+        project: Project,
+        *,
+        heartbeat: Heartbeat,
+        terminal_check: Callable[[Run, Project], None] | None = None,
     ) -> None:
         checkpoints = self._store.list_checkpoints(run.id, open_only=False)
         merge_cps = [cp for cp in checkpoints if cp.kind == "external_action"]
@@ -823,15 +838,18 @@ class StepWorker:
                     f"worktree HEAD {live_head} drifted from approved {run.head_sha}"
                 )
 
-        required_gates = [g.name for g in project.gates]
-        gate_runs = self._store.list_gate_runs(run.id, head_sha=run.head_sha)
-        verdicts = self._store.list_verdicts(run.id, git_head_sha=run.head_sha)
-        verify_terminal_pairing(
-            head_sha=run.head_sha,
-            required_gate_names=required_gates,
-            gate_runs=gate_runs,
-            verdicts=verdicts,
-        )
+        if terminal_check is None:
+            required_gates = [g.name for g in project.gates]
+            gate_runs = self._store.list_gate_runs(run.id, head_sha=run.head_sha)
+            verdicts = self._store.list_verdicts(run.id, git_head_sha=run.head_sha)
+            verify_terminal_pairing(
+                head_sha=run.head_sha,
+                required_gate_names=required_gates,
+                gate_runs=gate_runs,
+                verdicts=verdicts,
+            )
+        else:
+            terminal_check(run, project)
 
         heartbeat.assert_active()
         self._delivery.merge_pr(
@@ -855,3 +873,93 @@ class StepWorker:
             clear_worktree_path=True,
             closed=True,
         )
+
+    # `BuildHost` (`workflows/build_steps.py`): public delegates for the building drivers.
+
+    def setup_delivery(self, run: Run, project: Project) -> Run:
+        return self._setup_delivery(run, project)
+
+    def run_coder_pass(
+        self,
+        run: Run,
+        project: Project,
+        *,
+        bounce_no: int,
+        feedback_notes: str,
+        extra_context: str = "",
+    ) -> tuple[Run, str]:
+        return self._run_coder_pass(
+            run,
+            project,
+            bounce_no=bounce_no,
+            feedback_notes=feedback_notes,
+            extra_context=extra_context,
+        )
+
+    def run_local_gates(self, run: Run, project: Project) -> tuple[bool, str]:
+        return self._run_local_gates(run, project)
+
+    def run_cold_review_pass(self, run: Run, project: Project) -> tuple[bool, str]:
+        return self._run_cold_review_pass(run, project)
+
+    def open_merge_checkpoint(self, run: Run, project: Project) -> None:
+        self._open_merge_checkpoint(run, project)
+
+    def handle_merge_decision(
+        self,
+        run: Run,
+        project: Project,
+        *,
+        heartbeat: Heartbeat,
+        terminal_check: Callable[[Run, Project], None] | None = None,
+    ) -> None:
+        self._handle_merge_decision(
+            run, project, heartbeat=heartbeat, terminal_check=terminal_check
+        )
+
+    def handle_adjudication_decision(
+        self,
+        run: Run,
+        project: Project,
+        *,
+        park_phase: str = "awaiting_adjudication",
+    ) -> tuple[bool, str]:
+        return self._handle_adjudication_decision(run, project, park_phase=park_phase)
+
+    def park_for_human_escalation(self, run: Run, *, question: str) -> None:
+        self._park_for_human_escalation(run, question=question)
+
+    def open_checkpoint(
+        self,
+        run: Run,
+        *,
+        kind: CheckpointKind,
+        question: str,
+        options: Sequence[CheckpointOption] = (),
+        signals: Sequence[int] = (),
+        artifact_version_id: int | None = None,
+        status: RunStatus,
+        phase: str,
+    ) -> Checkpoint:
+        return self._open_checkpoint(
+            run,
+            kind=kind,
+            question=question,
+            options=options,
+            signals=signals,
+            artifact_version_id=artifact_version_id,
+            status=status,
+            phase=phase,
+        )
+
+    def count_prior_coder_spawns(self, run_id: int) -> int:
+        return self._count_prior_coder_spawns(run_id)
+
+    def cold_task_markdown(self, run: Run) -> str:
+        return self._cold_task_markdown(run)
+
+    def latest_task_brief(self, run_id: int) -> str:
+        return self._latest_task_brief(run_id)
+
+    def latest_failure_feedback(self, run: Run) -> str:
+        return self._latest_failure_feedback(run)
