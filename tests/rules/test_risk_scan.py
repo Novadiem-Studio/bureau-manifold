@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -66,7 +67,6 @@ def test_info_string_is_stripped_before_matching() -> None:
         "",
         "# Project Context\n\nNo tags here.\n",
         _doc(json.dumps({"tags": [ATLAS_TAG]}), info="json"),
-        _doc(json.dumps({"tags": [ATLAS_TAG]}), info="json risk_tags extra"),
         _doc(json.dumps({"tags": [ATLAS_TAG]}), info="json integration_gate"),
         # Indented code, not a fence: no info string, so not a tag block.
         "Text\n\n    {\"tags\": []}\n",
@@ -145,6 +145,40 @@ MALFORMED: dict[str, str] = {
     "too_many_paths": _tags_doc([_tag(paths=[f"p{n}" for n in range(MAX_TAG_PATHS + 1)])]),
     "over_size": _tags_doc([ATLAS_TAG]) + "x" * MAX_RISK_TAGS_BYTES,
     "lone_surrogate": _tags_doc([ATLAS_TAG]) + "\ud800",
+    # Duplicate JSON keys: each value is valid alone, so only the duplicate refuses.
+    "duplicate_top_level_key": _doc('{"tags": [' + json.dumps(ATLAS_TAG) + '], "tags": []}'),
+    "duplicate_top_level_key_reversed": _doc(
+        '{"tags": [], "tags": [' + json.dumps(ATLAS_TAG) + "]}"
+    ),
+    "duplicate_tag_paths": _doc(
+        '{"tags": [{"id": "atlas-reports", "level": "review",'
+        ' "paths": ["src/atlas/reports/**"], "paths": ["src/atlas/other/**"]}]}'
+    ),
+    "duplicate_tag_id_key": _doc(
+        '{"tags": [{"id": "atlas-reports", "id": "atlas-other", "level": "review",'
+        ' "paths": ["src/atlas/reports/**"]}]}'
+    ),
+    # Near-miss fence info strings: refused, never read as "no block".
+    "info_double_space": _doc(json.dumps({"tags": [ATLAS_TAG]}), info="json  risk_tags"),
+    "info_tab": _doc(json.dumps({"tags": [ATLAS_TAG]}), info="json\trisk_tags"),
+    "info_upper_json": _doc(json.dumps({"tags": [ATLAS_TAG]}), info="JSON risk_tags"),
+    "info_upper_tags": _doc(json.dumps({"tags": [ATLAS_TAG]}), info="json RISK_TAGS"),
+    "info_hyphen": _doc(json.dumps({"tags": [ATLAS_TAG]}), info="json risk-tags"),
+    "info_no_separator": _doc(json.dumps({"tags": [ATLAS_TAG]}), info="json risktags"),
+    "info_singular": _doc(json.dumps({"tags": [ATLAS_TAG]}), info="json risk_tag"),
+    "info_no_language": _doc(json.dumps({"tags": [ATLAS_TAG]}), info="risk_tags"),
+    "info_trailing_word": _doc(json.dumps({"tags": [ATLAS_TAG]}), info="json risk_tags extra"),
+    "exact_block_plus_near_miss": _tags_doc([ATLAS_TAG])
+    + "\n"
+    + _doc(json.dumps({"tags": [_tag(id="atlas-other")]}), info="json risk-tags"),
+    "near_miss_before_exact_block": _doc(json.dumps({"tags": []}), info="JSON risk_tags")
+    + "\n"
+    + _tags_doc([ATLAS_TAG]),
+    # Paths fnmatch cannot match as written.
+    "path_dot_slash": _tags_doc([_tag(paths=["src/**", "./src/atlas/reports/**"])]),
+    "path_brackets": _tags_doc([_tag(paths=["web/app/[id]/**"])]),
+    "path_open_bracket_only": _tags_doc([_tag(paths=["web/app/[id/**"])]),
+    "path_close_bracket_only": _tags_doc([_tag(paths=["web/app/id]/**"])]),
 }
 
 
@@ -154,6 +188,21 @@ def test_malformed_block_is_refused(name: str) -> None:
         parse_risk_tags(MALFORMED[name])
     # Fixed text: the block's own content is never echoed.
     assert "atlas" not in str(caught.value)
+
+
+def test_repository_project_context_parses_to_its_three_tags() -> None:
+    root = Path(__file__).resolve().parents[2]
+    text = (root / RISK_TAGS_PATH).read_text(encoding="utf-8")
+    assert [tag.id for tag in parse_risk_tags(text)] == [
+        "db-migrations",
+        "cleanroom-stager",
+        "mcp-and-auth-gate",
+    ]
+
+
+def test_dot_inside_a_path_is_accepted() -> None:
+    tags = parse_risk_tags(_tags_doc([_tag(paths=["src/.config/**", "a./b"])]))
+    assert tags[0].paths == ("src/.config/**", "a./b")
 
 
 def test_match_risk_tags_is_sorted_and_deduplicated() -> None:

@@ -94,6 +94,9 @@ RISK_TAG_LEVEL = "review"
 _TAG_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 _COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _TAG_KEYS = frozenset({"id", "level", "paths"})
+# A fence whose info string mentions risk tags in any spelling but is not exactly
+# RISK_TAGS_INFO is a typo of the block, refused rather than read as "no block".
+_NEAR_MISS_INFO_RE = re.compile(r"risk[\s_-]*tags?", re.IGNORECASE)
 _PARSER = MarkdownIt("commonmark")
 
 
@@ -134,31 +137,55 @@ def _parse_tag(raw: object) -> RiskTag:
         raise _refuse(f"a tag may list at most {MAX_TAG_PATHS} paths")
     if not all(isinstance(path, str) and path for path in paths):
         raise _refuse("every tag path must be a non-empty string")
+    if any(path.startswith("./") for path in paths):
+        raise _refuse('a tag path must not start with "./"')
+    if any("[" in path or "]" in path for path in paths):
+        raise _refuse("a tag path must not contain [ or ]")
     return RiskTag(id=tag_id, paths=tuple(paths))
+
+
+class _DuplicateKeyError(Exception):
+    pass
+
+
+def _refuse_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _DuplicateKeyError
+        obj[key] = value
+    return obj
 
 
 def parse_risk_tags(text: str) -> tuple[RiskTag, ...]:
     """Tags of the single `json risk_tags` fence in `text`, in file order; `()` when none.
 
     Every malformed input raises `InvalidRequestError`: a malformed block refuses the run rather
-    than silently dropping tags."""
+    than silently dropping tags. That includes a duplicate JSON key at any level and a fence
+    whose info string names risk tags without being exactly `json risk_tags`."""
     try:
         size = len(text.encode("utf-8"))
     except UnicodeEncodeError as exc:
         raise _refuse("text is not valid UTF-8") from exc
     if size > MAX_RISK_TAGS_BYTES:
         raise _refuse(f"text is over {MAX_RISK_TAGS_BYTES} bytes")
-    fences = [
-        tok
-        for tok in _PARSER.parse(text)
-        if tok.type == "fence" and tok.info.strip() == RISK_TAGS_INFO
-    ]
+    fences = []
+    for tok in _PARSER.parse(text):
+        if tok.type != "fence":
+            continue
+        info = tok.info.strip()
+        if info == RISK_TAGS_INFO:
+            fences.append(tok)
+        elif _NEAR_MISS_INFO_RE.search(info):
+            raise _refuse('fence info string must be exactly "json risk_tags"')
     if not fences:
         return ()
     if len(fences) > 1:
         raise _refuse("more than one block")
     try:
-        doc = json.loads(fences[0].content)
+        doc = json.loads(fences[0].content, object_pairs_hook=_refuse_duplicate_keys)
+    except _DuplicateKeyError as exc:
+        raise _refuse("duplicate JSON key") from exc
     except (ValueError, RecursionError) as exc:
         raise _refuse("block is not valid JSON") from exc
     if not isinstance(doc, dict) or set(doc) != {"tags"} or not isinstance(doc["tags"], list):
@@ -174,7 +201,9 @@ def parse_risk_tags(text: str) -> tuple[RiskTag, ...]:
 
 def match_risk_tags(changed_paths: Sequence[str], tags: Sequence[RiskTag]) -> tuple[str, ...]:
     """Sorted ids of the tags with a glob matching any changed path (`fnmatchcase`, so `*`
-    also crosses `/`)."""
+    also crosses `/`). Changed paths are repo-relative with no `./` prefix, and `[...]` would be a
+    character class, so `parse_risk_tags` refuses any tag path that starts with `./` or holds
+    `[` or `]` (a Next.js `web/app/[id]/**` cannot be written as a tag)."""
     return tuple(
         sorted(
             {

@@ -103,7 +103,11 @@ def check_phase_coverage(
 
 
 def _short_list(shas: Sequence[str], limit: int) -> str:
-    return ", ".join(sha[:8] for sha in shas[:limit]) or "none"
+    """Up to `limit` 8-char SHAs; `none` for an empty list, `...` when the budget hid them all."""
+    shown = ", ".join(sha[:8] for sha in shas[:limit])
+    if shown:
+        return shown
+    return "..." if shas else "none"
 
 
 def assert_phase_coverage(

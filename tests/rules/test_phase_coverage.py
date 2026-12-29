@@ -155,8 +155,9 @@ def test_scans_for_commits_not_listed_are_ignored() -> None:
     assert report.unscanned == (C2,)
 
 
-def test_any_flagged_scan_flags_the_commit() -> None:
-    scans: list[ScannedCommit] = [_Scan(C1, False), _Scan(C1, True)]
+@pytest.mark.parametrize("order", [(False, True), (True, False)])
+def test_any_flagged_scan_flags_the_commit(order: tuple[bool, bool]) -> None:
+    scans: list[ScannedCommit] = [_Scan(C1, flag) for flag in order]
     assert check_phase_coverage((C1,), scans, []).unreviewed == (C1,)
 
 
@@ -199,7 +200,7 @@ def test_assert_phase_coverage_message_is_fixed_and_bounded() -> None:
     assert message == (
         "phase coverage incomplete: 6 unscanned commit(s)"
         " [22222222, 33333333, 44444444, 55555555, 66666666], 1 flagged commit(s)"
-        " without a passing cold verdict [none]"
+        " without a passing cold verdict [...]"
     )
     assert MAX_REPORTED_SHAS == 5
     assert C7[:8] not in message
