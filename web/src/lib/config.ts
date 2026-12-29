@@ -15,3 +15,9 @@ export const INBOX_CONCURRENCY = 5;
 export const LOADER_DELAY_MS = 300;
 
 export const ELEVENLABS_WIDGET_SRC = "https://unpkg.com/@elevenlabs/convai-widget-embed@0.35.0";
+// Subresource integrity for exactly that version: sha384 of dist/index.js in the npm tarball of
+// @elevenlabs/convai-widget-embed 0.35.0 (the file the pinned URL serves). Bump both together.
+export const ELEVENLABS_WIDGET_INTEGRITY =
+  "sha384-DQJX0vl/05nV3wHxwUL07gVha8qWJE5EQCZt3gXW1iAV7+wktICds2Ir+EwAX6Mi";
+// How long a loaded widget script gets to define its element before the load counts as failed.
+export const ELEVENLABS_WIDGET_DEFINE_TIMEOUT_MS = 5000;

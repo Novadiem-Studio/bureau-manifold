@@ -28,6 +28,7 @@ import type {
   WorkflowId,
 } from "../../lib/api/types";
 import { describeError } from "../../lib/errors";
+import { INTERVIEW_PHASE, RATIFICATION_PHASE } from "../../lib/runPhases";
 import { useProjects } from "../../lib/useProjects";
 import { DEFAULT_WORKFLOW, WORKFLOW_IDS } from "../../lib/workflows";
 import type { DecideResult } from "../checkpoints/OptionButtons";
@@ -36,10 +37,6 @@ import { loadWidget } from "../voice/loadWidget";
 import { VoiceInterview, type WidgetState } from "../voice/VoiceInterview";
 import { VoiceTrigger } from "../voice/VoiceTrigger";
 import { RatificationView, type RatificationData } from "./RatificationView";
-
-// The run phase interview_finish moves a run into (src/bureau/rules/interview.py).
-const RATIFICATION_PHASE = "spec_ratification";
-const INTERVIEW_PHASE = "interview";
 
 // The five spec sections in the API's canonical order, each with its fixed prompt line.
 const SLOTS: readonly { slot: SpecSlot; label: string; prompt: string }[] = [
@@ -234,7 +231,7 @@ function StartStep({ open, voiceAgentId, onStarted }: StartStepProps) {
     <form
       ref={formRef}
       onSubmit={onSubmit}
-      aria-label="Start text interview"
+      aria-label="Start an interview"
       className="flex flex-col gap-3"
     >
       <div className="grid gap-3 md:grid-cols-2">

@@ -5,11 +5,9 @@ import { getRun } from "../../lib/api/endpoints";
 import type { Run, RunDecision, RunDetail } from "../../lib/api/types";
 import { VOICE_POLL_DEADLINE_MS, VOICE_POLL_MS } from "../../lib/config";
 import { describeError } from "../../lib/errors";
+import { INTERVIEW_PHASE } from "../../lib/runPhases";
 import { usePoll } from "../../lib/usePoll";
 
-// The run phase while sections are collected (src/bureau/rules/interview.py). The voice agent's
-// interview_finish moves the run on to spec_ratification.
-const INTERVIEW_PHASE = "interview";
 const STOPPED_STATUSES: readonly string[] = ["cancelled", "failed"];
 
 export type WidgetState = "loading" | "ready" | "error";

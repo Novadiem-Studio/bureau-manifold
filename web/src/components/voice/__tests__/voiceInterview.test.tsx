@@ -287,7 +287,10 @@ describe("voice interview", () => {
     fillStep1(dialog);
     await flush(VOICE_POLL_MS * 3);
 
-    expect(within(dialog).getByRole("button", { name: VOICE_BUTTON })).toBeTruthy();
+    // One step 1 form holds both ways in.
+    const form = within(dialog).getByRole("form", { name: "Start an interview" });
+    expect(within(form).getByRole("button", { name: "Start text interview" })).toBeTruthy();
+    expect(within(form).getByRole("button", { name: VOICE_BUTTON })).toBeTruthy();
     expect(loader).toHaveBeenCalledTimes(0);
     expect(widgetScripts()).toEqual([]);
     expect(widget()).toBeNull();
