@@ -26,18 +26,19 @@ AUTH = AuthConfig(
     hs256_secret=b"atlas-test-secret-0123456789-abcdefgh",
 )
 
-# The seed in migrations/0001_initial.sql, in the order the route must return it.
+# The seed in migrations/0001_initial.sql, in the order the route must return it: tiers by
+# runtime, then rank (cheap, standard, strong, frontier, escalated), not by name.
 ROUTING_TIERS = [
     {"runtime": "claude", "tier": "cheap", "model_slug": "haiku"},
-    {"runtime": "claude", "tier": "escalated", "model_slug": "fable"},
-    {"runtime": "claude", "tier": "frontier", "model_slug": "opus"},
     {"runtime": "claude", "tier": "standard", "model_slug": "sonnet"},
     {"runtime": "claude", "tier": "strong", "model_slug": "opus"},
+    {"runtime": "claude", "tier": "frontier", "model_slug": "opus"},
+    {"runtime": "claude", "tier": "escalated", "model_slug": "fable"},
     {"runtime": "openai", "tier": "cheap", "model_slug": "gpt-5.6-terra"},
-    {"runtime": "openai", "tier": "escalated", "model_slug": "gpt-6-astra"},
-    {"runtime": "openai", "tier": "frontier", "model_slug": "gpt-6-astra"},
     {"runtime": "openai", "tier": "standard", "model_slug": "gpt-5.6-sol"},
     {"runtime": "openai", "tier": "strong", "model_slug": "gpt-5.6-sol"},
+    {"runtime": "openai", "tier": "frontier", "model_slug": "gpt-6-astra"},
+    {"runtime": "openai", "tier": "escalated", "model_slug": "gpt-6-astra"},
 ]
 
 
@@ -84,12 +85,19 @@ def _assert_json_types(body: dict[str, Any]) -> None:
 
 
 def test_serializer_sorts_each_list_whatever_the_snapshot_order() -> None:
-    # Every dict is built in reverse of the wanted order, so no sort can pass by accident.
+    # Every dict is built in reverse of the wanted order, so no sort can pass by accident. The
+    # tiers use all five names, whose rank order differs from their alphabetical order.
     snapshot = RoutingPolicySnapshot(
         tier_models={
-            ("openai", "strong"): "atlas-model-d",
-            ("openai", "cheap"): "atlas-model-c",
-            ("claude", "strong"): "atlas-model-b",
+            ("openai", "escalated"): "atlas-model-j",
+            ("openai", "frontier"): "atlas-model-i",
+            ("openai", "strong"): "atlas-model-h",
+            ("openai", "standard"): "atlas-model-g",
+            ("openai", "cheap"): "atlas-model-f",
+            ("claude", "escalated"): "atlas-model-e",
+            ("claude", "frontier"): "atlas-model-d",
+            ("claude", "strong"): "atlas-model-c",
+            ("claude", "standard"): "atlas-model-b",
             ("claude", "cheap"): "atlas-model-a",
         },
         roles={
@@ -110,9 +118,15 @@ def test_serializer_sorts_each_list_whatever_the_snapshot_order() -> None:
     assert body == {
         "routing_tiers": [
             {"runtime": "claude", "tier": "cheap", "model_slug": "atlas-model-a"},
-            {"runtime": "claude", "tier": "strong", "model_slug": "atlas-model-b"},
-            {"runtime": "openai", "tier": "cheap", "model_slug": "atlas-model-c"},
-            {"runtime": "openai", "tier": "strong", "model_slug": "atlas-model-d"},
+            {"runtime": "claude", "tier": "standard", "model_slug": "atlas-model-b"},
+            {"runtime": "claude", "tier": "strong", "model_slug": "atlas-model-c"},
+            {"runtime": "claude", "tier": "frontier", "model_slug": "atlas-model-d"},
+            {"runtime": "claude", "tier": "escalated", "model_slug": "atlas-model-e"},
+            {"runtime": "openai", "tier": "cheap", "model_slug": "atlas-model-f"},
+            {"runtime": "openai", "tier": "standard", "model_slug": "atlas-model-g"},
+            {"runtime": "openai", "tier": "strong", "model_slug": "atlas-model-h"},
+            {"runtime": "openai", "tier": "frontier", "model_slug": "atlas-model-i"},
+            {"runtime": "openai", "tier": "escalated", "model_slug": "atlas-model-j"},
         ],
         "role_policies": [
             _role("architect", "strong", True, "strong"),

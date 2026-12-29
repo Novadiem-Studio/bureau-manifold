@@ -20,6 +20,7 @@ from bureau.models import (
     SpawnRecord,
     VerdictRecord,
 )
+from bureau.rules.routing import TIER_ORDER
 from bureau.services.control_plane import ArtifactDiff, RunDetail
 from bureau.services.interviews import InterviewFinish, InterviewStart, InterviewState
 
@@ -42,11 +43,14 @@ def serialize_project(project: Project) -> dict[str, Any]:
 
 
 def serialize_routing_policy(snapshot: RoutingPolicySnapshot) -> dict[str, Any]:
-    # The repository reads have no `order by`, so the order is fixed here.
+    # The repository reads have no `order by`, so the order is fixed here. Tiers go in rank
+    # order (cheap first), so a client can show them as they come.
     return {
         "routing_tiers": [
             {"runtime": runtime, "tier": tier, "model_slug": slug}
-            for (runtime, tier), slug in sorted(snapshot.tier_models.items())
+            for (runtime, tier), slug in sorted(
+                snapshot.tier_models.items(), key=lambda kv: (kv[0][0], TIER_ORDER[kv[0][1]])
+            )
         ],
         "role_policies": [
             {
