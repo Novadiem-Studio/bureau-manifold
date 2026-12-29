@@ -22,6 +22,7 @@ export type RunStatus =
   | "cancelled";
 
 export type RuntimeId = "claude" | "openai";
+export type TierName = "cheap" | "standard" | "strong" | "frontier" | "escalated";
 
 export type ArtifactKind =
   | "spec"
@@ -298,6 +299,33 @@ export interface Telemetry {
     cgroup_memory_max_bytes: number | null;
     cgroup_cpu_quota_cores: number | null;
   };
+}
+
+// GET /v1/ops/routing (serialize_routing_policy). Each list comes sorted by the API: tiers by
+// runtime then tier rank, roles by role_key, rungs by (runtime, bounce_no).
+export interface RoutingTier {
+  runtime: RuntimeId;
+  tier: TierName;
+  model_slug: string;
+}
+
+export interface RolePolicy {
+  role_key: string;
+  default_tier: TierName;
+  fresh_context_required: boolean;
+  floor_tier: TierName;
+}
+
+export interface EscalationRung {
+  runtime: RuntimeId;
+  bounce_no: number;
+  target_tier: TierName;
+}
+
+export interface RoutingPolicy {
+  routing_tiers: RoutingTier[];
+  role_policies: RolePolicy[];
+  escalation_rungs: EscalationRung[];
 }
 
 export interface ArtifactDiff {

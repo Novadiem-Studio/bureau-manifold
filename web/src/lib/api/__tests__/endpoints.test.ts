@@ -9,6 +9,7 @@ import {
   finishInterview,
   getArtifact,
   getArtifactDiff,
+  getRoutingPolicy,
   getRun,
   getTelemetry,
   listCheckpoints,
@@ -103,6 +104,7 @@ const cases: Case[] = [
   },
   { name: "listProbes", method: "GET", path: "/v1/ops/probes", body: null, call: (s) => listProbes(s) },
   { name: "upsertProbe", method: "POST", path: "/v1/ops/probes", body: probeBody, call: (s) => upsertProbe(probeBody, s) },
+  { name: "getRoutingPolicy", method: "GET", path: "/v1/ops/routing", body: null, call: (s) => getRoutingPolicy(s) },
   { name: "runProbes", method: "POST", path: "/v1/ops/probes/run", body: null, call: (s) => runProbes(s) },
   {
     name: "deleteProbe",
@@ -118,8 +120,8 @@ beforeEach(() => {
 });
 
 describe("endpoints", () => {
-  it("covers all 17 endpoint functions", () => {
-    expect(new Set(cases.map((c) => c.name)).size).toBe(17);
+  it("covers all 18 endpoint functions", () => {
+    expect(new Set(cases.map((c) => c.name)).size).toBe(18);
   });
 
   it.each(cases)("$name sends $method $path with no-store and the caller's signal", async (c) => {

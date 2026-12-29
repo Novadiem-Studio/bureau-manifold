@@ -6,6 +6,7 @@ import { RunBoard } from "./board/RunBoard";
 import { DispatchForm } from "./dispatch/DispatchForm";
 import { CheckpointInbox } from "./inbox/CheckpointInbox";
 import { InterviewDrawer } from "./intake/InterviewDrawer";
+import { OpsPanel } from "./ops/OpsPanel";
 import { TelemetryBar } from "./telemetry/TelemetryBar";
 import { RunWorkspace } from "./workspace/RunWorkspace";
 
@@ -93,7 +94,7 @@ export function Console({ voiceAgentId }: ConsoleProps) {
         </Zone>
       </div>
       <Zone id="zone-4" title="Zone 4: Ops">
-        Nothing here yet.
+        <OpsPanel />
       </Zone>
       <InterviewDrawer
         key={resumeSlug === null ? "new" : `run:${resumeSlug}:${resumeOpens}`}

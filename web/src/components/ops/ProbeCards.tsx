@@ -1,0 +1,194 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { deleteProbe, listProbes, runProbes, upsertProbe } from "../../lib/api/endpoints";
+import type { Probe } from "../../lib/api/types";
+import { describeError, messageForCode } from "../../lib/errors";
+import { useArtifactLoad } from "../../lib/useArtifactLoad";
+import { DelayedLoader } from "../ui/DelayedLoader";
+import { Skeleton } from "../ui/Skeleton";
+import { ProbeForm } from "./ProbeForm";
+import { isProbesDisabled } from "./probesDisabled";
+
+type ActionState =
+  | { status: "idle" }
+  | { status: "pending"; label: string }
+  | { status: "error"; message: string; details: string[] };
+
+const smallButton = "rounded-md border border-line px-3 py-1 text-sm text-ink disabled:opacity-50";
+
+const show = (value: string | number | null) => (value === null ? "n/a" : String(value));
+
+function ProbeFields({ probe }: { probe: Probe }) {
+  const fields: { label: string; value: string }[] = [
+    { label: "Target URL", value: probe.target_url },
+    { label: "Expected status", value: String(probe.expected_status) },
+    { label: "Enabled", value: probe.enabled ? "yes" : "no" },
+    { label: "Last checked", value: show(probe.last_checked_at) },
+    { label: "Outcome", value: show(probe.last_outcome) },
+    { label: "Status", value: show(probe.last_status) },
+    { label: "Latency (ms)", value: show(probe.last_latency_ms) },
+    { label: "Error class", value: show(probe.last_error_class) },
+  ];
+  return (
+    <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-2">
+      {fields.map((field) => (
+        <div key={field.label} className="flex flex-col">
+          <dt className="text-xs text-ink-muted">{field.label}</dt>
+          <dd className="break-all font-mono text-ink">{field.value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/** Health probes: one card per probe as listed, with enable/disable, delete, Run now and add. */
+export function ProbeCards() {
+  const { value, error, waitingForToken, refresh } = useArtifactLoad(listProbes);
+  // Held for the session: once the API says probes_disabled, add, toggle and run stay off.
+  const [probesDisabled, setProbesDisabled] = useState(false);
+  const [action, setAction] = useState<ActionState>({ status: "idle" });
+  // State alone can let a second click through before React re-renders the disabled buttons.
+  const inFlight = useRef(false);
+
+  const act = (label: string, send: () => Promise<unknown>) => {
+    if (inFlight.current) {
+      return;
+    }
+    inFlight.current = true;
+    setAction({ status: "pending", label });
+    send().then(
+      () => {
+        inFlight.current = false;
+        setAction({ status: "idle" });
+        refresh();
+      },
+      (err: unknown) => {
+        inFlight.current = false;
+        if (isProbesDisabled(err)) {
+          setProbesDisabled(true);
+          setAction({ status: "idle" });
+        } else {
+          setAction({ status: "error", ...describeError(err) });
+        }
+        refresh();
+      },
+    );
+  };
+
+  // Exactly the probe's own upsert fields, with `enabled` flipped. Never spread the probe: the
+  // API refuses unknown keys such as `id` and the `last_*` results.
+  const toggle = (probe: Probe) =>
+    act(`${probe.enabled ? "Disabling" : "Enabling"} ${probe.slug}...`, () =>
+      upsertProbe({
+        slug: probe.slug,
+        display_name: probe.display_name,
+        target_url: probe.target_url,
+        expected_status: probe.expected_status,
+        enabled: !probe.enabled,
+      }),
+    );
+
+  const pending = action.status === "pending";
+  const failure = error === null ? null : describeError(error);
+  const probes = value?.probes ?? null;
+
+  return (
+    <section aria-label="Health probes" className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="text-sm font-semibold text-ink">Health probes</h3>
+        <button
+          type="button"
+          disabled={probesDisabled || pending}
+          aria-busy={pending}
+          onClick={() => act("Running probes...", () => runProbes())}
+          className={smallButton}
+        >
+          Run now
+        </button>
+      </div>
+      {probesDisabled && (
+        <p role="status" className="text-warn">
+          {messageForCode("probes_disabled")} Adding, enabling, disabling and running probes are
+          off for this session. Delete still works.
+        </p>
+      )}
+      {pending && <DelayedLoader label={action.label} />}
+      {action.status === "error" && (
+        <div role="alert" className="text-danger">
+          <p>{action.message}</p>
+          {action.details.length > 0 && (
+            <ul className="list-disc pl-5">
+              {action.details.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {waitingForToken && (
+        <p role="status" className="text-ink-muted">
+          Waiting for a bearer token to load probes.
+        </p>
+      )}
+      {failure !== null && (
+        <div role="alert" className="flex flex-col items-start gap-1 text-danger">
+          <p>Could not load probes. {failure.message}</p>
+          <button type="button" onClick={refresh} className={smallButton}>
+            Retry probes
+          </button>
+        </div>
+      )}
+      {probes === null && failure === null && !waitingForToken && (
+        <Skeleton label="Loading probes" lines={3} />
+      )}
+      {probes !== null && probes.length === 0 && (
+        <p className="text-ink-muted">No probes yet. Add one below.</p>
+      )}
+      {probes !== null && probes.length > 0 && (
+        <ul aria-label="Probes" className="grid gap-2 md:grid-cols-2">
+          {probes.map((probe) => (
+            <li
+              key={probe.slug}
+              aria-label={`Probe ${probe.slug}`}
+              className="flex flex-col gap-2 rounded-md border border-line bg-panel-raised p-3"
+            >
+              <div className="flex flex-wrap items-baseline gap-x-2">
+                <span className="font-mono text-ink">{probe.slug}</span>
+                <span className="text-ink">{probe.display_name}</span>
+              </div>
+              <ProbeFields probe={probe} />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={probesDisabled || pending}
+                  aria-busy={pending}
+                  aria-label={`${probe.enabled ? "Disable" : "Enable"} ${probe.slug}`}
+                  onClick={() => toggle(probe)}
+                  className={smallButton}
+                >
+                  {probe.enabled ? "Disable" : "Enable"}
+                </button>
+                <button
+                  type="button"
+                  disabled={pending}
+                  aria-busy={pending}
+                  aria-label={`Delete ${probe.slug}`}
+                  onClick={() => act(`Deleting ${probe.slug}...`, () => deleteProbe(probe.slug))}
+                  className={smallButton}
+                >
+                  Delete
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <ProbeForm
+        disabled={probesDisabled}
+        onProbesDisabled={() => setProbesDisabled(true)}
+        onSettled={refresh}
+      />
+    </section>
+  );
+}

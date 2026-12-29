@@ -1,0 +1,150 @@
+{
+  "routing_tiers": [
+    {
+      "runtime": "claude",
+      "tier": "cheap",
+      "model_slug": "haiku"
+    },
+    {
+      "runtime": "claude",
+      "tier": "standard",
+      "model_slug": "sonnet"
+    },
+    {
+      "runtime": "claude",
+      "tier": "strong",
+      "model_slug": "opus"
+    },
+    {
+      "runtime": "claude",
+      "tier": "frontier",
+      "model_slug": "opus"
+    },
+    {
+      "runtime": "claude",
+      "tier": "escalated",
+      "model_slug": "fable"
+    },
+    {
+      "runtime": "openai",
+      "tier": "cheap",
+      "model_slug": "gpt-5.6-terra"
+    },
+    {
+      "runtime": "openai",
+      "tier": "standard",
+      "model_slug": "gpt-5.6-sol"
+    },
+    {
+      "runtime": "openai",
+      "tier": "strong",
+      "model_slug": "gpt-5.6-sol"
+    },
+    {
+      "runtime": "openai",
+      "tier": "frontier",
+      "model_slug": "gpt-6-astra"
+    },
+    {
+      "runtime": "openai",
+      "tier": "escalated",
+      "model_slug": "gpt-6-astra"
+    }
+  ],
+  "role_policies": [
+    {
+      "role_key": "analizer",
+      "default_tier": "standard",
+      "fresh_context_required": true,
+      "floor_tier": "standard"
+    },
+    {
+      "role_key": "architect",
+      "default_tier": "strong",
+      "fresh_context_required": true,
+      "floor_tier": "strong"
+    },
+    {
+      "role_key": "challenger",
+      "default_tier": "strong",
+      "fresh_context_required": true,
+      "floor_tier": "strong"
+    },
+    {
+      "role_key": "cleric",
+      "default_tier": "standard",
+      "fresh_context_required": true,
+      "floor_tier": "standard"
+    },
+    {
+      "role_key": "cold_reviewer",
+      "default_tier": "strong",
+      "fresh_context_required": true,
+      "floor_tier": "strong"
+    },
+    {
+      "role_key": "conductor",
+      "default_tier": "strong",
+      "fresh_context_required": false,
+      "floor_tier": "standard"
+    },
+    {
+      "role_key": "mage",
+      "default_tier": "standard",
+      "fresh_context_required": true,
+      "floor_tier": "standard"
+    },
+    {
+      "role_key": "mechanic",
+      "default_tier": "standard",
+      "fresh_context_required": true,
+      "floor_tier": "standard"
+    },
+    {
+      "role_key": "scoot",
+      "default_tier": "cheap",
+      "fresh_context_required": true,
+      "floor_tier": "cheap"
+    },
+    {
+      "role_key": "spellwright",
+      "default_tier": "standard",
+      "fresh_context_required": true,
+      "floor_tier": "standard"
+    },
+    {
+      "role_key": "systemsmith",
+      "default_tier": "strong",
+      "fresh_context_required": true,
+      "floor_tier": "standard"
+    },
+    {
+      "role_key": "tally",
+      "default_tier": "standard",
+      "fresh_context_required": true,
+      "floor_tier": "standard"
+    }
+  ],
+  "escalation_rungs": [
+    {
+      "runtime": "claude",
+      "bounce_no": 1,
+      "target_tier": "strong"
+    },
+    {
+      "runtime": "claude",
+      "bounce_no": 2,
+      "target_tier": "escalated"
+    },
+    {
+      "runtime": "openai",
+      "bounce_no": 1,
+      "target_tier": "strong"
+    },
+    {
+      "runtime": "openai",
+      "bounce_no": 2,
+      "target_tier": "escalated"
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 // Typed /v1 endpoints. Each returns the response body exactly as the API sends it, envelope
 // included (`{runs}`, `{run}`, `{checkpoint, applied}` ...); routes that answer unwrapped (run
-// detail, interviews, telemetry, diff) return the bare object.
+// detail, interviews, telemetry, routing, diff) return the bare object.
 import { apiFetch } from "./client";
 import type {
   Artifact,
@@ -19,6 +19,7 @@ import type {
   Run,
   RunCreateBody,
   RunDetail,
+  RoutingPolicy,
   RunStatus,
   Telemetry,
 } from "./types";
@@ -140,4 +141,8 @@ export function runProbes(signal?: AbortSignal): Promise<{ probes: Probe[] }> {
 
 export function deleteProbe(slug: string, signal?: AbortSignal): Promise<{ deleted: boolean }> {
   return apiFetch("DELETE", `/v1/ops/probes/${seg(slug)}`, undefined, signal);
+}
+
+export function getRoutingPolicy(signal?: AbortSignal): Promise<RoutingPolicy> {
+  return apiFetch<RoutingPolicy>("GET", "/v1/ops/routing", undefined, signal);
 }

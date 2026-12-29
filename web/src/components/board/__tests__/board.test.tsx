@@ -5,7 +5,12 @@ import projects from "../../../../tests/fixtures/projects.json";
 import runRatification from "../../../../tests/fixtures/run-ratification.json";
 import runsFixture from "../../../../tests/fixtures/runs.json";
 import telemetry from "../../../../tests/fixtures/telemetry.json";
-import { BOARD_RUNS_PATHS, emptyZone2Routes, INBOX_RUNS_PATH } from "../../../../tests/zone2Routes";
+import {
+  BOARD_RUNS_PATHS,
+  emptyZone2Routes,
+  emptyZone4Routes,
+  INBOX_RUNS_PATH,
+} from "../../../../tests/zone2Routes";
 import type { Run } from "../../../lib/api/types";
 import { tokenStore } from "../../../lib/auth/token";
 import { Console } from "../../Console";
@@ -175,6 +180,7 @@ describe("Resume interview from the board (AC-31(i))", () => {
       { method: "GET", path: INBOX_RUNS_PATH, response: { body: { runs: [] } } },
       ...boardRoutes(),
       { method: "GET", path: RUN_PATH, response: { body: interviewDetail } },
+      ...emptyZone4Routes(),
     ];
   }
 

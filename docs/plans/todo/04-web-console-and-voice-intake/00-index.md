@@ -239,6 +239,6 @@ case "$body" in *'"auth":"Bearer smoke-token"'*'"path":"/v1/health"'*) echo "dev
 
 ## Coupling seams
 
-- **07 ↔ 08 (variant (a) only).** Contract: `GET /v1/ops/routing` returns `{"routing_tiers":[{runtime,tier,model_slug}], "role_policies":[{role_key,default_tier,fresh_context_required,floor_tier}], "escalation_rungs":[{runtime,bounce_no,target_tier}]}`, sorted by `(runtime, tier)`, `role_key` and `(runtime, bounce_no)`. Phase lock after 07 is accepted and before 08 starts: GB green, or AC-18 recorded as proven by PR `verify` only.
+- **07 ↔ 08 (variant (a) only).** Contract: `GET /v1/ops/routing` returns `{"routing_tiers":[{runtime,tier,model_slug}], "role_policies":[{role_key,default_tier,fresh_context_required,floor_tier}], "escalation_rungs":[{runtime,bounce_no,target_tier}]}`, sorted by runtime, then tier rank (cheap, standard, strong, frontier, escalated), `role_key` and `(runtime, bounce_no)`. Phase lock after 07 is accepted and before 08 starts: GB green, or AC-18 recorded as proven by PR `verify` only.
 
 All other prompts are one coder (The Mage), so there is no other cross-coder seam.
