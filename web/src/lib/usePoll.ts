@@ -108,6 +108,8 @@ export function usePoll<T>(
       controller?.abort();
       const current = new AbortController();
       controller = current;
+      // A restart (enabled toggled, interval or deadline changed) starts a fresh, unexpired poll.
+      setExpired(false);
       setLoading(true);
       loadRef.current(current.signal).then(
         (result) => {
@@ -156,7 +158,6 @@ export function usePoll<T>(
       halted = false;
       failures = 0;
       startedAt = Date.now();
-      setExpired(false);
       run();
     };
 

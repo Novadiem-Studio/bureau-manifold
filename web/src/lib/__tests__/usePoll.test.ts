@@ -204,6 +204,26 @@ describe("usePoll", () => {
     expect(api.requestLog).toHaveLength(4);
   });
 
+  it("clears expired when a restart polls again", async () => {
+    const api = telemetryApi(() => ({ status: 200, body: telemetry }));
+    let enabled = true;
+    const hook = renderHook(() => usePoll(getTelemetry, { intervalMs: BASE_MS, deadlineMs: 1500, enabled }));
+    unmount = hook.unmount;
+
+    await advance(0);
+    await advance(2 * BASE_MS);
+    expect(hook.result.current.expired).toBe(true);
+    const before = api.requestLog.length;
+
+    enabled = false;
+    hook.rerender();
+    enabled = true;
+    hook.rerender();
+    await advance(0);
+    expect(hook.result.current.expired).toBe(false);
+    expect(api.requestLog).toHaveLength(before + 1);
+  });
+
   it("does nothing while disabled", async () => {
     const api = telemetryApi(() => ({ status: 200, body: telemetry }));
     const { result } = mount({ intervalMs: BASE_MS, enabled: false });
