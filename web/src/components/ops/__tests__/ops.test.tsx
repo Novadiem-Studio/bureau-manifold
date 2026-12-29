@@ -612,7 +612,7 @@ describe("Probe write lock, reload failures and token waits", () => {
     expect(posts()).toBe(1);
   });
 
-  it("a failed reload after a write releases the lock and shows the error with Retry", async () => {
+  it("a failed reload after a write releases the lock but keeps the toggles off until Retry", async () => {
     const api = await renderPanel([
       { method: "DELETE", path: "/v1/ops/probes/atlas-docs", response: { body: { deleted: true } } },
       listRoute((n) => (n === 2 ? jsonReply({ error: "internal" }, 500) : jsonReply({ probes }))),
@@ -624,8 +624,12 @@ describe("Probe write lock, reload failures and token waits", () => {
     const alert = await within(panel).findByRole("alert");
     expect(alert.textContent).toContain("Could not reload probes.");
     expect(alert.textContent).toContain(ERROR_MESSAGES.internal);
-    for (const name of ["Run now", "Disable atlas-health", "Delete atlas-health", "Delete atlas-docs"]) {
+    for (const name of ["Run now", "Delete atlas-health", "Delete atlas-docs"]) {
       expect(screen.getByRole("button", { name }).matches(":disabled"), name).toBe(false);
+    }
+    // Toggles send the card's fields back, so they wait for fresh ones.
+    for (const name of ["Disable atlas-health", "Enable atlas-docs"]) {
+      expect(screen.getByRole("button", { name }).matches(":disabled"), name).toBe(true);
     }
     const form = screen.getByRole("form", { name: "Add probe" });
     expect(within(form).getByRole("button", { name: "Add probe" }).matches(":disabled")).toBe(false);
@@ -633,6 +637,36 @@ describe("Probe write lock, reload failures and token waits", () => {
     fireEvent.click(within(alert).getByRole("button", { name: "Retry probes" }));
     await waitFor(() => expect(probeLists(api)).toBe(3));
     await waitFor(() => expect(within(panel).queryByRole("alert")).toBeNull());
+    expect(screen.getByRole("button", { name: "Disable atlas-health" }).matches(":disabled")).toBe(false);
+  });
+
+  it("a toggle cannot revert a save whose reload failed", async () => {
+    const moved = { ...atlasHealth, target_url: "https://moved.atlas.invalid/health" };
+    const api = await renderPanel([
+      { method: "POST", path: PROBES_PATH, response: { status: 201, body: { probe: moved } } },
+      listRoute((n) => {
+        if (n === 2) {
+          return jsonReply({ error: "internal" }, 500);
+        }
+        return jsonReply({ probes: n === 1 ? probes : [moved, probes[1]] });
+      }),
+      ...routes().filter((r) => r.path !== PROBES_PATH),
+    ]);
+    fireEvent.submit(
+      fillForm({ slug: "atlas-health", name: "Atlas health", url: moved.target_url, status: "200", enabled: true }),
+    );
+    const panel = screen.getByRole("region", { name: "Health probes" });
+    expect((await within(panel).findByRole("alert")).textContent).toContain("Could not reload probes.");
+    // The card still shows the pre-save URL; its toggle must not send it back.
+    expect(cardValue("atlas-health", "Target URL")).toBe(atlasHealth.target_url);
+    const toggleButton = screen.getByRole("button", { name: "Disable atlas-health" });
+    expect(toggleButton.matches(":disabled")).toBe(true);
+    fireEvent.click(toggleButton);
+    expect(api.requestLog.filter((r) => r.method === "POST")).toHaveLength(1);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Retry probes" }));
+    await waitFor(() => expect(cardValue("atlas-health", "Target URL")).toBe(moved.target_url));
+    expect(screen.getByRole("button", { name: "Disable atlas-health" }).matches(":disabled")).toBe(false);
   });
 
   it("the probe list waits on a 401 and loads once a token is saved", async () => {

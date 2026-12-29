@@ -109,7 +109,12 @@ export function ProbeCards() {
 
   // Exactly the probe's own upsert fields, with `enabled` flipped. Never spread the probe: the
   // API refuses unknown keys such as `id` and the `last_*` results.
-  const toggle = (probe: Probe) =>
+  // A toggle sends the card's fields back, so it needs them fresh: after a failed reload the cards
+  // may predate a save, and toggling would silently revert it. Retry clears this.
+  const toggle = (probe: Probe) => {
+    if (reloadError !== null) {
+      return;
+    }
     act(`toggle:${probe.slug}`, `${probe.enabled ? "Disabling" : "Enabling"} ${probe.slug}...`, () =>
       upsertProbe({
         slug: probe.slug,
@@ -119,6 +124,7 @@ export function ProbeCards() {
         enabled: !probe.enabled,
       }),
     );
+  };
 
   const pending = action.status === "pending";
   // Any write in flight, from a card or the form, or a reload still to land after one.
@@ -176,7 +182,10 @@ export function ProbeCards() {
       )}
       {reloadFailure !== null && (
         <div role="alert" className="flex flex-col items-start gap-1 text-danger">
-          <p>Could not reload probes. {reloadFailure.message} Showing the last list received.</p>
+          <p>
+            Could not reload probes. {reloadFailure.message} Showing the last list received.
+            Enable and Disable are off until a reload succeeds.
+          </p>
           <button type="button" onClick={refresh} className={smallButton}>
             Retry probes
           </button>
@@ -204,7 +213,7 @@ export function ProbeCards() {
               <div className="flex gap-2">
                 <button
                   type="button"
-                  disabled={probesDisabled || locked}
+                  disabled={probesDisabled || locked || reloadError !== null}
                   aria-busy={busy(`toggle:${probe.slug}`)}
                   aria-label={`${probe.enabled ? "Disable" : "Enable"} ${probe.slug}`}
                   onClick={() => toggle(probe)}
