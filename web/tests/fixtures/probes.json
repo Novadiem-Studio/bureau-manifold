@@ -1,0 +1,32 @@
+{
+  "probes": [
+    {
+      "id": 2,
+      "slug": "atlas-health",
+      "display_name": "Atlas health",
+      "target_url": "https://atlas.invalid/health",
+      "expected_status": 200,
+      "enabled": true,
+      "created_at": "2026-12-20T18:00:00+00:00",
+      "last_checked_at": "2026-12-28T09:30:00+00:00",
+      "last_outcome": "down",
+      "last_status": 503,
+      "last_latency_ms": 0,
+      "last_error_class": "StatusMismatch"
+    },
+    {
+      "id": 1,
+      "slug": "atlas-docs",
+      "display_name": "Atlas docs",
+      "target_url": "https://docs.atlas.invalid/ready",
+      "expected_status": 204,
+      "enabled": false,
+      "created_at": "2026-12-19T18:00:00+00:00",
+      "last_checked_at": null,
+      "last_outcome": null,
+      "last_status": null,
+      "last_latency_ms": null,
+      "last_error_class": null
+    }
+  ]
+}

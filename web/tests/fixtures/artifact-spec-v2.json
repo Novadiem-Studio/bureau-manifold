@@ -1,0 +1,15 @@
+{
+  "artifact": {
+    "id": 902,
+    "run_id": 57,
+    "kind": "spec",
+    "name": "spec.md",
+    "version_no": 2,
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "git_base_sha": null,
+    "git_head_sha": null,
+    "created_by_spawn_id": null,
+    "created_at": "2026-12-21T10:09:00+00:00",
+    "content_text": "# Spec: Rate-limit the export endpoint\n\n- Run slug: atlas-rate-limits\n- Project slug: atlas-service\n\n## Outcome\n\nExports stay under the 30 s gateway timeout.\n\n## Scope\n\nThe export endpoint and its worker. <img src=x onerror=alert(1)>\n\n## Non-goals\n\nNo change to the import path.\n\n## Risk surfaces\n\nCustomer data leaving the service.\n\n## Acceptance criteria\n\nA 50k-row export completes in pages of 5k.\n"
+  }
+}

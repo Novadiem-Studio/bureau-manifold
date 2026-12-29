@@ -1,0 +1,37 @@
+{
+  "run": {
+    "id": 57,
+    "slug": "atlas-rate-limits",
+    "project_id": 3,
+    "project_slug": "atlas-service",
+    "campaign_id": null,
+    "title": "Rate-limit the export endpoint",
+    "workflow": "feature",
+    "status": "awaiting_human",
+    "phase": "interview",
+    "runtime": "claude",
+    "full_tilt": false,
+    "worktree_path": null,
+    "branch": null,
+    "base_sha": null,
+    "head_sha": null,
+    "issue_number": null,
+    "pr_number": null,
+    "created_at": "2026-12-21T10:00:00+00:00",
+    "updated_at": "2026-12-21T10:00:00+00:00",
+    "closed_at": null
+  },
+  "decisions": [],
+  "missing_slots": [
+    "outcome",
+    "scope",
+    "non_goals",
+    "risk_surfaces",
+    "acceptance_criteria"
+  ],
+  "external_context": {
+    "configured": true,
+    "text": "**Open ticket** from the tracker: <b>exports</b> time out above 10k rows.",
+    "truncated": true
+  }
+}

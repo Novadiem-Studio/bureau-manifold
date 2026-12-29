@@ -1,0 +1,154 @@
+{
+  "run": {
+    "id": 57,
+    "slug": "atlas-rate-limits",
+    "project_id": 3,
+    "project_slug": "atlas-service",
+    "campaign_id": null,
+    "title": "Rate-limit the export endpoint",
+    "workflow": "feature",
+    "status": "awaiting_human",
+    "phase": "spec_ratification",
+    "runtime": "claude",
+    "full_tilt": false,
+    "worktree_path": null,
+    "branch": null,
+    "base_sha": null,
+    "head_sha": null,
+    "issue_number": null,
+    "pr_number": null,
+    "created_at": "2026-12-21T10:00:00+00:00",
+    "updated_at": "2026-12-21T10:09:00+00:00",
+    "closed_at": null
+  },
+  "checkpoints": [
+    {
+      "id": 301,
+      "run_id": 57,
+      "seq_no": 1,
+      "kind": "grill",
+      "status": "resolved",
+      "artifact_version_id": 901,
+      "question": "Ratify spec.md v1 before any build worker starts? approve starts the build; revise reopens the interview.",
+      "options": [
+        {
+          "ordinal": 2,
+          "option_key": "revise",
+          "label": "Reopen the interview to revise the spec"
+        },
+        {
+          "ordinal": 1,
+          "option_key": "approve",
+          "label": "Approve spec and start the build"
+        }
+      ],
+      "signals": [],
+      "decision_text": "revise",
+      "decided_source": "web",
+      "raised_at": "2026-12-21T10:05:00+00:00",
+      "resolved_at": "2026-12-21T10:06:00+00:00"
+    },
+    {
+      "id": 302,
+      "run_id": 57,
+      "seq_no": 2,
+      "kind": "grill",
+      "status": "open",
+      "artifact_version_id": 902,
+      "question": "Ratify spec.md v2 before any build worker starts? approve starts the build; revise reopens the interview.",
+      "options": [
+        {
+          "ordinal": 2,
+          "option_key": "revise",
+          "label": "Reopen the interview to revise the spec"
+        },
+        {
+          "ordinal": 1,
+          "option_key": "approve",
+          "label": "Approve spec and start the build"
+        }
+      ],
+      "signals": [],
+      "decision_text": null,
+      "decided_source": null,
+      "raised_at": "2026-12-21T10:05:00+00:00",
+      "resolved_at": null
+    },
+    {
+      "id": 303,
+      "run_id": 57,
+      "seq_no": 3,
+      "kind": "routine",
+      "status": "open",
+      "artifact_version_id": null,
+      "question": "Continue?",
+      "options": [
+        {
+          "ordinal": 1,
+          "option_key": "continue",
+          "label": "Continue"
+        }
+      ],
+      "signals": [],
+      "decision_text": null,
+      "decided_source": null,
+      "raised_at": "2026-12-21T10:10:00+00:00",
+      "resolved_at": null
+    }
+  ],
+  "spawns": [],
+  "gate_runs": [],
+  "verdicts": [],
+  "artifacts": [
+    {
+      "id": 901,
+      "run_id": 57,
+      "kind": "spec",
+      "name": "spec.md",
+      "version_no": 1,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "git_base_sha": null,
+      "git_head_sha": null,
+      "created_by_spawn_id": null,
+      "created_at": "2026-12-21T10:05:00+00:00"
+    },
+    {
+      "id": 902,
+      "run_id": 57,
+      "kind": "spec",
+      "name": "spec.md",
+      "version_no": 2,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "git_base_sha": null,
+      "git_head_sha": null,
+      "created_by_spawn_id": null,
+      "created_at": "2026-12-21T10:09:00+00:00"
+    }
+  ],
+  "decisions": [
+    {
+      "key": "outcome",
+      "value": "Exports stay under the 30 s gateway timeout."
+    },
+    {
+      "key": "scope",
+      "value": "The export endpoint and its worker. <img src=x onerror=alert(1)>"
+    },
+    {
+      "key": "non_goals",
+      "value": "No change to the import path."
+    },
+    {
+      "key": "risk_surfaces",
+      "value": "Customer data leaving the service."
+    },
+    {
+      "key": "acceptance_criteria",
+      "value": "A 50k-row export completes in pages."
+    },
+    {
+      "key": "intake_channel",
+      "value": "web"
+    }
+  ]
+}

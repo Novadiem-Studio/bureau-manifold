@@ -1,0 +1,25 @@
+{
+  "queue": {
+    "pending_jobs": 2,
+    "active_leases": 1,
+    "open_checkpoints": 3,
+    "open_spawns": 1
+  },
+  "tokens_24h": {
+    "turns": 140,
+    "input_tokens": 52000,
+    "cache_create_tokens": 18000,
+    "cache_read_tokens": 910000,
+    "output_tokens": 21000,
+    "advisor_tokens": 0
+  },
+  "host": {
+    "load_avg_1m": 0.42,
+    "load_avg_5m": 0.38,
+    "load_avg_15m": 0.3,
+    "cpu_count": 4,
+    "cgroup_memory_current_bytes": null,
+    "cgroup_memory_max_bytes": null,
+    "cgroup_cpu_quota_cores": null
+  }
+}

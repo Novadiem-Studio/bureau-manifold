@@ -33,6 +33,7 @@ from bureau.api.serializers import (
     serialize_interview_state,
     serialize_probe,
     serialize_project,
+    serialize_routing_policy,
     serialize_run,
     serialize_run_detail,
     serialize_telemetry,
@@ -545,6 +546,11 @@ def create_app(
     def get_telemetry() -> dict[str, Any]:
         snapshot, host = ops.telemetry(store, read_host)
         return serialize_telemetry(snapshot, host)
+
+    # Read-only, so no probe-fetch dependency: it answers in open mode too.
+    @app.get("/v1/ops/routing")
+    def get_routing() -> dict[str, Any]:
+        return serialize_routing_policy(ops.routing_policy(store))
 
     # Reads the raw body itself: the signature covers the exact bytes, and it is checked
     # before any parsing, so an unsigned caller never reaches the schema or the store.

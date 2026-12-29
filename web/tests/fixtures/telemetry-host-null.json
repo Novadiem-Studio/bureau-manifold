@@ -1,0 +1,25 @@
+{
+  "queue": {
+    "pending_jobs": 0,
+    "active_leases": 0,
+    "open_checkpoints": 0,
+    "open_spawns": 0
+  },
+  "tokens_24h": {
+    "turns": 0,
+    "input_tokens": 0,
+    "cache_create_tokens": 0,
+    "cache_read_tokens": 0,
+    "output_tokens": 0,
+    "advisor_tokens": 0
+  },
+  "host": {
+    "load_avg_1m": null,
+    "load_avg_5m": null,
+    "load_avg_15m": null,
+    "cpu_count": null,
+    "cgroup_memory_current_bytes": null,
+    "cgroup_memory_max_bytes": null,
+    "cgroup_cpu_quota_cores": null
+  }
+}

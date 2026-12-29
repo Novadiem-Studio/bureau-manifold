@@ -1,0 +1,145 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+  --color-canvas: #0f1115;
+  --color-panel: #171a21;
+  --color-panel-raised: #1f232c;
+  --color-line: #2c313c;
+  /* Form-control borders only: at least 3:1 against panel and panel-raised (WCAG 1.4.11). */
+  --color-line-strong: #6b7385;
+  --color-ink: #e6e8ec;
+  --color-ink-muted: #9aa1ad;
+  --color-accent: #6ea8fe;
+  --color-danger: #f28b82;
+  --color-ok: #81c995;
+  --color-warn: #fdd663;
+  --color-skeleton: #262b35;
+  --color-loader: var(--color-accent);
+}
+
+html {
+  /* Native controls (select popups, checkboxes, spinners, scrollbars) draw dark too. */
+  color-scheme: dark;
+}
+
+html,
+body {
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+}
+
+/* In the base layer so the utilities' border and background colours still win; only the
+   cursor and a brightness lift are added. Disabled buttons get neither. */
+@layer base {
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  @media (hover: hover) {
+    button:not(:disabled):hover {
+      filter: brightness(1.2);
+    }
+  }
+}
+
+/* Outline buttons: the brightness lift barely shows on a transparent fill, so their border
+   lightens on hover too. Unlayered on purpose, so it beats the border-line utility; filled and
+   danger buttons use other border utilities and keep only the lift. A pressed toggle keeps its
+   accent border. */
+@media (hover: hover) {
+  button.border-line:not(:disabled):not([aria-pressed="true"]):hover {
+    border-color: var(--color-ink-muted);
+  }
+}
+
+/* Loader: three dots that scale and fade. Only transform and opacity animate. */
+@keyframes loader-pulse {
+  0%,
+  80%,
+  100% {
+    transform: scale(0.6);
+    opacity: 0.35;
+  }
+  40% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes skeleton-fade {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.loader {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--color-ink-muted);
+}
+
+.loader-dots {
+  display: inline-flex;
+  gap: 0.3rem;
+}
+
+.loader-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 9999px;
+  background-color: var(--color-loader);
+  animation: loader-pulse 1.2s ease-in-out infinite;
+}
+
+.loader-dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.loader-dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+/* The text is for screen readers until motion is reduced; then it is all that shows. */
+.loader-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.skeleton-bar {
+  height: 0.875rem;
+  border-radius: 0.25rem;
+  background-color: var(--color-skeleton);
+  animation: skeleton-fade 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loader-dots {
+    display: none;
+  }
+
+  .loader-text {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+  }
+
+  .skeleton-bar {
+    animation: none;
+  }
+}
