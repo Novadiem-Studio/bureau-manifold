@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 
 from bureau.exceptions import NotFoundError
-from bureau.models import HealthProbe, HostMetrics, OpsSnapshot, ProbeOutcome
+from bureau.models import HealthProbe, HostMetrics, OpsSnapshot, ProbeOutcome, RoutingPolicySnapshot
 from bureau.providers.http_probe import ProbeClient, ProbeObservation
 from bureau.repositories.protocols import Store
 from bureau.rules.probes import (
@@ -53,6 +53,10 @@ def upsert_probe(
 
 def list_probes(store: Store, *, limit: int = MAX_PROBES) -> list[HealthProbe]:
     return store.list_health_probes(limit=max(1, min(limit, MAX_PROBES)))
+
+
+def routing_policy(store: Store) -> RoutingPolicySnapshot:
+    return store.get_routing_snapshot()
 
 
 def delete_probe(store: Store, slug: str) -> None:

@@ -14,6 +14,7 @@ from bureau.models import (
     HostMetrics,
     OpsSnapshot,
     Project,
+    RoutingPolicySnapshot,
     Run,
     RunDecision,
     SpawnRecord,
@@ -37,6 +38,29 @@ def serialize_project(project: Project) -> dict[str, Any]:
         ],
         "stack_tags": list(project.stack_tags),
         "created_at": project.created_at.isoformat(),
+    }
+
+
+def serialize_routing_policy(snapshot: RoutingPolicySnapshot) -> dict[str, Any]:
+    # The repository reads have no `order by`, so the order is fixed here.
+    return {
+        "routing_tiers": [
+            {"runtime": runtime, "tier": tier, "model_slug": slug}
+            for (runtime, tier), slug in sorted(snapshot.tier_models.items())
+        ],
+        "role_policies": [
+            {
+                "role_key": role.role_key,
+                "default_tier": role.default_tier,
+                "fresh_context_required": role.fresh_context_required,
+                "floor_tier": role.floor_tier,
+            }
+            for _key, role in sorted(snapshot.roles.items())
+        ],
+        "escalation_rungs": [
+            {"runtime": runtime, "bounce_no": bounce_no, "target_tier": tier}
+            for (runtime, bounce_no), tier in sorted(snapshot.escalation_rungs.items())
+        ],
     }
 
 
