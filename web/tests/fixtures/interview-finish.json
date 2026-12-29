@@ -1,0 +1,63 @@
+{
+  "run": {
+    "id": 57,
+    "slug": "atlas-rate-limits",
+    "project_id": 3,
+    "project_slug": "atlas-service",
+    "campaign_id": null,
+    "title": "Rate-limit the export endpoint",
+    "workflow": "feature",
+    "status": "awaiting_human",
+    "phase": "spec_ratification",
+    "runtime": "claude",
+    "full_tilt": false,
+    "worktree_path": null,
+    "branch": null,
+    "base_sha": null,
+    "head_sha": null,
+    "issue_number": null,
+    "pr_number": null,
+    "created_at": "2026-12-21T10:00:00+00:00",
+    "updated_at": "2026-12-21T10:05:00+00:00",
+    "closed_at": null
+  },
+  "spec": {
+    "id": 901,
+    "run_id": 57,
+    "kind": "spec",
+    "name": "spec.md",
+    "version_no": 1,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "git_base_sha": null,
+    "git_head_sha": null,
+    "created_by_spawn_id": null,
+    "created_at": "2026-12-21T10:05:00+00:00",
+    "content_text": "# Spec: Rate-limit the export endpoint\n\n- Run slug: atlas-rate-limits\n- Project slug: atlas-service\n\n## Outcome\n\nExports stay under the 30 s gateway timeout.\n\n## Scope\n\nThe export endpoint and its worker. <img src=x onerror=alert(1)>\n\n## Non-goals\n\nNo change to the import path.\n\n## Risk surfaces\n\nCustomer data leaving the service.\n\n## Acceptance criteria\n\nA 50k-row export completes in pages.\n"
+  },
+  "checkpoint": {
+    "id": 301,
+    "run_id": 57,
+    "seq_no": 1,
+    "kind": "grill",
+    "status": "open",
+    "artifact_version_id": 901,
+    "question": "Ratify spec.md v1 before any build worker starts? approve starts the build; revise reopens the interview.",
+    "options": [
+      {
+        "ordinal": 2,
+        "option_key": "revise",
+        "label": "Reopen the interview to revise the spec"
+      },
+      {
+        "ordinal": 1,
+        "option_key": "approve",
+        "label": "Approve spec and start the build"
+      }
+    ],
+    "signals": [],
+    "decision_text": null,
+    "decided_source": null,
+    "raised_at": "2026-12-21T10:05:00+00:00",
+    "resolved_at": null
+  }
+}

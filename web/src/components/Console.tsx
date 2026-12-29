@@ -1,8 +1,9 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useCallback, useState, type ReactNode } from "react";
 import { TokenDialog } from "./auth/TokenDialog";
 import { DispatchForm } from "./dispatch/DispatchForm";
+import { InterviewDrawer } from "./intake/InterviewDrawer";
 import { TelemetryBar } from "./telemetry/TelemetryBar";
 
 interface ConsoleProps {
@@ -33,6 +34,15 @@ function Zone({ id, title, className = "", children }: ZoneProps) {
 }
 
 export function Console({ voiceAgentId }: ConsoleProps) {
+  const [interviewOpen, setInterviewOpen] = useState(false);
+  const [resumeSlug, setResumeSlug] = useState<string | null>(null);
+  // The one way into the drawer: null starts a new interview, a slug resumes that run's.
+  const openInterview = useCallback((slug: string | null) => {
+    setResumeSlug(slug);
+    setInterviewOpen(true);
+  }, []);
+  const closeInterview = useCallback(() => setInterviewOpen(false), []);
+
   return (
     <div
       data-voice={voiceAgentId === null ? "off" : "on"}
@@ -44,6 +54,15 @@ export function Console({ voiceAgentId }: ConsoleProps) {
       <Zone id="zone-1" title="Zone 1: Telemetry and dispatch">
         <div className="flex flex-col gap-6">
           <TelemetryBar />
+          <div>
+            <button
+              type="button"
+              onClick={() => openInterview(null)}
+              className="rounded-md border border-accent px-3 py-2 text-sm font-medium text-accent"
+            >
+              New Build Interview
+            </button>
+          </div>
           <DispatchForm />
         </div>
       </Zone>
@@ -58,6 +77,12 @@ export function Console({ voiceAgentId }: ConsoleProps) {
       <Zone id="zone-4" title="Zone 4: Ops">
         Nothing here yet.
       </Zone>
+      <InterviewDrawer
+        key={resumeSlug ?? "new"}
+        open={interviewOpen}
+        onClose={closeInterview}
+        resumeSlug={resumeSlug}
+      />
       <TokenDialog />
     </div>
   );

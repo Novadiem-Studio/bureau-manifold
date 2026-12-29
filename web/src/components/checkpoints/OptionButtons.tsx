@@ -1,0 +1,109 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { ApiError } from "../../lib/api/client";
+import { decideCheckpoint } from "../../lib/api/endpoints";
+import type { Checkpoint } from "../../lib/api/types";
+import { optionLabel, sortedOptions } from "../../lib/checkpoints";
+import { describeError } from "../../lib/errors";
+
+export interface DecideResult {
+  checkpoint: Checkpoint;
+  applied: boolean;
+}
+
+interface OptionButtonsProps {
+  checkpoint: Checkpoint;
+  /**
+   * Called after every decide the API answered 200, applied or not. `result.applied === false`
+   * means someone else decided first: this component already shows "Already decided", and the
+   * caller must not treat the option as the operator's own decision.
+   */
+  onDecided: (optionKey: string, result: DecideResult) => void;
+  // Offered next to a 409 or an "Already decided" reply, so the caller can reload the checkpoint.
+  onRefresh?: () => void;
+}
+
+type DecideState =
+  | { status: "idle" }
+  | { status: "pending"; optionKey: string }
+  | { status: "done"; applied: boolean }
+  | { status: "error"; message: string; details: string[]; stale: boolean };
+
+/** One button per option the checkpoint carries; each click sends one decide. */
+export function OptionButtons({ checkpoint, onDecided, onRefresh }: OptionButtonsProps) {
+  const [state, setState] = useState<DecideState>({ status: "idle" });
+  // State alone can let a second click through before React re-renders the disabled buttons.
+  const inFlight = useRef(false);
+
+  const decide = (optionKey: string) => {
+    if (inFlight.current) {
+      return;
+    }
+    inFlight.current = true;
+    setState({ status: "pending", optionKey });
+    decideCheckpoint(checkpoint.id, optionKey).then(
+      (result) => {
+        // Stays locked after a reply: the checkpoint is decided either way.
+        setState({ status: "done", applied: result.applied });
+        onDecided(optionKey, result);
+      },
+      (err: unknown) => {
+        inFlight.current = false;
+        const stale = err instanceof ApiError && err.status === 409;
+        setState({ status: "error", stale, ...describeError(err) });
+      },
+    );
+  };
+
+  const pending = state.status === "pending";
+  const locked = pending || state.status === "done";
+  const offerRefresh =
+    onRefresh !== undefined &&
+    ((state.status === "done" && !state.applied) || (state.status === "error" && state.stale));
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div role="group" aria-label="Decision" aria-busy={pending} className="flex flex-wrap gap-2">
+        {sortedOptions(checkpoint.options).map((option) => (
+          <button
+            key={option.option_key}
+            type="button"
+            disabled={locked}
+            aria-busy={pending}
+            onClick={() => decide(option.option_key)}
+            className="rounded-md border border-line bg-panel-raised px-3 py-2 text-sm font-medium text-ink first:border-accent first:bg-accent first:text-canvas disabled:opacity-50"
+          >
+            {optionLabel(checkpoint.kind, option)}
+          </button>
+        ))}
+      </div>
+      {state.status === "done" && !state.applied && (
+        <p role="status" className="text-warn">
+          Already decided
+        </p>
+      )}
+      {state.status === "error" && (
+        <div role="alert" className="text-danger">
+          <p>{state.message}</p>
+          {state.details.length > 0 && (
+            <ul className="list-disc pl-5">
+              {state.details.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {offerRefresh && (
+        <button
+          type="button"
+          onClick={onRefresh}
+          className="self-start rounded-md border border-line px-3 py-1 text-sm text-ink"
+        >
+          Refresh
+        </button>
+      )}
+    </div>
+  );
+}

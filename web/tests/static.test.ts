@@ -77,6 +77,20 @@ describe("static scan", () => {
     ).toEqual([]);
   });
 
+  it("sets inner HTML only in SpecMarkdown, and only through markdown-it with html off", () => {
+    const specMarkdown = join(srcRoot, "components", "intake", "SpecMarkdown.tsx");
+    const isTest = (file: string) => file.includes(`${sep}__tests__${sep}`);
+    expect(
+      offenders(
+        srcFiles,
+        (text, file) => file !== specMarkdown && !isTest(file) && text.includes("dangerouslySetInnerHTML"),
+      ),
+    ).toEqual([]);
+    expect(readFileSync(specMarkdown, "utf8")).toMatch(
+      /new MarkdownIt\(\{ html: false, linkify: false \}\)/,
+    );
+  });
+
   it("fails any test with an unmatched fake request, from the shared afterEach", () => {
     expect(assertsInAfterEach(readFileSync(join(testsRoot, "setup.ts"), "utf8"))).toBe(true);
   });

@@ -8,7 +8,7 @@ import { describeError } from "../../lib/errors";
 import { Skeleton } from "../ui/Skeleton";
 
 // A Record so that a WorkflowId added to types.ts fails typecheck here until it is listed.
-// Insertion order is the menu order.
+// Insertion order is the menu order. The interview drawer shares this menu.
 const WORKFLOWS: Record<WorkflowId, true> = {
   "build-review-cold": true,
   feature: true,
@@ -17,8 +17,8 @@ const WORKFLOWS: Record<WorkflowId, true> = {
   "bug-fix": true,
   "code-review": true,
 };
-const WORKFLOW_IDS = Object.keys(WORKFLOWS) as WorkflowId[];
-const DEFAULT_WORKFLOW: WorkflowId = "build-review-cold";
+export const WORKFLOW_IDS = Object.keys(WORKFLOWS) as WorkflowId[];
+export const DEFAULT_WORKFLOW: WorkflowId = "build-review-cold";
 
 type ProjectsState =
   | { status: "loading" }
