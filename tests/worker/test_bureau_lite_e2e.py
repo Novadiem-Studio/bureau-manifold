@@ -1,23 +1,29 @@
-"""`bureau-lite` phase boundary on Postgres 17 with a real git worktree (run-local AC-7).
+"""`bureau-lite` on Postgres 17 with a real git worktree (run-local AC-6, AC-7, AC-8).
 
-Each test builds a run branch with `GitWorktreeManager.create_worktree`, seeds scans and
-verdicts through the store, then calls `BureauLiteDriver.close_phase` with a real `StepWorker`
-as its host. Each test holds exactly one kind of gap. Prompt 05 adds the full-path tests.
+The boundary tests build a run branch with `GitWorktreeManager.create_worktree`, seed scans and
+verdicts through the store, then call `BureauLiteDriver.close_phase` with a real `StepWorker` as
+its host; each holds exactly one kind of gap. The full-path tests drive `StepWorker.step_once`
+with a scripted provider and a local bare origin, from `queued` to the merge checkpoint and on
+through the merge decision.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
-from bureau.exceptions import BureauError
-from bureau.models import FindingInput, Run, VerdictDecision
+from bureau.exceptions import BureauError, GatePairingError
+from bureau.models import FindingInput, Project, Run, TokenUsage, VerdictDecision
 from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
 from bureau.repositories.postgres import PostgresStore
-from bureau.rules.risk_surfaces import parse_risk_tags, scan_commit
+from bureau.rules.pairing import verify_gates_at_head
+from bureau.rules.risk_surfaces import classify_risk_surfaces, parse_risk_tags, scan_commit
 from bureau.worker.git_ops import GitWorktreeManager
 from bureau.worker.github_delivery import LocalBareRepoDeliveryTransport
 from bureau.worker.runner import StepWorker
@@ -31,6 +37,12 @@ PROJECT_CONTEXT = (
     '{"tags": [{"id": "db-migrations", "level": "review", "paths": ["migrations/**"]}]}\n'
     "```\n"
 )
+# The AC-6 seed: its one tag is the only thing that flags `src/atlas/reports/**`.
+AC6_PROJECT_CONTEXT = (
+    "# Project Context\n\n```json risk_tags\n"
+    '{"tags": [{"id": "atlas-reports", "level": "review", "paths": ["src/atlas/reports/**"]}]}\n'
+    "```\n"
+)
 
 
 class _NoSpawnProvider:
@@ -38,12 +50,113 @@ class _NoSpawnProvider:
         raise AssertionError(f"no spawn expected, got {spec.role}")
 
 
+# --- scripted coder commits --------------------------------------------------------------------
+
+# One commit: path -> new file text. Every path and line here except the `migrations/` file
+# misses every S1..S5 regex (`test_scripted_fixtures_are_unflagged_except_the_migration`).
+Commit = Mapping[str, str]
+NOTES: Commit = {"docs/notes.md": "Release notes for the atlas service.\n"}
+LATER_NOTES: Commit = {"docs/later.md": "Follow-up notes.\n"}
+# The AC-2 text, plus the `json risk_tags` block deleted from `project-context.md` in the same
+# commit: a driver that read tags at HEAD would see none.
+SUMMARY: Commit = {
+    "src/atlas/reports/summary.py": "def total(rows):\n    return len(rows)\n",
+    "project-context.md": "# Project Context\n",
+}
+MIGRATION: Commit = {"migrations/0002_atlas.sql": "create table atlas (id bigint);\n"}
+MIGRATION_FIX: Commit = {
+    "migrations/0002_atlas.sql": "create table atlas (id bigint primary key);\n"
+}
+BLOCKER_JSON = {
+    "code": "missing-key",
+    "severity": "blocker",
+    "root_domain": "code",
+    "anchor_path": "migrations/0002_atlas.sql",
+    "anchor_quote": "create table",
+    "summary": "The new table has no primary key.",
+}
+
+
+def _added_lines(files: Commit) -> str:
+    return "".join(
+        f"+{line}" for text in files.values() for line in text.splitlines(keepends=True)
+    )
+
+
+def test_scripted_fixtures_are_unflagged_except_the_migration() -> None:
+    for files in (NOTES, LATER_NOTES, SUMMARY):
+        assert classify_risk_surfaces(tuple(files), _added_lines(files)) == ()
+    assert classify_risk_surfaces(tuple(MIGRATION), _added_lines(MIGRATION)) == ("S1",)
+    # The AC-6 seed's own lines, which commit (b) removes, miss every regex too.
+    assert classify_risk_surfaces(("project-context.md",), _added_lines(
+        {"project-context.md": AC6_PROJECT_CONTEXT}
+    )) == ()
+
+
+class _ScriptedLiteProvider:
+    """Each `mage` spawn pops one coder pass (a list of commits); each `cold_reviewer` spawn
+    pops one decision. A spawn with nothing scripted for it fails the test."""
+
+    def __init__(self, passes: Sequence[Sequence[Commit]], reviews: Sequence[str] = ()) -> None:
+        self.passes = [list(p) for p in passes]
+        self.reviews = list(reviews)
+
+    def invoke(self, spec: SpawnSpec) -> ProviderResult:
+        if spec.role == "mage":
+            assert self.passes, "no coder pass was expected here"
+            for files in self.passes.pop(0):
+                for rel, text in files.items():
+                    path = spec.cwd / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text, encoding="utf-8")
+                _git(spec.cwd, "add", "-A")
+                _git(spec.cwd, "commit", "-m", f"feat: {', '.join(sorted(files))}")
+            return ProviderResult(
+                status="complete", output_text="coder step complete", usage=TokenUsage(turns=1)
+            )
+        if spec.role == "cold_reviewer":
+            assert spec.isolated is True and spec.read_only is True
+            assert self.reviews, "no cold review was expected here"
+            decision = self.reviews.pop(0)
+            files = {
+                name: hashlib.sha256((spec.cwd / name).read_bytes()).hexdigest()
+                for name in ("diff.patch", "task.md")
+            }
+            payload = {
+                "decision": decision,
+                "diff_sha": files["diff.patch"],
+                "artifacts_read": files,
+                "findings": [BLOCKER_JSON] if decision == "BLOCKED" else [],
+            }
+            return ProviderResult(
+                status="complete", output_text=json.dumps(payload), usage=TokenUsage(turns=1)
+            )
+        raise AssertionError(f"unexpected spawn {spec.role}")
+
+
+class _RecordingDelivery(LocalBareRepoDeliveryTransport):
+    def __init__(self, repos: Mapping[str, Path]) -> None:
+        super().__init__(dict(repos))
+        self.merge_calls: list[tuple[int, str, str]] = []
+
+    def merge_pr(
+        self, *, github_repo: str, pr_number: int, head_sha: str, merge_method: str = "merge"
+    ) -> str:
+        self.merge_calls.append((pr_number, head_sha, merge_method))
+        return super().merge_pr(
+            github_repo=github_repo,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            merge_method=merge_method,
+        )
+
+
 def _git(cwd: Path, *args: str) -> str:
     out = subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True)
     return out.stdout.decode("utf-8").strip()
 
 
-def _init_bare_repo(tmp_path: Path) -> Path:
+def _init_bare_repo(tmp_path: Path, context: str = PROJECT_CONTEXT) -> Path:
     bare = tmp_path / "origin" / "atlas-service.git"
     bare.parent.mkdir(parents=True)
     subprocess.run(
@@ -55,7 +168,7 @@ def _init_bare_repo(tmp_path: Path) -> Path:
     subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
     _git(seed, "config", "user.name", "Seed")
     _git(seed, "config", "user.email", "seed@example.invalid")
-    (seed / "project-context.md").write_text(PROJECT_CONTEXT, encoding="utf-8")
+    (seed / "project-context.md").write_text(context, encoding="utf-8")
     (seed / "README.md").write_text("atlas\n", encoding="utf-8")
     _git(seed, "add", ".")
     _git(seed, "commit", "-m", "chore: seed")
@@ -71,6 +184,7 @@ class _World:
     run: Run
     worktree: Path
     start_sha: str
+    worker: StepWorker
 
     def commit(self, rel: str, text: str) -> str:
         path = self.worktree / rel
@@ -137,8 +251,13 @@ class _World:
         )
 
 
-def _world(store: PostgresStore, tmp_path: Path) -> _World:
-    bare = _init_bare_repo(tmp_path)
+def _world(
+    store: PostgresStore,
+    tmp_path: Path,
+    provider: _ScriptedLiteProvider | None = None,
+    context: str = PROJECT_CONTEXT,
+) -> _World:
+    bare = _init_bare_repo(tmp_path, context)
     git = GitWorktreeManager(
         mirrors_root=tmp_path / "mirrors",
         worktrees_root=tmp_path / "worktrees",
@@ -168,20 +287,19 @@ def _world(store: PostgresStore, tmp_path: Path) -> _World:
     )
     stage_root = tmp_path / "stage"
     stage_root.mkdir()
-    provider = _NoSpawnProvider()
+    spawner = provider or _NoSpawnProvider()
     host = StepWorker(
         worker_id="worker-lite-e2e",
         store=store,
-        provider=provider,
+        provider=spawner,
         git_manager=git,
         delivery=LocalBareRepoDeliveryTransport({GITHUB_REPO: bare}),
         stage_root=stage_root,
-        lease_seconds=0,
     )
     driver = BureauLiteDriver(
-        store, GuaranteedSpawnRunner(store, provider), git, stage_root, host
+        store, GuaranteedSpawnRunner(store, spawner), git, stage_root, host
     )
-    return _World(store, git, driver, run, prepared.worktree_path, prepared.head_sha)
+    return _World(store, git, driver, run, prepared.worktree_path, prepared.head_sha, host)
 
 
 def _assert_parked_at_boundary_fork(w: _World, gap_counts: str) -> None:
@@ -305,3 +423,370 @@ def test_flagged_commit_past_the_stored_head_fails_phase_closeout(
     assert w.store.list_checkpoints(w.run.id) == []
     assert not any(cp.kind == "external_action" for cp in w.store.list_checkpoints(w.run.id))
     assert [s.role for s in w.store.list_spawns(w.run.id)] == []
+
+
+# --- full path through `StepWorker.step_once` (AC-6, AC-7 (c), AC-8) ----------------------------
+
+
+@dataclass
+class _Full:
+    store: PostgresStore
+    git: GitWorktreeManager
+    worker: StepWorker
+    delivery: _RecordingDelivery
+    project: Project
+    run_id: int
+
+    def run(self) -> Run:
+        run = self.store.get_run_by_id(self.run_id)
+        assert run is not None
+        return run
+
+    def count(self, role: str, phase: str | None = None) -> int:
+        return sum(
+            1
+            for s in self.store.list_spawns(self.run_id)
+            if s.role == role and (phase is None or s.phase == phase)
+        )
+
+
+def _full(store: PostgresStore, tmp_path: Path, provider: _ScriptedLiteProvider) -> _Full:
+    bare = _init_bare_repo(tmp_path, AC6_PROJECT_CONTEXT)
+    git = GitWorktreeManager(
+        mirrors_root=tmp_path / "mirrors",
+        worktrees_root=tmp_path / "worktrees",
+        repo_url_resolver={GITHUB_REPO: str(bare)},
+    )
+    delivery = _RecordingDelivery({GITHUB_REPO: bare})
+    # No project gates: the local gate is `git diff --check` and the any-green rule applies.
+    project = store.upsert_project(slug="atlas-service", github_repo=GITHUB_REPO)
+    run = store.create_run(
+        slug="20261229-lite-full",
+        project_id=project.id,
+        title="Add atlas reports",
+        workflow="bureau-lite",
+        initial_prompt="Add the atlas report summary.",
+    )
+    stage_root = tmp_path / "stage"
+    stage_root.mkdir()
+    worker = StepWorker(
+        worker_id="worker-lite-full",
+        store=store,
+        provider=provider,
+        git_manager=git,
+        delivery=delivery,
+        stage_root=stage_root,
+    )
+    return _Full(store, git, worker, delivery, project, run.id)
+
+
+def _assert_lite_invariants(store: PostgresStore, git: GitWorktreeManager, run: Run) -> tuple[
+    str, ...
+]:
+    """Every scenario: no `cold_reviewer` spawn outside `unit_review` (no full-diff review), no
+    `conductor` spawn, a scan row for every commit in `base..HEAD`, and a parked merge
+    checkpoint bound to the coder pass's `diff.patch` at HEAD. Returns `base..HEAD`."""
+    assert run.worktree_path is not None and run.base_sha is not None
+    assert run.head_sha is not None
+    spawns = store.list_spawns(run.id)
+    assert [s.phase for s in spawns if s.role == "cold_reviewer"] == [
+        "unit_review" for s in spawns if s.role == "cold_reviewer"
+    ]
+    assert not any(s.role == "conductor" for s in spawns)
+    commits = git.list_commits(
+        Path(run.worktree_path), base_sha=run.base_sha, head_sha=run.head_sha
+    )
+    assert commits and commits[-1] == run.head_sha
+    scanned = {s.commit_sha for s in store.list_commit_scans(run.id)}
+    assert set(commits) <= scanned
+    assert (run.status, run.phase) == ("awaiting_human", "awaiting_merge_approval")
+    (merge_cp,) = [cp for cp in store.list_checkpoints(run.id) if cp.kind == "external_action"]
+    assert merge_cp.status == "open"
+    assert [o.option_key for o in merge_cp.options] == ["approve", "hold"]
+    bound = store.get_artifact(run.id, kind="diff", name="diff.patch")
+    assert bound is not None and merge_cp.artifact_version_id == bound.id
+    assert bound.git_head_sha == run.head_sha
+    return commits
+
+
+def _park_at_merge(f: _Full) -> tuple[Run, tuple[str, ...]]:
+    assert f.worker.step_once() is True
+    assert f.worker.step_once() is False  # parked: no job left
+    run = f.run()
+    return run, _assert_lite_invariants(f.store, f.git, run)
+
+
+def _merge_checkpoint_id(f: _Full) -> int:
+    open_cps = f.store.list_checkpoints(f.run_id, open_only=True)
+    (cp,) = [cp for cp in open_cps if cp.kind == "external_action"]
+    return cp.id
+
+
+def _record_terminal_checks(
+    f: _Full, monkeypatch: pytest.MonkeyPatch
+) -> list[BaseException | None]:
+    """Wrap the worker's `bureau-lite` terminal check; record each outcome (None = passed)."""
+    driver = f.worker._bureau_lite
+    real: Callable[[Run, Project], None] = driver.terminal_check
+    outcomes: list[BaseException | None] = []
+
+    def recording(run: Run, project: Project) -> None:
+        try:
+            real(run, project)
+        except BaseException as exc:
+            outcomes.append(exc)
+            raise
+        outcomes.append(None)
+
+    monkeypatch.setattr(driver, "terminal_check", recording)
+    return outcomes
+
+
+def _assert_unflagged_commit(f: _Full, run: Run, sha: str) -> None:
+    """The commit's real captured paths and diff miss every S1..S5 regex."""
+    snap = f.git.capture_commit_diff(Path(run.worktree_path or ""), sha)
+    assert classify_risk_surfaces(snap.changed_paths, snap.diff_text) == ()
+
+
+def test_only_flagged_window_is_cold_reviewed(store: PostgresStore, tmp_path: Path) -> None:
+    """AC-6 (a): unflagged work only, so no cold review at all and no verdict anywhere."""
+    f = _full(store, tmp_path, _ScriptedLiteProvider([[NOTES]]))
+    run, commits = _park_at_merge(f)
+
+    start, notes = commits
+    _assert_unflagged_commit(f, run, notes)
+    assert not any(s.flagged for s in store.list_commit_scans(run.id))
+    assert f.count("cold_reviewer", "unit_review") == 0
+    assert f.count("cold_reviewer") == 0
+    assert f.count("mage") == 1
+    assert store.list_verdicts(run.id) == []
+    assert f.delivery.merge_calls == []
+
+
+def test_base_project_context_tag_flags_commit(store: PostgresStore, tmp_path: Path) -> None:
+    """AC-6 (b): the tag read at `base_sha` is the only flag; the same commit deletes the block."""
+    f = _full(store, tmp_path, _ScriptedLiteProvider([[SUMMARY]], reviews=["APPROVED"]))
+    run, commits = _park_at_merge(f)
+    assert run.worktree_path is not None
+
+    start, flagged = commits
+    _assert_unflagged_commit(f, run, flagged)
+    # HEAD carries no tag block, so only the read at `base_sha` can flag the commit.
+    head_context = f.git.read_file_at(
+        Path(run.worktree_path), sha=flagged, path="project-context.md", max_bytes=262_144
+    )
+    assert head_context == "# Project Context\n"
+    (scan,) = [s for s in store.list_commit_scans(run.id) if s.commit_sha == flagged]
+    assert (scan.surfaces, scan.risk_tags, scan.flagged) == ((), ("atlas-reports",), True)
+
+    assert f.count("cold_reviewer", "unit_review") == 1
+    assert f.count("mage") == 1
+    (verdict,) = store.list_verdicts(run.id)
+    assert (verdict.review_mode, verdict.decision) == ("build_diff", "APPROVED")
+    assert verdict.git_head_sha == run.head_sha
+    assert verdict.artifact_version_id is not None
+    window = store.get_artifact_by_id(verdict.artifact_version_id)
+    assert window is not None
+    assert (window.kind, window.name, window.git_base_sha, window.git_head_sha) == (
+        "diff",
+        "unit.patch",
+        start,
+        run.head_sha,
+    )
+
+
+def test_blocked_window_rereviews_same_base(store: PostgresStore, tmp_path: Path) -> None:
+    """AC-6 (c): an S1 window BLOCKED, a fix commit, then the same base reviewed to new HEAD."""
+    f = _full(
+        store,
+        tmp_path,
+        _ScriptedLiteProvider([[MIGRATION], [MIGRATION_FIX]], reviews=["BLOCKED", "APPROVED"]),
+    )
+    run, commits = _park_at_merge(f)
+
+    start, first, fix = commits
+    assert fix == run.head_sha
+    assert f.count("cold_reviewer", "unit_review") == 2
+    assert f.count("mage") == 2
+    blocked, approved = store.list_verdicts(run.id)
+    assert (blocked.decision, approved.decision) == ("BLOCKED", "APPROVED")
+    windows = []
+    for verdict in (blocked, approved):
+        assert verdict.artifact_version_id is not None
+        art = store.get_artifact_by_id(verdict.artifact_version_id)
+        assert art is not None and art.name == "unit.patch"
+        windows.append((art.git_base_sha, art.git_head_sha))
+    assert windows == [(start, first), (start, fix)]
+
+
+@pytest.mark.parametrize("decision", ["retry", "cancel"])
+def test_boundary_retry_rescans_and_passes(
+    store: PostgresStore, tmp_path: Path, decision: str
+) -> None:
+    """AC-7 (c) through `step_once`. The gap is seeded as in the boundary tests above: a flagged
+    commit with no scan row. `retry` resumes at `risk_scan` (no coder spawn), scans and reviews
+    it, and the boundary passes to the merge checkpoint; `cancel` closes the run."""
+    provider = _ScriptedLiteProvider([], reviews=["APPROVED"] if decision == "retry" else [])
+    w = _world(store, tmp_path, provider, context=AC6_PROJECT_CONTEXT)
+    flagged = w.commit("migrations/0002_atlas.sql", "create table atlas (id bigint);\n")
+    assert w.scan(w.start_sha) is False
+    assert w.run.base_sha is not None
+    # As the coder pass leaves it: the merge checkpoint binds this artifact.
+    store.save_artifact(
+        run_id=w.run.id,
+        kind="diff",
+        name="diff.patch",
+        content_text="diff --git a/migrations/0002_atlas.sql b/migrations/0002_atlas.sql\n",
+        git_base_sha=w.run.base_sha,
+        git_head_sha=flagged,
+    )
+    store.enqueue_job(w.run.id)
+    assert w.worker.step_once() is True
+
+    parked = store.get_run_by_id(w.run.id)
+    assert parked is not None
+    assert (parked.status, parked.phase) == ("awaiting_human", "awaiting_boundary_adjudication")
+    (fork,) = store.list_checkpoints(w.run.id)
+    assert fork.kind == "genuine_fork" and f"1 unscanned commit(s) [{flagged[:8]}]" in fork.question
+
+    store.decide_checkpoint(fork.id, decision_text=decision, source="mcp")
+    assert w.worker.step_once() is True
+    assert w.worker.step_once() is False
+    done = store.get_run_by_id(w.run.id)
+    assert done is not None
+
+    if decision == "cancel":
+        assert (done.status, done.phase, done.worktree_path) == ("cancelled", "cancelled", None)
+        assert not w.worktree.exists()
+        assert store.list_spawns(w.run.id) == []
+        assert not any(cp.kind == "external_action" for cp in store.list_checkpoints(w.run.id))
+        return
+
+    _assert_lite_invariants(store, w.git, done)
+    assert done.head_sha == flagged
+    (scan,) = [s for s in store.list_commit_scans(w.run.id) if s.commit_sha == flagged]
+    assert scan.surfaces == ("S1",)
+    # No coder spawn: one unit review over `(start, flagged]`, then the gates and the boundary.
+    assert [(s.role, s.phase) for s in store.list_spawns(w.run.id)] == [
+        ("cold_reviewer", "unit_review")
+    ]
+    (verdict,) = store.list_verdicts(w.run.id)
+    assert verdict.decision == "APPROVED" and verdict.artifact_version_id is not None
+    window = store.get_artifact_by_id(verdict.artifact_version_id)
+    assert window is not None
+    assert (window.name, window.git_base_sha, window.git_head_sha) == (
+        "unit.patch",
+        w.start_sha,
+        flagged,
+    )
+
+
+def test_merge_rechecks_coverage(
+    store: PostgresStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-8: after the merge checkpoint opens, with HEAD unchanged, a later BLOCKED verdict over
+    `(S, F]` leaves the flagged commit unreviewed; the gates at HEAD stay green, so only the
+    coverage re-check can refuse the approved merge."""
+    f = _full(
+        store, tmp_path, _ScriptedLiteProvider([[MIGRATION, NOTES]], reviews=["APPROVED"])
+    )
+    run, commits = _park_at_merge(f)
+    assert run.head_sha is not None
+
+    start, flagged, head = commits
+    assert head == run.head_sha
+    _assert_unflagged_commit(f, run, head)
+    (approved,) = store.list_verdicts(run.id)
+    assert approved.artifact_version_id is not None
+    first_window = store.get_artifact_by_id(approved.artifact_version_id)
+    assert first_window is not None
+    assert (first_window.git_base_sha, first_window.git_head_sha) == (start, head)
+    assert f.count("cold_reviewer", "unit_review") == 1 and f.count("mage") == 1
+
+    # The run's own unit-review spawn: no new spawn row.
+    (review_spawn,) = [s for s in store.list_spawns(run.id) if s.role == "cold_reviewer"]
+    narrow = store.save_artifact(
+        run_id=run.id,
+        kind="diff",
+        name="unit.patch",
+        content_text="diff --git a/migrations/0002_atlas.sql b/migrations/0002_atlas.sql\n",
+        git_base_sha=start,
+        git_head_sha=flagged,
+    )
+    blocked = store.record_verdict(
+        run_id=run.id,
+        spawn_id=review_spawn.id,
+        review_mode="build_diff",
+        decision="BLOCKED",
+        artifact_version_id=narrow.id,
+        git_head_sha=flagged,
+    )
+    assert blocked.id > approved.id
+    # Gates at HEAD are green: `verify_gates_at_head` alone would let the merge through.
+    verify_gates_at_head(
+        head_sha=head,
+        required_gate_names=[],
+        gate_runs=store.list_gate_runs(run.id, head_sha=head),
+    )
+
+    outcomes = _record_terminal_checks(f, monkeypatch)
+    store.decide_checkpoint(_merge_checkpoint_id(f), decision_text="approve", source="mcp")
+    assert f.worker.step_once() is True
+
+    (outcome,) = outcomes
+    assert isinstance(outcome, GatePairingError)
+    assert str(outcome).startswith("phase coverage incomplete: 0 unscanned commit(s)")
+    assert f"1 flagged commit(s) without a passing cold verdict [{flagged[:8]}]" in str(outcome)
+    failed = f.run()
+    assert (failed.status, failed.phase) == ("failed", "failed")
+    assert f.delivery.merge_calls == []
+    assert f.count("cold_reviewer") == f.count("cold_reviewer", "unit_review") == 1
+    assert not any(s.role == "conductor" for s in store.list_spawns(run.id))
+
+
+def test_happy_path_merges_once(
+    store: PostgresStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-8, no drift: scenario (a) (no verdict anywhere) merges once with a merge commit."""
+    f = _full(store, tmp_path, _ScriptedLiteProvider([[NOTES]]))
+    run, commits = _park_at_merge(f)
+    assert run.worktree_path is not None
+    assert store.list_verdicts(run.id) == []
+
+    outcomes = _record_terminal_checks(f, monkeypatch)
+    store.decide_checkpoint(_merge_checkpoint_id(f), decision_text="approve", source="mcp")
+    assert f.worker.step_once() is True
+    assert f.worker.step_once() is False
+
+    assert outcomes == [None]
+    assert f.delivery.merge_calls == [(run.pr_number, run.head_sha, "merge")]
+    done = f.run()
+    assert (done.status, done.phase, done.worktree_path) == ("complete", "complete", None)
+    assert not Path(run.worktree_path).exists()
+    assert f.count("conductor") == 0
+    assert f.count("cold_reviewer") == 0 and f.count("mage") == 1
+    assert {s.commit_sha for s in store.list_commit_scans(run.id)} >= set(commits)
+
+
+def test_head_drift_after_park_refuses_merge_before_the_terminal_check(
+    store: PostgresStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The merge handler's HEAD-drift guard runs ahead of the coverage re-check: a commit made
+    in the worktree after the park fails the approved merge before `terminal_check` runs."""
+    f = _full(store, tmp_path, _ScriptedLiteProvider([[NOTES]]))
+    run, _commits = _park_at_merge(f)
+    assert run.worktree_path is not None
+    worktree = Path(run.worktree_path)
+    (worktree / "docs" / "later.md").write_text(LATER_NOTES["docs/later.md"], encoding="utf-8")
+    _git(worktree, "add", "-A")
+    _git(worktree, "commit", "-m", "feat: later notes")
+    assert _git(worktree, "rev-parse", "HEAD") != run.head_sha
+
+    outcomes = _record_terminal_checks(f, monkeypatch)
+    store.decide_checkpoint(_merge_checkpoint_id(f), decision_text="approve", source="mcp")
+    assert f.worker.step_once() is True
+
+    assert outcomes == []
+    assert f.delivery.merge_calls == []
+    failed = f.run()
+    assert (failed.status, failed.phase) == ("failed", "failed")

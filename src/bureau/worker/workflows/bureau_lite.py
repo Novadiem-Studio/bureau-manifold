@@ -1,4 +1,5 @@
-"""`bureau-lite` driver: per-commit risk scan, unit cold review, phase-boundary coverage (D-1..D-5).
+"""`bureau-lite` driver: per-commit risk scan, unit cold review, phase-boundary coverage, merge
+unlock (D-1..D-5, D-13).
 
 `drive` runs one phase per run (D-1):
 
@@ -13,6 +14,9 @@
 - `phase_gates`: the reused local gates at HEAD.
 - `phase_boundary`: `close_phase`. A coverage gap parks at its own `genuine_fork`
   (`awaiting_boundary_adjudication`); `retry` there resumes at `risk_scan` with no coder spawn.
+  A passing boundary opens the host's merge checkpoint (`awaiting_merge_approval`).
+- `awaiting_merge_approval`: the host's merge decision with `terminal_check`, which replaces the
+  verdict at HEAD with the coverage re-check on fresh git state plus the gates at HEAD (D-13).
 
 BLOCKED reviews, red gates and a dirty tree bounce to `coding` while the coder budget lasts, then
 park at the bounce-exhaustion fork (`awaiting_adjudication`), whose `retry` resumes at `coding`.
@@ -40,6 +44,7 @@ from bureau.rules.coverage import (
     next_review_window,
     verdict_range,
 )
+from bureau.rules.pairing import verify_gates_at_head
 from bureau.rules.risk_surfaces import (
     MAX_RISK_TAGS_BYTES,
     RISK_TAGS_PATH,
@@ -86,8 +91,6 @@ _POST_CODER_PHASES: Final = frozenset(
 )
 
 UNIT_PATCH_NAME: Final = "unit.patch"
-# Until prompt 05 lands the merge unlock, a passing boundary stops here: no untested merge path.
-MERGE_UNLOCK_PENDING: Final = "bureau-lite merge unlock pending"
 UNKNOWN_PHASE: Final = "bureau-lite run is in a phase this workflow does not own"
 UNDECODABLE_WINDOW: Final = "unit review window diff is not valid text; cannot stage it for review"
 WINDOW_HEAD_MOVED: Final = "worktree HEAD does not match the unit review window head"
@@ -137,7 +140,11 @@ class BureauLiteDriver:
         if phase not in BUREAU_LITE_PHASES:
             raise InvalidRequestError(UNKNOWN_PHASE)
         if phase == PHASE_AWAITING_MERGE:
-            raise InvalidRequestError(MERGE_UNLOCK_PENDING)
+            # The host's SHA binding and HEAD-drift guards run first, then `terminal_check`.
+            self._host.handle_merge_decision(
+                run, project, heartbeat=heartbeat, terminal_check=self.terminal_check
+            )
+            return
 
         current = run
         prior_spawns = self._host.count_prior_coder_spawns(current.id)
@@ -206,8 +213,10 @@ class BureauLiteDriver:
 
             if not passed:
                 return
-            # Prompt 05 replaces this with `host.open_merge_checkpoint`.
-            raise InvalidRequestError(MERGE_UNLOCK_PENDING)
+            # Binds the latest `diff.patch`, saved by the coder pass at this HEAD; no full
+            # `base..HEAD` review runs (D-13).
+            self._host.open_merge_checkpoint(current, project)
+            return
 
     def _after_coder(self, run: Run, project: Project, heartbeat: Heartbeat) -> bool:
         """Scan, unit review, gates and boundary from any post-coder phase. True when the
@@ -409,6 +418,18 @@ class BureauLiteDriver:
             )
             return False
         return True
+
+    def terminal_check(self, run: Run, project: Project) -> None:
+        """The merge decision's check for `bureau-lite` (D-13): the coverage assertion on fresh
+        git state, then the gates at HEAD. No verdict at HEAD is read; a gap raises
+        `GatePairingError` and opens no fork."""
+        assert_phase_coverage(*self._coverage_inputs(run))
+        _worktree, _base_sha, head_sha = _bound(run)
+        verify_gates_at_head(
+            head_sha=head_sha,
+            required_gate_names=[g.name for g in project.gates],
+            gate_runs=self._store.list_gate_runs(run.id, head_sha=head_sha),
+        )
 
 
 def _as_evidence(verdict: VerdictRecord, covered: frozenset[str]) -> ReviewEvidence:

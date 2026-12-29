@@ -21,7 +21,7 @@ from typing import Any, cast
 
 import pytest
 
-from bureau.exceptions import BureauError, InvalidRequestError
+from bureau.exceptions import BureauError, GatePairingError, InvalidRequestError
 from bureau.models import (
     ArtifactKind,
     ArtifactVersion,
@@ -31,7 +31,9 @@ from bureau.models import (
     CommitScan,
     FindingInput,
     FindingRecord,
+    GateRun,
     Project,
+    ProjectGate,
     ReviewMode,
     RolePolicyConfig,
     RoutingPolicySnapshot,
@@ -52,7 +54,6 @@ from bureau.worker.workflows import bureau_lite
 from bureau.worker.workflows.build_steps import BuildHost
 from bureau.worker.workflows.bureau_lite import (
     BOUNDARY_HEAD_MOVED,
-    MERGE_UNLOCK_PENDING,
     UNDECODABLE_WINDOW,
     UNKNOWN_PHASE,
     BureauLiteDriver,
@@ -204,6 +205,7 @@ class _StubStore:
         self.artifacts: list[ArtifactVersion] = []
         self.verdicts: list[VerdictRecord] = []
         self.scans: list[CommitScan] = []
+        self.gate_runs: list[GateRun] = []
         self.phases: list[str] = []
 
     def update_run_state(self, run_id: int, **kw: Any) -> Run:
@@ -378,6 +380,26 @@ class _StubStore:
     def list_commit_scans(self, run_id: int) -> list[CommitScan]:
         return list(self.scans)
 
+    def add_gate_run(self, head_sha: str, gate_name: str, exit_code: int) -> None:
+        self.gate_runs.append(
+            GateRun(
+                id=len(self.gate_runs) + 1,
+                run_id=self.run.id,
+                checkpoint_id=None,
+                mode="local",
+                head_sha=head_sha,
+                gate_name=gate_name,
+                exit_code=exit_code,
+                duration_ms=10,
+                log_text="ok" if exit_code == 0 else "FAIL",
+                surfaces=(),
+                created_at=NOW,
+            )
+        )
+
+    def list_gate_runs(self, run_id: int, *, head_sha: str | None = None) -> list[GateRun]:
+        return [g for g in self.gate_runs if head_sha is None or g.head_sha == head_sha]
+
     def create_checkpoint(
         self,
         *,
@@ -447,6 +469,8 @@ class _StubHost:
         self.park_phases: list[str] = []
         self.feedback_reads = 0
         self.events: list[str] = []
+        self.merge_checkpoint_heads: list[str | None] = []
+        self.terminal_checks: list[Callable[[Run, Project], None] | None] = []
 
     def setup_delivery(self, run: Run, project: Project) -> Run:
         self.setup_calls += 1
@@ -490,10 +514,19 @@ class _StubHost:
         raise AssertionError("bureau-lite never runs the full-diff cold review")
 
     def open_merge_checkpoint(self, run: Run, project: Project) -> None:
-        raise AssertionError("no merge path before prompt 05")
+        # Records only: no store checkpoint or phase, so the boundary assertions stay exact.
+        self.merge_checkpoint_heads.append(run.head_sha)
 
-    def handle_merge_decision(self, run: Run, project: Project, **kw: Any) -> None:
-        raise AssertionError("no merge path before prompt 05")
+    def handle_merge_decision(
+        self,
+        run: Run,
+        project: Project,
+        *,
+        heartbeat: Any,
+        terminal_check: Callable[[Run, Project], None] | None = None,
+    ) -> None:
+        self.events.append("merge_decision")
+        self.terminal_checks.append(terminal_check)
 
     def handle_adjudication_decision(
         self, run: Run, project: Project, *, park_phase: str = "awaiting_adjudication"
@@ -642,9 +675,11 @@ class _H:
         return [a for a in self.store.artifacts if a.name == "unit.patch"]
 
 
-def _merge_pending(h: _H) -> None:
-    with pytest.raises(InvalidRequestError, match=MERGE_UNLOCK_PENDING):
-        h.drive()
+def _reaches_merge_checkpoint(h: _H) -> None:
+    """Drive once; the passing boundary asks the host for the merge checkpoint, at HEAD."""
+    h.drive()
+    assert h.host.merge_checkpoint_heads == [h.git.head()]
+    assert h.store.run.head_sha == h.git.head()
 
 
 # --- construction and phase guards ------------------------------------------------------------
@@ -672,10 +707,12 @@ def test_unknown_phase_refuses_without_spawn(tmp_path: Path, phase: str) -> None
     assert h.store.spawns == [] and h.host.events == [] and h.store.phases == []
 
 
-def test_awaiting_merge_approval_refuses_until_prompt_05(tmp_path: Path) -> None:
+def test_awaiting_merge_approval_hands_the_terminal_check_to_the_host(tmp_path: Path) -> None:
     h = _H(tmp_path, "awaiting_merge_approval")
-    _merge_pending(h)
-    assert h.store.spawns == [] and h.host.events == []
+    h.drive()
+    assert h.host.events == ["merge_decision"]
+    assert h.host.terminal_checks == [h.driver.terminal_check]
+    assert h.store.spawns == [] and h.store.phases == [] and h.git.tag_read_shas == []
 
 
 # --- queued: the tag pre-check ----------------------------------------------------------------
@@ -695,7 +732,7 @@ def test_queued_without_tags_file_sets_up_and_codes(tmp_path: Path) -> None:
     h = _H(tmp_path, "queued")
     h.git.tip_text = None
     h.host.coder_actions = [_commit("docs/notes.md")]
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
     assert h.host.events == ["setup", "mage", "gates"]
     # The authoritative read is at base_sha, after setup.
     assert h.git.tag_read_shas == [BASE]
@@ -707,7 +744,7 @@ def test_queued_without_tags_file_sets_up_and_codes(tmp_path: Path) -> None:
 def test_window_starts_before_first_flagged_commit_and_ends_at_head(tmp_path: Path) -> None:
     h = _H(tmp_path, "local_gates", reviews=["APPROVED"])
     c1, c2, c3 = h.commits(["docs/a.md"], ["src/atlas/reports/summary.py"], ["docs/b.md"])
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
 
     assert h.git.tag_read_shas == [BASE]
     assert [s.commit_sha for s in h.store.scans] == [c1, c2, c3]
@@ -731,7 +768,7 @@ def test_tags_are_read_at_base_not_elsewhere(tmp_path: Path) -> None:
     h = _H(tmp_path, "risk_scan", reviews=["APPROVED"])
     h.git.tags_elsewhere = None  # a driver reading anywhere but base_sha sees no tags
     h.commits(["src/atlas/reports/summary.py"])
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
     assert h.store.scans[0].risk_tags == ("atlas-reports",)
     assert len(h.reviewer.specs) == 1
 
@@ -739,7 +776,7 @@ def test_tags_are_read_at_base_not_elsewhere(tmp_path: Path) -> None:
 def test_unflagged_commits_get_no_review(tmp_path: Path) -> None:
     h = _H(tmp_path, "local_gates")
     h.commits(["docs/a.md"], ["docs/b.md"])
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
     assert len(h.store.scans) == 2 and not any(s.flagged for s in h.store.scans)
     assert h.store.spawns == [] and h.unit_patches() == []
 
@@ -749,7 +786,7 @@ def test_flagged_head_commit_is_covered_by_its_window(tmp_path: Path) -> None:
     range leaves it unreviewed and parks at the boundary instead of passing."""
     h = _H(tmp_path, "local_gates", reviews=["APPROVED"])
     c1, c2 = h.commits(["docs/a.md"], ["migrations/0002_atlas.sql"])
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
     (patch,) = h.unit_patches()
     assert (patch.git_base_sha, patch.git_head_sha) == (c1, c2)
     assert h.store.checkpoints == []
@@ -775,7 +812,7 @@ def test_unresolvable_verdict_range_covers_nothing(tmp_path: Path) -> None:
 def test_resume_in_unit_review_rescans_and_reviews(tmp_path: Path) -> None:
     h = _H(tmp_path, "unit_review", reviews=["APPROVED"])
     h.commits(["migrations/0002_atlas.sql"])
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
     assert h.roles() == ["cold_reviewer"] and len(h.store.scans) == 1
 
 
@@ -786,7 +823,7 @@ def test_blocked_window_bounces_to_coding_with_findings(tmp_path: Path) -> None:
     h = _H(tmp_path, "local_gates", reviews=["BLOCKED", "APPROVED"])
     (c1,) = h.commits(["migrations/0002_atlas.sql"])
     h.host.coder_actions = [_commit("migrations/0003_fix.sql")]
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
 
     assert h.host.events == ["review", "mage", "review", "gates"]
     (call,) = h.host.coder_calls
@@ -815,7 +852,7 @@ def test_red_gates_bounce_with_the_gate_summary(tmp_path: Path) -> None:
     h = _H(tmp_path, "local_gates")
     h.commits(["docs/a.md"])
     h.host.gate_results = [(False, "GATE-SUMMARY"), (True, "")]
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
     assert h.host.events == ["gates", "mage", "gates"]
     assert "GATE-SUMMARY" in h.host.coder_calls[0][1]
     assert h.host.gate_heads == [_sha(1), _sha(2)]
@@ -824,7 +861,7 @@ def test_red_gates_bounce_with_the_gate_summary(tmp_path: Path) -> None:
 def test_dirty_tree_bounces_as_build_review_cold(tmp_path: Path) -> None:
     h = _H(tmp_path, "coding")
     h.host.coder_actions = [_dirty, _commit("docs/a.md")]
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
     assert [c[1] for c in h.host.coder_calls][1].startswith("Fix uncommitted working-tree state")
 
 
@@ -849,7 +886,7 @@ def test_dirty_tree_exhaustion_parks_with_its_own_question(tmp_path: Path) -> No
 def test_coding_resume_rebuilds_feedback_from_stored_state(tmp_path: Path) -> None:
     h = _H(tmp_path, "coding")
     h.store.seed_mage_spawns(1)
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
     assert h.host.feedback_reads == 1
     assert h.host.coder_calls[0] == (1, "STORED-FAILURE-FEEDBACK")
 
@@ -893,6 +930,84 @@ def test_gate_commit_past_the_stored_head_fails_the_boundary(tmp_path: Path) -> 
     assert h.store.checkpoints == [] and h.store.spawns == []
 
 
+GATED_PROJECT = replace(
+    PROJECT,
+    gates=(ProjectGate(name="lint", command="lint"), ProjectGate(name="unittest", command="t")),
+)
+
+
+def _fully_covered(h: _H) -> str:
+    """One scanned, unflagged commit at HEAD: the coverage half of the terminal check passes."""
+    (c1,) = h.commits(["docs/a.md"])
+    h.store.record_commit_scan(run_id=7, commit_sha=c1, surfaces=(), risk_tags=())
+    assert h.driver.coverage_report(h.store.run, GATED_PROJECT).ok
+    return c1
+
+
+@pytest.mark.parametrize(
+    ("unittest_at", "unittest_exit", "message"),
+    [
+        ("elsewhere", 0, "missing gate runs at HEAD"),  # green, but not at HEAD
+        ("head", 1, "failing gates at HEAD"),
+    ],
+)
+def test_terminal_check_requires_gates_at_head(
+    tmp_path: Path, unittest_at: str, unittest_exit: int, message: str
+) -> None:
+    h = _H(tmp_path, "awaiting_merge_approval")
+    head = _fully_covered(h)
+    h.store.add_gate_run(head, "lint", 0)
+    h.store.add_gate_run(head if unittest_at == "head" else BASE, "unittest", unittest_exit)
+    with pytest.raises(GatePairingError, match=message):
+        h.driver.terminal_check(h.store.run, GATED_PROJECT)
+    assert h.store.checkpoints == [] and h.store.phases == []
+
+
+def test_terminal_check_without_project_gates_needs_green_evidence_at_head(
+    tmp_path: Path,
+) -> None:
+    h = _H(tmp_path, "awaiting_merge_approval")
+    head = _fully_covered(h)
+    with pytest.raises(GatePairingError, match="no green gate evidence at HEAD"):
+        h.driver.terminal_check(h.store.run, PROJECT)
+    h.store.add_gate_run(head, "git-diff-check", 0)
+    h.driver.terminal_check(h.store.run, PROJECT)
+
+
+def test_terminal_check_needs_no_verdict_at_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _H(tmp_path, "awaiting_merge_approval")
+    head = _fully_covered(h)
+    h.store.add_gate_run(head, "lint", 0)
+    h.store.add_gate_run(head, "unittest", 0)
+    reads: list[str | None] = []
+    real_list_verdicts = h.store.list_verdicts
+
+    def list_verdicts(run_id: int, *, git_head_sha: str | None = None) -> list[VerdictRecord]:
+        reads.append(git_head_sha)
+        return real_list_verdicts(run_id, git_head_sha=git_head_sha)
+
+    monkeypatch.setattr(h.store, "list_verdicts", list_verdicts)
+    assert h.store.verdicts == []
+    h.driver.terminal_check(h.store.run, GATED_PROJECT)
+    # Only the coverage evidence read (every verdict of the run); never a read bound to HEAD.
+    assert reads == [None]
+    assert h.store.checkpoints == [] and h.store.phases == [] and h.store.spawns == []
+
+
+def test_terminal_check_refuses_a_coverage_gap_before_the_gates(tmp_path: Path) -> None:
+    h = _H(tmp_path, "awaiting_merge_approval")
+    (c1,) = h.commits(["migrations/0002_atlas.sql"])
+    h.store.record_commit_scan(run_id=7, commit_sha=c1, surfaces=("S1",), risk_tags=())
+    h.store.add_gate_run(c1, "lint", 0)
+    h.store.add_gate_run(c1, "unittest", 0)
+    with pytest.raises(GatePairingError, match="phase coverage incomplete"):
+        h.driver.terminal_check(h.store.run, GATED_PROJECT)
+    # No fork at merge time: the gap fails the run, it never parks at the boundary.
+    assert h.store.checkpoints == [] and h.store.phases == []
+
+
 def test_close_phase_passes_on_full_coverage(tmp_path: Path) -> None:
     h = _H(tmp_path, "phase_boundary")
     (c1,) = h.commits(["docs/a.md"])
@@ -927,7 +1042,7 @@ def test_boundary_retry_resumes_at_risk_scan(tmp_path: Path) -> None:
     h.store.seed_mage_spawns(3)  # the old budget is spent
     _parked_at(h, "awaiting_boundary_adjudication", "retry")
     h.host.coder_actions = [_commit("migrations/0003_fix.sql")]
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
 
     assert h.host.park_phases == ["awaiting_boundary_adjudication"]
     assert h.store.phases[0] == "risk_scan"
@@ -968,7 +1083,7 @@ def test_exhaustion_retry_resumes_coding(tmp_path: Path) -> None:
     h.store.seed_mage_spawns(3)
     _parked_at(h, "awaiting_adjudication", "retry")
     h.host.coder_actions = [_commit("migrations/0003_fix.sql"), _commit("migrations/0004.sql")]
-    _merge_pending(h)
+    _reaches_merge_checkpoint(h)
 
     assert h.host.park_phases == ["awaiting_adjudication"]
     assert h.store.phases[0] == "coding"
