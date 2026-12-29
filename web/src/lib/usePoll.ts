@@ -17,17 +17,13 @@ export interface PollOptions<T> {
 export interface PollState<T> {
   // The last successful result; kept through later errors.
   data: T | null;
-  // The last load's failure, cleared by the next success. Aborts never land here.
+  // The last load's failure, cleared by the next success. The poll's own aborts never land here.
   error: unknown;
   // A load is in flight.
   loading: boolean;
   expired: boolean;
   // Load now, superseding any in-flight load. Also restarts a stopped or expired poll.
   refresh: () => void;
-}
-
-function isAbort(err: unknown): boolean {
-  return err instanceof DOMException && err.name === "AbortError";
 }
 
 /** The delay before the next load after `failures` consecutive errors (0 = healthy). */
@@ -127,7 +123,9 @@ export function usePoll<T>(
           schedule();
         },
         (err: unknown) => {
-          if (current.signal.aborted || disposed || isAbort(err)) {
+          // Only this poll's own abort (superseded or unmounted) is silent; any other
+          // AbortError is a failure like the rest, so the poll keeps going.
+          if (current.signal.aborted || disposed) {
             return;
           }
           failures += 1;
@@ -162,6 +160,9 @@ export function usePoll<T>(
     };
 
     document.addEventListener("visibilitychange", onVisibility);
+    // A restart begins idle and unexpired, even if the tab is hidden and run() loads nothing.
+    setExpired(false);
+    setLoading(false);
     run();
 
     return () => {

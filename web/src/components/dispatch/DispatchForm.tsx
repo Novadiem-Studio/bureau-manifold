@@ -84,9 +84,18 @@ export function DispatchForm() {
   }
   if (projectsState.status === "error") {
     return (
-      <p role="alert" className="text-danger">
-        Could not load projects. {projectsState.message}
-      </p>
+      <div className="flex flex-col items-start gap-2">
+        <p role="alert" className="text-danger">
+          Could not load projects. {projectsState.message}
+        </p>
+        <button
+          type="button"
+          onClick={() => setProjectsState({ status: "loading" })}
+          className="rounded-md border border-line px-3 py-1 text-sm text-ink"
+        >
+          Retry
+        </button>
+      </div>
     );
   }
   const { projects } = projectsState;

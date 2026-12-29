@@ -224,6 +224,41 @@ describe("usePoll", () => {
     expect(api.requestLog).toHaveLength(before + 1);
   });
 
+  it("treats an AbortError it did not cause as a failure and keeps polling", async () => {
+    let calls = 0;
+    const load = () => {
+      calls += 1;
+      return Promise.reject(new DOMException("timed out elsewhere", "AbortError"));
+    };
+    const hook = renderHook(() => usePoll(load, { intervalMs: BASE_MS }));
+    unmount = hook.unmount;
+
+    await advance(0);
+    expect(hook.result.current.error).toBeInstanceOf(DOMException);
+    expect(hook.result.current.loading).toBe(false);
+    await advance(2 * BASE_MS);
+    expect(calls).toBe(2);
+  });
+
+  it("restarts idle and unexpired even while the tab is hidden", async () => {
+    telemetryApi(() => ({ status: 200, body: telemetry }));
+    let enabled = true;
+    const hook = renderHook(() => usePoll(getTelemetry, { intervalMs: BASE_MS, deadlineMs: 1500, enabled }));
+    unmount = hook.unmount;
+    await advance(0);
+    await advance(2 * BASE_MS);
+    expect(hook.result.current.expired).toBe(true);
+
+    hidden = true;
+    enabled = false;
+    hook.rerender();
+    enabled = true;
+    hook.rerender();
+    await advance(0);
+    expect(hook.result.current.expired).toBe(false);
+    expect(hook.result.current.loading).toBe(false);
+  });
+
   it("does nothing while disabled", async () => {
     const api = telemetryApi(() => ({ status: 200, body: telemetry }));
     const { result } = mount({ intervalMs: BASE_MS, enabled: false });

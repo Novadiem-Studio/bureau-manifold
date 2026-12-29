@@ -52,11 +52,16 @@ describe("static scan", () => {
   });
 
   it("fails any test with an unmatched fake request, from the shared afterEach", () => {
-    const setup = readFileSync(join(testsRoot, "setup.ts"), "utf8");
-    // A live statement inside the afterEach callback: not elsewhere, not commented out.
-    expect(setup).toMatch(
-      /afterEach\(\s*\(\)\s*=>\s*\{[^}]*\n[ \t]*assertNoUnmatchedRequests\(\);[^}]*\}\s*\)/,
-    );
+    // Comments stripped first, so a commented-out call cannot satisfy the check.
+    const setup = readFileSync(join(testsRoot, "setup.ts"), "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/[^\n]*/g, "");
+    // The body of the afterEach callback: arrow (async or not) or function form, up to the
+    // brace that closes the afterEach call.
+    const body = /afterEach\(\s*(?:async\s*)?(?:\(\)\s*=>|function\s*\w*\s*\(\))\s*\{([\s\S]*)\}\s*\)/.exec(
+      setup,
+    )?.[1];
+    expect(body).toMatch(/(^|[;{}\s])assertNoUnmatchedRequests\(\);/);
   });
 
   it("ships loader keyframes and a reduced-motion rule in globals.css", () => {

@@ -151,6 +151,28 @@ describe("DispatchForm", () => {
     expect(screen.queryByRole("button", { name: "Queue build" })).toBeNull();
   });
 
+  it("retries the project load from the error state", async () => {
+    let calls = 0;
+    const api = installFakeApi([
+      {
+        method: "GET",
+        path: "/v1/projects",
+        handler: () => {
+          calls += 1;
+          return calls === 1 ? { status: 503, body: { error: "storage_unavailable" } } : { body: projects };
+        },
+      },
+    ]);
+    render(<DispatchForm />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("The API cannot reach its database right now.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(await screen.findByLabelText("Project")).toBeTruthy();
+    expect(api.requestLog).toHaveLength(2);
+  });
+
   it("shows an error when projects fail, and loads again once a bearer is saved", async () => {
     let calls = 0;
     const api = installFakeApi([
