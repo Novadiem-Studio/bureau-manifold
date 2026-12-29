@@ -2,7 +2,9 @@
 
 import { useCallback, useState, type ReactNode } from "react";
 import { TokenDialog } from "./auth/TokenDialog";
+import { RunBoard } from "./board/RunBoard";
 import { DispatchForm } from "./dispatch/DispatchForm";
+import { CheckpointInbox } from "./inbox/CheckpointInbox";
 import { InterviewDrawer } from "./intake/InterviewDrawer";
 import { TelemetryBar } from "./telemetry/TelemetryBar";
 
@@ -36,9 +38,17 @@ function Zone({ id, title, className = "", children }: ZoneProps) {
 export function Console({ voiceAgentId }: ConsoleProps) {
   const [interviewOpen, setInterviewOpen] = useState(false);
   const [resumeSlug, setResumeSlug] = useState<string | null>(null);
+  // Counts resume opens. Each one gets a fresh drawer that reloads the run, even for the same
+  // slug after "Start a new interview" or a close. A new interview (null) keeps its key, so a
+  // half-typed step 1 survives a close.
+  const [resumeOpens, setResumeOpens] = useState(0);
+  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
   // The one way into the drawer: null starts a new interview, a slug resumes that run's.
   const openInterview = useCallback((slug: string | null) => {
     setResumeSlug(slug);
+    if (slug !== null) {
+      setResumeOpens((n) => n + 1);
+    }
     setInterviewOpen(true);
   }, []);
   const closeInterview = useCallback(() => setInterviewOpen(false), []);
@@ -68,7 +78,14 @@ export function Console({ voiceAgentId }: ConsoleProps) {
       </Zone>
       <div className="grid gap-4 lg:grid-cols-2">
         <Zone id="zone-2" title="Zone 2: Inbox and board">
-          Nothing here yet.
+          <div className="flex flex-col gap-6">
+            <CheckpointInbox onGrillRevise={openInterview} />
+            <RunBoard
+              selectedSlug={selectedSlug}
+              onSelect={setSelectedSlug}
+              onResumeInterview={openInterview}
+            />
+          </div>
         </Zone>
         <Zone id="zone-3" title="Zone 3: Run workspace">
           Nothing here yet.
@@ -78,7 +95,7 @@ export function Console({ voiceAgentId }: ConsoleProps) {
         Nothing here yet.
       </Zone>
       <InterviewDrawer
-        key={resumeSlug ?? "new"}
+        key={resumeSlug === null ? "new" : `run:${resumeSlug}:${resumeOpens}`}
         open={interviewOpen}
         onClose={closeInterview}
         resumeSlug={resumeSlug}

@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { installFakeApi, type FakeApi, type FakeRoute } from "../../../../tests/fakeApi";
+import { emptyZone2Routes } from "../../../../tests/zone2Routes";
 import artifactV2 from "../../../../tests/fixtures/artifact-spec-v2.json";
 import finishFixture from "../../../../tests/fixtures/interview-finish.json";
 import startFixture from "../../../../tests/fixtures/interview-start.json";
@@ -654,6 +655,7 @@ describe("Console interview wiring", () => {
   it("opens the drawer from Zone 1 and starts a fresh interview after a queued build", async () => {
     const api = installFakeApi([
       { method: "GET", path: "/v1/ops/telemetry", response: { body: telemetry } },
+      ...emptyZone2Routes(),
       projectsRoute,
       startRoute,
       answersRoute(),
@@ -715,6 +717,7 @@ describe("Console interview wiring", () => {
     };
     const api = installFakeApi([
       { method: "GET", path: "/v1/ops/telemetry", response: { body: telemetry } },
+      ...emptyZone2Routes(),
       projectsRoute,
       startRoute,
       answersRoute(),
@@ -750,6 +753,7 @@ describe("Console interview wiring", () => {
   it("abandons an interview in progress with Start a new interview", async () => {
     installFakeApi([
       { method: "GET", path: "/v1/ops/telemetry", response: { body: telemetry } },
+      ...emptyZone2Routes(),
       projectsRoute,
       startRoute,
     ]);

@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { installFakeApi, type FakeApi, type FakeRoute } from "../../../../tests/fakeApi";
+import { emptyZone2Routes } from "../../../../tests/zone2Routes";
 import artifactV2 from "../../../../tests/fixtures/artifact-spec-v2.json";
 import startFixture from "../../../../tests/fixtures/interview-start.json";
 import projects from "../../../../tests/fixtures/projects.json";
@@ -173,7 +174,7 @@ describe("voice interview", () => {
     const load = deferred<undefined>();
     loader.mockReturnValue(load.promise);
     const api = installFakeApi([
-      telemetryRoute,
+      telemetryRoute, ...emptyZone2Routes(),
       projectsRoute,
       { method: "POST", path: "/v1/interviews", raw: () => start.promise },
       runRoute(interviewing, runRatification),
@@ -243,8 +244,13 @@ describe("voice interview", () => {
       "Ratify Spec & Start Build",
       "Request Edits",
     ]);
-    // Telemetry and the project menus (the drawer's and the dispatch form's) load on their own.
-    const background = new Set(["GET /v1/ops/telemetry", "GET /v1/projects"]);
+    // Telemetry, the project menus (the drawer's and the dispatch form's) and Zone 2's run lists
+    // load on their own.
+    const background = new Set([
+      "GET /v1/ops/telemetry",
+      "GET /v1/projects",
+      ...emptyZone2Routes().map((r) => `GET ${r.path}`),
+    ]);
     expect(calls(api).filter((c) => !background.has(c))).toEqual([
       "POST /v1/interviews",
       `GET ${RUN_PATH}`,
@@ -266,7 +272,7 @@ describe("voice interview", () => {
   });
 
   it("hides the trigger when no agent id is configured (AC-7 i)", async () => {
-    const api = installFakeApi([telemetryRoute, projectsRoute]);
+    const api = installFakeApi([telemetryRoute, ...emptyZone2Routes(), projectsRoute]);
     render(<Console voiceAgentId={null} />);
     const dialog = await openDrawer();
 
@@ -278,7 +284,7 @@ describe("voice interview", () => {
   });
 
   it("loads nothing until the trigger is clicked (AC-7 ii)", async () => {
-    const api = installFakeApi([telemetryRoute, projectsRoute]);
+    const api = installFakeApi([telemetryRoute, ...emptyZone2Routes(), projectsRoute]);
     render(<Console voiceAgentId={AGENT_ID} />);
     await flush();
     expect(loader).not.toHaveBeenCalled();
@@ -299,7 +305,7 @@ describe("voice interview", () => {
 
   it("never calls the loader when the start fails or the form is incomplete", async () => {
     const api = installFakeApi([
-      telemetryRoute,
+      telemetryRoute, ...emptyZone2Routes(),
       projectsRoute,
       { method: "POST", path: "/v1/interviews", response: { status: 409, body: { error: "slug_taken" } } },
     ]);
@@ -323,7 +329,7 @@ describe("voice interview", () => {
 
   it("shows a widget load failure and keeps the text path usable on the same run", async () => {
     loader.mockRejectedValueOnce(new Error("blocked"));
-    const api = installFakeApi([telemetryRoute, projectsRoute, startRoute, runRoute(interviewing)]);
+    const api = installFakeApi([telemetryRoute, ...emptyZone2Routes(), projectsRoute, startRoute, runRoute(interviewing)]);
     render(<Console voiceAgentId={AGENT_ID} />);
     const dialog = await startVoice();
 
@@ -349,7 +355,7 @@ describe("voice interview", () => {
 
   it("goes to ratification, not the form, when Finish by text finds the agent already finished", async () => {
     const api = installFakeApi([
-      telemetryRoute,
+      telemetryRoute, ...emptyZone2Routes(),
       projectsRoute,
       startRoute,
       runRoute(interviewing, runRatification),
@@ -371,7 +377,7 @@ describe("voice interview", () => {
     // Not what the API sends today (it sets both together); pins the status half of the stop rule.
     const cancelledMidInterview = { ...interviewing, run: { ...interviewing.run, status: "cancelled" } };
     const api = installFakeApi([
-      telemetryRoute,
+      telemetryRoute, ...emptyZone2Routes(),
       projectsRoute,
       startRoute,
       runRoute(interviewing, cancelledMidInterview),
@@ -389,7 +395,7 @@ describe("voice interview", () => {
   });
 
   it("stops polling at the deadline and checks again on request", async () => {
-    const api = installFakeApi([telemetryRoute, projectsRoute, startRoute, runRoute(interviewing)]);
+    const api = installFakeApi([telemetryRoute, ...emptyZone2Routes(), projectsRoute, startRoute, runRoute(interviewing)]);
     render(<Console voiceAgentId={AGENT_ID} />);
     const dialog = await startVoice();
     expect(runReads(api)).toBe(1);
@@ -414,7 +420,7 @@ describe("voice interview", () => {
       run: { ...runRatification.run, status: "cancelled", phase: "cancelled" },
     };
     const api = installFakeApi([
-      telemetryRoute,
+      telemetryRoute, ...emptyZone2Routes(),
       projectsRoute,
       startRoute,
       runRoute(interviewing, cancelled),
@@ -445,7 +451,7 @@ describe("voice interview", () => {
       ...runRatification,
       run: { ...runRatification.run, status: "failed", phase: "failed" },
     };
-    const api = installFakeApi([telemetryRoute, projectsRoute, startRoute, runRoute(interviewing, failed)]);
+    const api = installFakeApi([telemetryRoute, ...emptyZone2Routes(), projectsRoute, startRoute, runRoute(interviewing, failed)]);
     render(<Console voiceAgentId={AGENT_ID} />);
     const dialog = await startVoice();
 
@@ -459,7 +465,7 @@ describe("voice interview", () => {
   });
 
   it("stops polling and removes the widget while the drawer is closed", async () => {
-    const api = installFakeApi([telemetryRoute, projectsRoute, startRoute, runRoute(interviewing)]);
+    const api = installFakeApi([telemetryRoute, ...emptyZone2Routes(), projectsRoute, startRoute, runRoute(interviewing)]);
     render(<Console voiceAgentId={AGENT_ID} />);
     const dialog = await startVoice();
     expect(widget()).not.toBeNull();

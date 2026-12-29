@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 import { installFakeApi } from "../../../tests/fakeApi";
+import { emptyZone2Routes } from "../../../tests/zone2Routes";
 import projects from "../../../tests/fixtures/projects.json";
 import telemetry from "../../../tests/fixtures/telemetry.json";
 import { tokenStore } from "../../lib/auth/token";
@@ -15,6 +16,7 @@ describe("Console", () => {
     installFakeApi([
       { method: "GET", path: "/v1/ops/telemetry", response: { body: telemetry } },
       { method: "GET", path: "/v1/projects", response: { body: projects } },
+      ...emptyZone2Routes(),
     ]);
     render(<Console voiceAgentId={null} />);
 
