@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Final
 
 from bureau.exceptions import BureauError, GatePairingError, InvalidRequestError
-from bureau.models import CheckpointOption, CommitScan, Project, Run
+from bureau.models import CheckpointOption, CommitScan, Project, Run, VerdictRecord
 from bureau.providers.base import GuaranteedSpawnRunner
 from bureau.repositories.protocols import Store
 from bureau.rules.coverage import (
@@ -40,7 +40,6 @@ from bureau.rules.coverage import (
     next_review_window,
     verdict_range,
 )
-from bureau.rules.pairing import PASSING_DECISIONS
 from bureau.rules.risk_surfaces import (
     MAX_RISK_TAGS_BYTES,
     RISK_TAGS_PATH,
@@ -92,6 +91,7 @@ MERGE_UNLOCK_PENDING: Final = "bureau-lite merge unlock pending"
 UNKNOWN_PHASE: Final = "bureau-lite run is in a phase this workflow does not own"
 UNDECODABLE_WINDOW: Final = "unit review window diff is not valid text; cannot stage it for review"
 WINDOW_HEAD_MOVED: Final = "worktree HEAD does not match the unit review window head"
+BOUNDARY_HEAD_MOVED: Final = "worktree HEAD does not match the run head at the phase boundary"
 
 _BOUNDARY_OPTIONS: Final = (
     CheckpointOption(ordinal=1, option_key="retry", label="Rescan and review again"),
@@ -102,10 +102,14 @@ _BOUNDARY_OPTIONS: Final = (
 class _Bounce(Exception):
     """A step failed in a way the coder can fix; carries the rework notes and the park text."""
 
-    def __init__(self, feedback: str, question: str) -> None:
+    def __init__(
+        self, feedback: str, question: str, *, attempts_label: str = "coder attempt(s)"
+    ) -> None:
         super().__init__(question)
         self.feedback = feedback
         self.question = question
+        # Only the park text differs: the dirty-tree park keeps BRC's "N attempt(s)" wording.
+        self.attempts_label = attempts_label
 
 
 class BureauLiteDriver:
@@ -172,27 +176,18 @@ class BureauLiteDriver:
 
         while True:
             heartbeat.assert_active()
-            if current.phase not in _POST_CODER_PHASES:
-                bounce_no = self._host.count_prior_coder_spawns(current.id)
-                current, dirty_error = self._host.run_coder_pass(
-                    current, project, bounce_no=bounce_no, feedback_notes=feedback_notes
-                )
-                if dirty_error:
-                    used = self._host.count_prior_coder_spawns(current.id)
-                    if used >= max_attempts:
-                        self._host.park_for_human_escalation(
-                            current,
-                            question=(
-                                f"Coder left uncommitted files after {used} attempt(s)."
-                                " Retry or cancel?"
-                            ),
-                        )
-                        return
-                    current = self._store.update_run_state(current.id, phase=PHASE_CODING)
-                    feedback_notes = f"Fix uncommitted working-tree state:\n{dirty_error}"
-                    continue
-
             try:
+                if current.phase not in _POST_CODER_PHASES:
+                    bounce_no = self._host.count_prior_coder_spawns(current.id)
+                    current, dirty_error = self._host.run_coder_pass(
+                        current, project, bounce_no=bounce_no, feedback_notes=feedback_notes
+                    )
+                    if dirty_error:
+                        raise _Bounce(
+                            f"Fix uncommitted working-tree state:\n{dirty_error}",
+                            "Coder left uncommitted files",
+                            attempts_label="attempt(s)",
+                        )
                 passed = self._after_coder(current, project, heartbeat)
             except _Bounce as bounce:
                 used = self._host.count_prior_coder_spawns(current.id)
@@ -200,7 +195,8 @@ class BureauLiteDriver:
                     self._host.park_for_human_escalation(
                         current,
                         question=(
-                            f"{bounce.question} after {used} coder attempt(s). Retry or cancel?"
+                            f"{bounce.question} after {used} {bounce.attempts_label}."
+                            " Retry or cancel?"
                         ),
                     )
                     return
@@ -338,10 +334,7 @@ class BureauLiteDriver:
             git_head_sha=window_head,
             diff_sha=outcome.diff_sha,
         )
-        open_blockers = [
-            f for f in verdict.findings if f.severity == "blocker" and f.status == "raised"
-        ]
-        if verdict.decision in PASSING_DECISIONS and not open_blockers:
+        if _as_evidence(verdict, frozenset()).passing:
             return self._store.update_run_state(current.id, phase=PHASE_PHASE_GATES)
 
         summary = "\n".join(
@@ -371,19 +364,7 @@ class BureauLiteDriver:
                 except GitOperationError:
                     listed = ()
                 covered = verdict_range(listed, head_sha=art.git_head_sha)
-            evidence.append(
-                ReviewEvidence(
-                    verdict_id=verdict.id,
-                    review_mode=verdict.review_mode,
-                    decision=verdict.decision,
-                    open_blocker_codes=tuple(
-                        f.code
-                        for f in verdict.findings
-                        if f.severity == "blocker" and f.status == "raised"
-                    ),
-                    covered_commits=covered,
-                )
-            )
+            evidence.append(_as_evidence(verdict, covered))
         return evidence
 
     # --- boundary --------------------------------------------------------------------------------
@@ -391,8 +372,15 @@ class BureauLiteDriver:
     def _coverage_inputs(
         self, run: Run
     ) -> tuple[tuple[str, ...], list[CommitScan], list[ReviewEvidence]]:
-        """A fresh `list_commits(base, HEAD)`, the stored scans and the verdict evidence."""
+        """A fresh `list_commits(base, HEAD)`, the stored scans and the verdict evidence.
+
+        Coverage is `base..HEAD` at check time (R-5, D-4). A worktree HEAD past the stored
+        `head_sha` (a gate command that committed) would leave its commits outside the listed
+        range, so a mismatch fails the run with fixed text, as `WINDOW_HEAD_MOVED` does; a fork
+        would not help, since `retry` rescans against the same stale `head_sha`."""
         worktree, base_sha, head_sha = _bound(run)
+        if self._git.read_head_sha(worktree) != head_sha:
+            raise BureauError(BOUNDARY_HEAD_MOVED)
         commits = self._git.list_commits(worktree, base_sha=base_sha, head_sha=head_sha)
         return commits, self._store.list_commit_scans(run.id), self._evidence(run.id, worktree)
 
@@ -404,7 +392,7 @@ class BureauLiteDriver:
     def close_phase(self, run: Run, project: Project) -> bool:
         """True when every listed commit is scanned and every flagged one covered. On a gap,
         park at the boundary fork (`retry` / `cancel`) and return False; never a merge
-        checkpoint."""
+        checkpoint. A worktree HEAD that is not the stored head raises `BOUNDARY_HEAD_MOVED`."""
         _ = project
         try:
             assert_phase_coverage(*self._coverage_inputs(run))
@@ -421,6 +409,19 @@ class BureauLiteDriver:
             )
             return False
         return True
+
+
+def _as_evidence(verdict: VerdictRecord, covered: frozenset[str]) -> ReviewEvidence:
+    """The verdict as coverage evidence; `ReviewEvidence.passing` is the one pass rule."""
+    return ReviewEvidence(
+        verdict_id=verdict.id,
+        review_mode=verdict.review_mode,
+        decision=verdict.decision,
+        open_blocker_codes=tuple(
+            f.code for f in verdict.findings if f.severity == "blocker" and f.status == "raised"
+        ),
+        covered_commits=covered,
+    )
 
 
 def _bound(run: Run) -> tuple[Path, str, str]:

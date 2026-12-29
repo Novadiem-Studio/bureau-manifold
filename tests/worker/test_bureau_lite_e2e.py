@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from bureau.exceptions import BureauError
 from bureau.models import FindingInput, Run, VerdictDecision
 from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
 from bureau.repositories.postgres import PostgresStore
@@ -20,7 +21,7 @@ from bureau.rules.risk_surfaces import parse_risk_tags, scan_commit
 from bureau.worker.git_ops import GitWorktreeManager
 from bureau.worker.github_delivery import LocalBareRepoDeliveryTransport
 from bureau.worker.runner import StepWorker
-from bureau.worker.workflows.bureau_lite import BureauLiteDriver
+from bureau.worker.workflows.bureau_lite import BOUNDARY_HEAD_MOVED, BureauLiteDriver
 
 pytestmark = pytest.mark.postgres
 
@@ -277,4 +278,30 @@ def test_unscanned_commit_blocks_phase_closeout(store: PostgresStore, tmp_path: 
         f"1 unscanned commit(s) [{unscanned[:8]}], 0 flagged commit(s) without a passing"
         " cold verdict [none]",
     )
+    assert [s.role for s in w.store.list_spawns(w.run.id)] == []
+
+
+def test_flagged_commit_past_the_stored_head_fails_phase_closeout(
+    store: PostgresStore, tmp_path: Path
+) -> None:
+    """A flagged, unscanned commit lands at the worktree HEAD (raw git, as a committing gate
+    command would) while the store's head stays at the start commit. Coverage up to the stored
+    head is complete, so only the live-HEAD check stops the boundary passing."""
+    w = _world(store, tmp_path)
+    assert w.scan(w.start_sha) is False
+    (w.worktree / "migrations").mkdir()
+    (w.worktree / "migrations" / "0002_atlas.sql").write_text(
+        "create table atlas (id bigint);\n", encoding="utf-8"
+    )
+    _git(w.worktree, "add", "migrations/0002_atlas.sql")
+    _git(w.worktree, "commit", "-m", "feat: atlas table")
+    assert _git(w.worktree, "rev-parse", "HEAD") != w.run.head_sha == w.start_sha
+
+    project = w.store.get_project_by_slug("atlas-service")
+    assert project is not None
+    with pytest.raises(BureauError) as caught:
+        w.driver.close_phase(w.run, project)
+    assert str(caught.value) == BOUNDARY_HEAD_MOVED
+    assert w.store.list_checkpoints(w.run.id) == []
+    assert not any(cp.kind == "external_action" for cp in w.store.list_checkpoints(w.run.id))
     assert [s.role for s in w.store.list_spawns(w.run.id)] == []

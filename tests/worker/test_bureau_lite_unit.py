@@ -51,6 +51,7 @@ from bureau.worker.git_ops import DiffSnapshot, GitOperationError, GitWorktreeMa
 from bureau.worker.workflows import bureau_lite
 from bureau.worker.workflows.build_steps import BuildHost
 from bureau.worker.workflows.bureau_lite import (
+    BOUNDARY_HEAD_MOVED,
     MERGE_UNLOCK_PENDING,
     UNDECODABLE_WINDOW,
     UNKNOWN_PHASE,
@@ -141,6 +142,9 @@ class _StubGit:
 
     def head(self) -> str:
         return self.commits[-1].sha if self.commits else BASE
+
+    def read_head_sha(self, worktree_path: Path) -> str:
+        return self.head()
 
     def add(self, *paths: str) -> str:
         sha = _sha(len(self.commits) + 1)
@@ -438,6 +442,7 @@ class _StubHost:
         self.coder_calls: list[tuple[int, str]] = []
         self.gate_results: list[tuple[bool, str]] = []
         self.gate_heads: list[str | None] = []
+        self.gate_commits: list[tuple[str, ...]] = []
         self.setup_calls = 0
         self.park_phases: list[str] = []
         self.feedback_reads = 0
@@ -477,6 +482,8 @@ class _StubHost:
     def run_local_gates(self, run: Run, project: Project) -> tuple[bool, str]:
         self.gate_heads.append(run.head_sha)
         self.events.append("gates")
+        if self.gate_commits:  # a gate command that commits; the store's head stays behind
+            self.git.add(*self.gate_commits.pop(0))
         return self.gate_results.pop(0) if self.gate_results else (True, "")
 
     def run_cold_review_pass(self, run: Run, project: Project) -> tuple[bool, str]:
@@ -821,6 +828,24 @@ def test_dirty_tree_bounces_as_build_review_cold(tmp_path: Path) -> None:
     assert [c[1] for c in h.host.coder_calls][1].startswith("Fix uncommitted working-tree state")
 
 
+def test_dirty_tree_exhaustion_parks_with_its_own_question(tmp_path: Path) -> None:
+    h = _H(tmp_path, "coding")
+    h.host.coder_actions = [_dirty, _dirty, _dirty]
+    h.drive()
+    assert h.host.events == ["mage", "mage", "mage"]
+    assert [c[1] for c in h.host.coder_calls] == [
+        "",
+        "Fix uncommitted working-tree state:\nuncommitted files remain",
+        "Fix uncommitted working-tree state:\nuncommitted files remain",
+    ]
+    (cp,) = h.store.checkpoints
+    assert cp.kind == "genuine_fork" and cp.status == "open"
+    assert cp.question == "Coder left uncommitted files after 3 attempt(s). Retry or cancel?"
+    assert (h.store.run.status, h.store.run.phase) == ("awaiting_human", "awaiting_adjudication")
+    assert h.roles().count("mage") == 3
+    assert h.store.phases.count("coding") == 2
+
+
 def test_coding_resume_rebuilds_feedback_from_stored_state(tmp_path: Path) -> None:
     h = _H(tmp_path, "coding")
     h.store.seed_mage_spawns(1)
@@ -853,6 +878,19 @@ def test_boundary_refusal_shape(tmp_path: Path) -> None:
     )
     assert not any(c.kind == "external_action" for c in h.store.checkpoints)
     assert h.store.spawns == []
+
+
+def test_gate_commit_past_the_stored_head_fails_the_boundary(tmp_path: Path) -> None:
+    """A gate command commits a flagged file and the store's head stays behind: the boundary
+    fails with fixed text, never passes and never opens a checkpoint."""
+    h = _H(tmp_path, "phase_gates")
+    (c1,) = h.commits(["docs/a.md"])
+    h.store.record_commit_scan(run_id=7, commit_sha=c1, surfaces=(), risk_tags=())
+    h.host.gate_commits = [("migrations/0002_atlas.sql",)]
+    with pytest.raises(BureauError) as caught:
+        h.drive()
+    assert str(caught.value) == BOUNDARY_HEAD_MOVED
+    assert h.store.checkpoints == [] and h.store.spawns == []
 
 
 def test_close_phase_passes_on_full_coverage(tmp_path: Path) -> None:
