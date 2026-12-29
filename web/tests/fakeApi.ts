@@ -5,6 +5,8 @@ export interface FakeRequest {
   path: string;
   headers: Record<string, string>;
   body: unknown;
+  cache: RequestCache | null;
+  signal: AbortSignal | null;
 }
 
 export interface FakeResponse {
@@ -16,17 +18,25 @@ export interface FakeRoute {
   method: string;
   // Matched exactly, query string included, so query order matters.
   path: string;
-  // A fixture response, or a per-test handler that builds one from the request.
+  // A fixture response, a per-test handler that builds one from the request, or a raw Response
+  // (or a promise of one) for cases a JSON body cannot express: a body stream that fails
+  // mid-read, or a response held back until the test releases it.
   response?: FakeResponse;
   handler?: (request: FakeRequest) => FakeResponse;
+  raw?: (request: FakeRequest) => Response | Promise<Response>;
 }
 
 export type FakeFetch = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
 export interface FakeApi {
   requestLog: FakeRequest[];
+  // `METHOD path` of every /v1/ request no route matched. The shared afterEach fails the test
+  // when this is not empty, so a missing fixture cannot pass as a network failure.
+  unmatched: string[];
   fetch: FakeFetch;
 }
+
+let active: FakeApi | null = null;
 
 function parseBody(body: RequestInit["body"]): unknown {
   if (typeof body !== "string") {
@@ -45,6 +55,7 @@ function parseBody(body: RequestInit["body"]): unknown {
  */
 export function installFakeApi(routes: FakeRoute[]): FakeApi {
   const requestLog: FakeRequest[] = [];
+  const unmatched: string[] = [];
 
   const fakeFetch: FakeFetch = (input, init) => {
     const path = typeof input === "string" ? input : input.toString();
@@ -56,23 +67,43 @@ export function installFakeApi(routes: FakeRoute[]): FakeApi {
     new Headers(init?.headers).forEach((value, key) => {
       headers[key] = value;
     });
-    const request: FakeRequest = { method, path, headers, body: parseBody(init?.body) };
+    const request: FakeRequest = {
+      method,
+      path,
+      headers,
+      body: parseBody(init?.body),
+      cache: init?.cache ?? null,
+      signal: init?.signal ?? null,
+    };
     requestLog.push(request);
 
     const route = routes.find((r) => r.method.toUpperCase() === method && r.path === path);
     if (route === undefined) {
+      unmatched.push(`${method} ${path}`);
       throw new Error(`fakeApi has no route for ${method} ${path}`);
     }
+    if (route.raw) {
+      return Promise.resolve(route.raw(request));
+    }
     const reply = route.handler ? route.handler(request) : (route.response ?? {});
-    const replyStatus = reply.status ?? 200;
     return Promise.resolve(
       new Response(reply.body === undefined ? null : JSON.stringify(reply.body), {
-        status: replyStatus,
+        status: reply.status ?? 200,
         headers: { "content-type": "application/json" },
       }),
     );
   };
 
   vi.stubGlobal("fetch", fakeFetch);
-  return { requestLog, fetch: fakeFetch };
+  active = { requestLog, unmatched, fetch: fakeFetch };
+  return active;
+}
+
+/** Throws if the current fake API saw a /v1/ request with no route; resets for the next test. */
+export function assertNoUnmatchedRequests(): void {
+  const misses = active?.unmatched.splice(0) ?? [];
+  active = null;
+  if (misses.length > 0) {
+    throw new Error(`fakeApi saw requests with no route: ${misses.join(", ")}`);
+  }
 }

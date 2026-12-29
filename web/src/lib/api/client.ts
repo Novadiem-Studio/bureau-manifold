@@ -13,8 +13,14 @@ export class ApiError extends Error {
   readonly code: string;
   readonly fields?: ValidationErrorField[];
 
-  constructor(status: number, code: string, fields?: ValidationErrorField[]) {
-    super(`API ${status}: ${code}`);
+  // `cause` keeps the original error of a network or body-read failure for debugging.
+  constructor(
+    status: number,
+    code: string,
+    fields?: ValidationErrorField[],
+    options?: { cause?: unknown },
+  ) {
+    super(`API ${status}: ${code}`, options);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
@@ -49,7 +55,7 @@ function isAbort(err: unknown): boolean {
   return err instanceof DOMException && err.name === "AbortError";
 }
 
-type ReadResult = { ok: true; value: unknown } | { ok: false; code: string };
+type ReadResult = { ok: true; value: unknown } | { ok: false; code: string; cause?: unknown };
 
 // A body that fails mid-read is a network failure; one that is not JSON is a bad response.
 // Cancellation still rejects with the AbortError itself.
@@ -61,7 +67,7 @@ async function readJson(response: Response): Promise<ReadResult> {
     if (isAbort(err)) {
       throw err;
     }
-    return { ok: false, code: NETWORK_ERROR_CODE };
+    return { ok: false, code: NETWORK_ERROR_CODE, cause: err };
   }
   if (text === "") {
     return { ok: true, value: null };
@@ -75,8 +81,8 @@ async function readJson(response: Response): Promise<ReadResult> {
 
 /**
  * The one place the console talks HTTP. Relative `/v1/` paths only; the bearer is attached only
- * when the token store holds one. A 401 clears the token (which opens the token dialog) and
- * rejects. No automatic retry.
+ * when the token store holds one. A 401 clears the token it was sent with (which opens the token
+ * dialog) and rejects. No automatic retry.
  */
 export async function apiFetch<T>(
   method: HttpMethod,
@@ -105,11 +111,13 @@ export async function apiFetch<T>(
     if (isAbort(err)) {
       throw err;
     }
-    throw new ApiError(0, NETWORK_ERROR_CODE);
+    throw new ApiError(0, NETWORK_ERROR_CODE, undefined, { cause: err });
   }
 
   // Clear before reading the body, so a failed or aborted read cannot skip the invalidation.
-  if (response.status === 401) {
+  // Compare-and-clear: a stale in-flight 401 must not wipe a token saved since it was sent.
+  // With no token both sides are null, so the first 401 in open mode still notifies.
+  if (response.status === 401 && tokenStore.get() === token) {
     tokenStore.clear();
   }
   const parsed = await readJson(response);
@@ -117,7 +125,7 @@ export async function apiFetch<T>(
     throw toApiError(response.status, parsed.ok ? parsed.value : null);
   }
   if (!parsed.ok) {
-    throw new ApiError(response.status, parsed.code);
+    throw new ApiError(response.status, parsed.code, undefined, { cause: parsed.cause });
   }
   // Cast: the API is first-party and `T` mirrors its serializer (see types.ts); no runtime schema.
   return parsed.value as T;

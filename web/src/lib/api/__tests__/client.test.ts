@@ -79,36 +79,82 @@ describe("apiFetch", () => {
   });
 
   it("clears the token on a 401 even when its body fails to read", async () => {
-    const broken = () =>
-      new ReadableStream({
-        start(controller) {
-          controller.error(new TypeError("connection dropped"));
-        },
-      });
-    vi.stubGlobal("fetch", () => Promise.resolve(new Response(broken(), { status: 401 })));
+    const dropped = new TypeError("connection dropped");
+    const broken = (status: number) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(dropped);
+          },
+        }),
+        { status },
+      );
+    installFakeApi([
+      { method: "GET", path: "/v1/projects", raw: () => broken(401) },
+      { method: "GET", path: "/v1/runs?status=running&limit=1", raw: () => broken(200) },
+    ]);
     tokenStore.set("stale-bearer");
 
     await expect(apiFetch("GET", "/v1/projects")).rejects.toMatchObject({ status: 401 });
     expect(tokenStore.get()).toBeNull();
 
-    vi.stubGlobal("fetch", () => Promise.resolve(new Response(broken(), { status: 200 })));
-    await expect(apiFetch("GET", "/v1/projects")).rejects.toMatchObject({
-      status: 200,
-      code: "network_error",
-    });
+    const failure = listRuns({ status: "running", limit: 1 });
+    await expect(failure).rejects.toMatchObject({ status: 200, code: "network_error" });
+    await expect(failure).rejects.toHaveProperty("cause", dropped);
   });
 
   it("clears the token on a 401 even when the body read is aborted", async () => {
-    const aborted = new ReadableStream({
-      start(controller) {
-        controller.error(new DOMException("aborted", "AbortError"));
+    installFakeApi([
+      {
+        method: "GET",
+        path: "/v1/projects",
+        raw: () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new DOMException("aborted", "AbortError"));
+              },
+            }),
+            { status: 401 },
+          ),
       },
-    });
-    vi.stubGlobal("fetch", () => Promise.resolve(new Response(aborted, { status: 401 })));
+    ]);
     tokenStore.set("stale-bearer");
 
     await expect(apiFetch("GET", "/v1/projects")).rejects.toMatchObject({ name: "AbortError" });
     expect(tokenStore.get()).toBeNull();
+  });
+
+  it("leaves a newly saved token in place when a stale in-flight request gets a 401", async () => {
+    let release: (response: Response) => void = () => {};
+    // Hold the response until a new token has been saved.
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const api = installFakeApi([{ method: "GET", path: "/v1/projects", raw: () => held }]);
+    tokenStore.set("old-bearer");
+
+    const inFlight = apiFetch("GET", "/v1/projects");
+    tokenStore.set("new-bearer");
+    release(new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }));
+
+    await expect(inFlight).rejects.toMatchObject({ status: 401 });
+    expect(api.requestLog[0]?.headers.authorization).toBe("Bearer old-bearer");
+    expect(tokenStore.get()).toBe("new-bearer");
+  });
+
+  it("keeps the original error as the cause when a /v1/ request has no fake route", async () => {
+    const api = installFakeApi([]);
+
+    const failure = apiFetch("GET", "/v1/unrouted");
+
+    await expect(failure).rejects.toMatchObject({ status: 0, code: "network_error" });
+    await expect(failure).rejects.toHaveProperty(
+      "cause",
+      expect.objectContaining({ message: "fakeApi has no route for GET /v1/unrouted" }),
+    );
+    // Drain it: the shared afterEach would otherwise fail this test for the unmatched route.
+    expect(api.unmatched.splice(0)).toEqual(["GET /v1/unrouted"]);
   });
 
   it("falls back to a generic code when the error body is not a Bureau error", async () => {
