@@ -18,6 +18,8 @@ interface RatificationViewProps {
   runSlug: string;
   // The finish response's spec and checkpoint plus the latest decisions; skips the loads.
   preloaded?: RatificationData;
+  // The run as the caller just read it: the first load uses it instead of reading it again.
+  runDetail?: RunDetail;
   onDecided: (optionKey: string, result: DecideResult) => void;
   onClose?: () => void;
   /**
@@ -49,8 +51,12 @@ function openGrill(detail: RunDetail): Checkpoint | null {
 
 type Loaded = { kind: "ready"; data: RatificationData } | { kind: "none"; detail: RunDetail };
 
-async function loadRatification(slug: string, signal: AbortSignal): Promise<Loaded> {
-  const detail = await getRun(slug, signal);
+async function loadRatification(
+  slug: string,
+  signal: AbortSignal,
+  known: RunDetail | undefined,
+): Promise<Loaded> {
+  const detail = known ?? (await getRun(slug, signal));
   const checkpoint = openGrill(detail);
   if (checkpoint === null) {
     return { kind: "none", detail };
@@ -68,6 +74,7 @@ async function loadRatification(slug: string, signal: AbortSignal): Promise<Load
 export function RatificationView({
   runSlug,
   preloaded,
+  runDetail,
   onDecided,
   onClose,
   onNoOpenGrill,
@@ -77,6 +84,8 @@ export function RatificationView({
   );
   const [buildQueued, setBuildQueued] = useState(false);
   const headingId = useId();
+  // Used by the first load only; Retry and Refresh read the run again.
+  const knownDetail = useRef(runDetail);
   // The latest callback, read when a load lands, so a new parent closure never restarts a load.
   const onNoOpenGrillRef = useRef(onNoOpenGrill);
   useEffect(() => {
@@ -89,7 +98,9 @@ export function RatificationView({
       return;
     }
     const controller = new AbortController();
-    loadRatification(runSlug, controller.signal).then(
+    const known = knownDetail.current;
+    knownDetail.current = undefined;
+    loadRatification(runSlug, controller.signal, known).then(
       (loaded) => {
         if (loaded.kind === "ready") {
           setLoad({ status: "ready", data: loaded.data });

@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -13,23 +14,22 @@ import {
   answerInterview,
   finishInterview,
   getRun,
-  listProjects,
   startInterview,
 } from "../../lib/api/endpoints";
 import type {
   ExternalContext,
   InterviewStart,
   InterviewStartBody,
-  Project,
   RunDecision,
+  RunDetail,
   SlotAnswer,
   SpecSlot,
   WorkflowId,
 } from "../../lib/api/types";
-import { tokenStore } from "../../lib/auth/token";
 import { describeError } from "../../lib/errors";
+import { useProjects } from "../../lib/useProjects";
+import { DEFAULT_WORKFLOW, WORKFLOW_IDS } from "../../lib/workflows";
 import type { DecideResult } from "../checkpoints/OptionButtons";
-import { DEFAULT_WORKFLOW, WORKFLOW_IDS } from "../dispatch/DispatchForm";
 import { Skeleton } from "../ui/Skeleton";
 import { RatificationView, type RatificationData } from "./RatificationView";
 
@@ -124,11 +124,6 @@ const primaryButton =
 const secondaryButton =
   "rounded-md border border-line px-3 py-2 text-sm text-ink disabled:opacity-50";
 
-type ProjectsState =
-  | { status: "loading" }
-  | { status: "error"; message: string }
-  | { status: "ready"; projects: Project[] };
-
 interface StartStepProps {
   open: boolean;
   onStarted: (reply: InterviewStart) => void;
@@ -136,7 +131,8 @@ interface StartStepProps {
 
 /** Step 1: the run's identity. It starts an interview and never creates a run directly. */
 function StartStep({ open, onStarted }: StartStepProps) {
-  const [projectsState, setProjectsState] = useState<ProjectsState>({ status: "loading" });
+  // Loads only while the drawer is open.
+  const { state: projectsState, retry: retryProjects } = useProjects(open);
   const [projectSlug, setProjectSlug] = useState("");
   const [slug, setSlug] = useState("");
   const [title, setTitle] = useState("");
@@ -152,34 +148,6 @@ function StartStep({ open, onStarted }: StartStepProps) {
     brief: useId(),
   };
 
-  // Loads only while the drawer is open; a failed load loads again once a bearer is saved.
-  const needsLoad = open && projectsState.status === "loading";
-  useEffect(() => {
-    if (!needsLoad) {
-      return;
-    }
-    const controller = new AbortController();
-    listProjects(controller.signal).then(
-      (body) => setProjectsState({ status: "ready", projects: body.projects }),
-      (err: unknown) => {
-        if (!controller.signal.aborted) {
-          setProjectsState({ status: "error", message: describeError(err).message });
-        }
-      },
-    );
-    return () => controller.abort();
-  }, [needsLoad]);
-
-  useEffect(
-    () =>
-      tokenStore.subscribe((token) => {
-        if (token !== null) {
-          setProjectsState((prev) => (prev.status === "error" ? { status: "loading" } : prev));
-        }
-      }),
-    [],
-  );
-
   if (projectsState.status === "loading") {
     return <Skeleton label="Loading projects" lines={3} />;
   }
@@ -191,7 +159,7 @@ function StartStep({ open, onStarted }: StartStepProps) {
         </p>
         <button
           type="button"
-          onClick={() => setProjectsState({ status: "loading" })}
+          onClick={retryProjects}
           className={secondaryButton}
         >
           Retry
@@ -503,16 +471,19 @@ type Step =
       decisions: RunDecision[];
       missing: SpecSlot[] | null;
     }
-  | { kind: "ratify"; slug: string; preloaded?: RatificationData };
+  // `preloaded` after a finish; `detail` when a resume already read the run.
+  | { kind: "ratify"; slug: string; preloaded?: RatificationData; detail?: RunDetail }
+  | { kind: "past"; slug: string; phase: string };
 
 interface DrawerBodyProps {
   open: boolean;
   resumeSlug: string | null;
   onClose: () => void;
-  onBuildQueued: () => void;
+  // Nothing is left to do here: a build was queued, or the run is past the interview.
+  onEnded: () => void;
 }
 
-function DrawerBody({ open, resumeSlug, onClose, onBuildQueued }: DrawerBodyProps) {
+function DrawerBody({ open, resumeSlug, onClose, onEnded }: DrawerBodyProps) {
   const [step, setStep] = useState<Step>(
     resumeSlug === null ? { kind: "start" } : { kind: "loading", slug: resumeSlug },
   );
@@ -535,11 +506,15 @@ function DrawerBody({ open, resumeSlug, onClose, onBuildQueued }: DrawerBodyProp
     const controller = new AbortController();
     getRun(loadSlug, controller.signal).then(
       (detail) => {
-        if (detail.run.phase === RATIFICATION_PHASE) {
-          setStep({ kind: "ratify", slug: loadSlug });
-          return;
+        // Only a run in the interview phase gets the editable form.
+        if (detail.run.phase === INTERVIEW_PHASE) {
+          toAnswers(loadSlug, detail.decisions);
+        } else if (detail.run.phase === RATIFICATION_PHASE) {
+          setStep({ kind: "ratify", slug: loadSlug, detail });
+        } else {
+          setStep({ kind: "past", slug: loadSlug, phase: detail.run.phase });
+          onEnded();
         }
-        toAnswers(loadSlug, detail.decisions);
       },
       (err: unknown) => {
         if (!controller.signal.aborted) {
@@ -548,7 +523,7 @@ function DrawerBody({ open, resumeSlug, onClose, onBuildQueued }: DrawerBodyProp
       },
     );
     return () => controller.abort();
-  }, [loadSlug]);
+  }, [loadSlug, onEnded]);
 
   const onStarted = (reply: InterviewStart) => {
     setExternalContext(reply.external_context);
@@ -569,7 +544,7 @@ function DrawerBody({ open, resumeSlug, onClose, onBuildQueued }: DrawerBodyProp
     if (optionKey === "revise") {
       setStep({ kind: "loading", slug });
     } else if (optionKey === "approve") {
-      onBuildQueued();
+      onEnded();
     }
   };
 
@@ -593,6 +568,13 @@ function DrawerBody({ open, resumeSlug, onClose, onBuildQueued }: DrawerBodyProp
           </button>
         </div>
       );
+    case "past":
+      return (
+        <p className="text-ink-muted">
+          Run <span className="font-mono text-ink">{step.slug}</span> is past the interview (phase{" "}
+          <span className="font-mono">{step.phase}</span>), so there is nothing to answer here.
+        </p>
+      );
     case "answers":
       return (
         <AnswersStep
@@ -610,11 +592,14 @@ function DrawerBody({ open, resumeSlug, onClose, onBuildQueued }: DrawerBodyProp
           key={step.preloaded?.checkpoint.id ?? "load"}
           runSlug={step.slug}
           preloaded={step.preloaded}
+          runDetail={step.detail}
           onDecided={onDecided(step.slug)}
           onClose={onClose}
           onNoOpenGrill={(detail) => {
             if (detail.run.phase === INTERVIEW_PHASE) {
               toAnswers(step.slug, detail.decisions);
+            } else {
+              onEnded();
             }
           }}
         />
@@ -632,12 +617,17 @@ const FOCUSABLE = "a[href], button, input, select, textarea";
 
 /**
  * "New Build Interview": the text interview and its written ratification. It stays mounted
- * while closed, so typed answers survive a close; once a build is queued, the next close resets
- * it for a new interview.
+ * while closed, so typed answers survive a close. Once nothing is left to do (a build queued,
+ * or the run found past the interview) the next close resets it, and "Start a new interview"
+ * resets it at any time.
  */
 export function InterviewDrawer({ open, onClose, resumeSlug }: InterviewDrawerProps) {
   const [session, setSession] = useState(0);
-  const [buildQueued, setBuildQueued] = useState(false);
+  const [ended, setEnded] = useState(false);
+  // Set by "Start a new interview": ignore the resume target from then on.
+  const [fresh, setFresh] = useState(false);
+  // Stable, so the body's load effect does not restart on a drawer re-render.
+  const markEnded = useCallback(() => setEnded(true), []);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const titleId = useId();
 
@@ -656,11 +646,19 @@ export function InterviewDrawer({ open, onClose, resumeSlug }: InterviewDrawerPr
   }, [open]);
 
   const close = () => {
-    if (buildQueued) {
-      setBuildQueued(false);
+    if (ended) {
+      setEnded(false);
       setSession((s) => s + 1);
     }
     onClose();
+  };
+
+  // Abandons whatever is on screen (the run itself stays in the API) for a blank first step.
+  const startNew = () => {
+    setEnded(false);
+    setFresh(true);
+    setSession((s) => s + 1);
+    titleRef.current?.focus();
   };
 
   // Keep Tab and Shift+Tab inside the drawer; Escape closes it.
@@ -704,16 +702,21 @@ export function InterviewDrawer({ open, onClose, resumeSlug }: InterviewDrawerPr
           <h2 id={titleId} ref={titleRef} tabIndex={-1} className="text-base font-semibold text-ink">
             New Build Interview
           </h2>
-          <button type="button" onClick={close} className={secondaryButton}>
-            Close
-          </button>
+          <div className="flex gap-2">
+            <button type="button" onClick={startNew} className={secondaryButton}>
+              Start a new interview
+            </button>
+            <button type="button" onClick={close} className={secondaryButton}>
+              Close
+            </button>
+          </div>
         </div>
         <DrawerBody
           key={session}
           open={open}
-          resumeSlug={resumeSlug}
+          resumeSlug={fresh ? null : resumeSlug}
           onClose={close}
-          onBuildQueued={() => setBuildQueued(true)}
+          onEnded={markEnded}
         />
       </div>
     </div>

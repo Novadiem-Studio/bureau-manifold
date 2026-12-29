@@ -10,7 +10,10 @@ const GRILL_LABELS: Readonly<Record<string, string>> = {
 
 export function optionLabel(kind: Checkpoint["kind"], option: CheckpointOption): string {
   if (kind === "grill") {
-    return GRILL_LABELS[option.option_key] ?? option.label;
+    // Own keys only: a key such as "constructor" must not pick up an Object.prototype member.
+    return Object.hasOwn(GRILL_LABELS, option.option_key)
+      ? GRILL_LABELS[option.option_key]!
+      : option.label;
   }
   return option.label;
 }

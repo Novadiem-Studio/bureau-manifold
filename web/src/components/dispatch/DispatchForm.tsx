@@ -1,29 +1,12 @@
 "use client";
 
-import { useEffect, useId, useState, type FormEvent } from "react";
-import { createRun, listProjects } from "../../lib/api/endpoints";
-import type { Project, RunCreateBody, WorkflowId } from "../../lib/api/types";
-import { tokenStore } from "../../lib/auth/token";
+import { useId, useState, type FormEvent } from "react";
+import { createRun } from "../../lib/api/endpoints";
+import type { RunCreateBody, WorkflowId } from "../../lib/api/types";
 import { describeError } from "../../lib/errors";
+import { useProjects } from "../../lib/useProjects";
+import { DEFAULT_WORKFLOW, WORKFLOW_IDS } from "../../lib/workflows";
 import { Skeleton } from "../ui/Skeleton";
-
-// A Record so that a WorkflowId added to types.ts fails typecheck here until it is listed.
-// Insertion order is the menu order. The interview drawer shares this menu.
-const WORKFLOWS: Record<WorkflowId, true> = {
-  "build-review-cold": true,
-  feature: true,
-  "execute-plan": true,
-  "bureau-lite": true,
-  "bug-fix": true,
-  "code-review": true,
-};
-export const WORKFLOW_IDS = Object.keys(WORKFLOWS) as WorkflowId[];
-export const DEFAULT_WORKFLOW: WorkflowId = "build-review-cold";
-
-type ProjectsState =
-  | { status: "loading" }
-  | { status: "error"; message: string }
-  | { status: "ready"; projects: Project[] };
 
 type SubmitState =
   | { status: "idle" }
@@ -35,7 +18,7 @@ const inputClass = "rounded-md border border-line bg-panel-raised px-3 py-2 text
 
 /** The "New Build" form: the direct path. It creates a run and never starts an interview. */
 export function DispatchForm() {
-  const [projectsState, setProjectsState] = useState<ProjectsState>({ status: "loading" });
+  const { state: projectsState, retry: retryProjects } = useProjects();
   const [projectSlug, setProjectSlug] = useState("");
   const [slug, setSlug] = useState("");
   const [title, setTitle] = useState("");
@@ -51,34 +34,6 @@ export function DispatchForm() {
     brief: useId(),
   };
 
-  // One listProjects per load; a failed load (a 401 most often) loads again once a bearer is saved.
-  const needsLoad = projectsState.status === "loading";
-  useEffect(() => {
-    if (!needsLoad) {
-      return;
-    }
-    const controller = new AbortController();
-    listProjects(controller.signal).then(
-      (body) => setProjectsState({ status: "ready", projects: body.projects }),
-      (err: unknown) => {
-        if (!controller.signal.aborted) {
-          setProjectsState({ status: "error", message: describeError(err).message });
-        }
-      },
-    );
-    return () => controller.abort();
-  }, [needsLoad]);
-
-  useEffect(
-    () =>
-      tokenStore.subscribe((token) => {
-        if (token !== null) {
-          setProjectsState((prev) => (prev.status === "error" ? { status: "loading" } : prev));
-        }
-      }),
-    [],
-  );
-
   if (projectsState.status === "loading") {
     return <Skeleton label="Loading projects" lines={3} />;
   }
@@ -90,7 +45,7 @@ export function DispatchForm() {
         </p>
         <button
           type="button"
-          onClick={() => setProjectsState({ status: "loading" })}
+          onClick={retryProjects}
           className="rounded-md border border-line px-3 py-1 text-sm text-ink"
         >
           Retry

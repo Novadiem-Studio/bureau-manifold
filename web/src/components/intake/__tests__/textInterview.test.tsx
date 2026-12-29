@@ -117,11 +117,13 @@ function renderDrawer(resumeSlug: string | null = null) {
   return render(<InterviewDrawer open onClose={() => {}} resumeSlug={resumeSlug} />);
 }
 
-async function startInterview() {
-  await screen.findByLabelText("Slug");
-  fireEvent.change(screen.getByLabelText("Slug"), { target: { value: SLUG } });
-  fireEvent.change(screen.getByLabelText("Title"), { target: { value: startFixture.run.title } });
-  fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "feature" } });
+// `root` scopes the step 1 fields; the Console's New Build form has the same labels.
+async function startInterview(root: HTMLElement = document.body) {
+  const view = within(root);
+  await view.findByLabelText("Slug");
+  fireEvent.change(view.getByLabelText("Slug"), { target: { value: SLUG } });
+  fireEvent.change(view.getByLabelText("Title"), { target: { value: startFixture.run.title } });
+  fireEvent.change(view.getByLabelText("Workflow"), { target: { value: "feature" } });
   await click("Start text interview");
   await screen.findByLabelText(LABELS.outcome);
 }
@@ -372,7 +374,25 @@ describe("text interview drawer", () => {
 
     expect(await screen.findByRole("heading", { name: "Written spec v2" })).toBeTruthy();
     expect(screen.queryByLabelText(LABELS.outcome)).toBeNull();
-    expect(calls(api)).toEqual([`GET ${RUN_PATH}`, `GET ${RUN_PATH}`, `GET ${artifactPath}`]);
+    // The run read by the resume is handed on: one run read, then the spec version.
+    expect(calls(api)).toEqual([`GET ${RUN_PATH}`, `GET ${artifactPath}`]);
+  });
+
+  it("resumes a run past the interview to an empty state, not the form", async () => {
+    const queued = {
+      ...runRatification,
+      run: { ...runRatification.run, status: "queued", phase: "queued" },
+      checkpoints: [{ ...runRatification.checkpoints[1]!, status: "resolved", decision_text: "approve" }],
+    };
+    const api = installFakeApi([{ method: "GET", path: RUN_PATH, response: { body: queued } }]);
+    renderDrawer(SLUG);
+
+    expect(await screen.findByText(/is past the interview/)).toBeTruthy();
+    expect(screen.getByText(/is past the interview/).textContent).toBe(
+      `Run ${SLUG} is past the interview (phase queued), so there is nothing to answer here.`,
+    );
+    expect(screen.queryByLabelText(LABELS.outcome)).toBeNull();
+    expect(calls(api)).toEqual([`GET ${RUN_PATH}`]);
   });
 
   it("keeps a refused section dirty and shows the mapped error", async () => {
@@ -464,7 +484,9 @@ describe("text interview drawer", () => {
 
   it("sends nothing while closed", async () => {
     const api = installFakeApi([]);
+    // Neither a resume nor a fresh drawer (which would load projects) reads anything while closed.
     render(<InterviewDrawer open={false} onClose={() => {}} resumeSlug={SLUG} />);
+    render(<InterviewDrawer open={false} onClose={() => {}} resumeSlug={null} />);
     await act(async () => {});
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(api.requestLog).toEqual([]);
@@ -492,6 +514,21 @@ describe("option replies", () => {
     expect(screen.getByRole("button", { name: "Refresh" })).toBeTruthy();
   });
 
+  it("stays on ratification when Request Edits is answered applied: false", async () => {
+    const api = await toRatification({
+      method: "POST",
+      path: DECIDE_PATH,
+      response: decideReply("approve", false),
+    });
+    await click("Request Edits");
+    expect(await screen.findByText("Already decided")).toBeTruthy();
+    await act(async () => {});
+    // Someone else's decision is not a revise: no run reload, no form.
+    expect(calls(api)).not.toContain(`GET ${RUN_PATH}`);
+    expect(screen.queryByLabelText(LABELS.outcome)).toBeNull();
+    expect(screen.getByRole("heading", { name: "Written spec v1" })).toBeTruthy();
+  });
+
   it("maps a 409 wrong_phase, re-enables the options and offers a refresh", async () => {
     const api = await toRatification({
       method: "POST",
@@ -510,12 +547,13 @@ describe("option replies", () => {
 
     // Refresh reloads from the API, which now has no open grill.
     const noGrill = { ...runRatification, checkpoints: [runRatification.checkpoints[0]] };
-    installFakeApi([{ method: "GET", path: RUN_PATH, response: { body: noGrill } }]);
+    const refreshApi = installFakeApi([{ method: "GET", path: RUN_PATH, response: { body: noGrill } }]);
     await click("Refresh");
     expect(
       await screen.findByText("This run has no written spec waiting for ratification."),
     ).toBeTruthy();
     expect(calls(api)).not.toContain("POST /v1/runs");
+    expect(calls(refreshApi)).toEqual([`GET ${RUN_PATH}`]);
   });
 });
 
@@ -550,6 +588,7 @@ describe("refresh follows the run's phase", () => {
     }
     expect(screen.queryByText("This run has no written spec waiting for ratification.")).toBeNull();
     expect(calls(api)).toEqual([`GET ${RUN_PATH}`]);
+    expect(calls(api)).not.toContain("POST /v1/runs");
   });
 });
 
@@ -667,5 +706,67 @@ describe("Console interview wiring", () => {
     expect(await within(reopened).findByRole("button", { name: "Start text interview" })).toBeTruthy();
     expect(calls(api)).not.toContain("POST /v1/runs");
     expect(calls(api).filter((c) => c.includes("/decide"))).toEqual([`POST ${DECIDE_PATH}`]);
+  });
+  it("resets after a dead end: a refresh finds the run approved elsewhere, then close and reopen", async () => {
+    const approvedElsewhere = {
+      ...runRatification,
+      run: { ...runRatification.run, status: "queued", phase: "queued" },
+      checkpoints: [{ ...finishFixture.checkpoint, status: "resolved", decision_text: "approve" }],
+    };
+    const api = installFakeApi([
+      { method: "GET", path: "/v1/ops/telemetry", response: { body: telemetry } },
+      projectsRoute,
+      startRoute,
+      answersRoute(),
+      finishV1Route,
+      { method: "POST", path: DECIDE_PATH, response: { status: 409, body: { error: "wrong_phase" } } },
+      { method: "GET", path: RUN_PATH, response: { body: approvedElsewhere } },
+    ]);
+    render(<Console voiceAgentId={null} />);
+    const zone1 = screen.getByRole("region", { name: "Zone 1: Telemetry and dispatch" });
+    await act(async () => {
+      fireEvent.click(within(zone1).getByRole("button", { name: "New Build Interview" }));
+    });
+    const dialog = await screen.findByRole("dialog", { name: "New Build Interview" });
+    await startInterview(dialog);
+    await answerAllAndFinish();
+    await click("Ratify Spec & Start Build");
+    await screen.findByRole("alert");
+    await click("Refresh");
+    await screen.findByText("This run has no written spec waiting for ratification.");
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getAllByRole("button", { name: "Close" })[0]!);
+    });
+    await act(async () => {
+      fireEvent.click(within(zone1).getByRole("button", { name: "New Build Interview" }));
+    });
+    const reopened = await screen.findByRole("dialog", { name: "New Build Interview" });
+    expect(await within(reopened).findByRole("button", { name: "Start text interview" })).toBeTruthy();
+    expect(within(reopened).queryByText("This run has no written spec waiting for ratification.")).toBeNull();
+    expect(calls(api)).not.toContain("POST /v1/runs");
+  });
+
+  it("abandons an interview in progress with Start a new interview", async () => {
+    installFakeApi([
+      { method: "GET", path: "/v1/ops/telemetry", response: { body: telemetry } },
+      projectsRoute,
+      startRoute,
+    ]);
+    render(<Console voiceAgentId={null} />);
+    const zone1 = screen.getByRole("region", { name: "Zone 1: Telemetry and dispatch" });
+    await act(async () => {
+      fireEvent.click(within(zone1).getByRole("button", { name: "New Build Interview" }));
+    });
+    const dialog = await screen.findByRole("dialog", { name: "New Build Interview" });
+    await startInterview(dialog);
+    setSlot("outcome", "Half typed");
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Start a new interview" }));
+    });
+    expect(await within(dialog).findByRole("button", { name: "Start text interview" })).toBeTruthy();
+    expect(within(dialog).queryByLabelText(LABELS.outcome)).toBeNull();
+    expect((within(dialog).getByLabelText("Slug") as HTMLInputElement).value).toBe("");
   });
 });

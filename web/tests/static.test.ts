@@ -77,7 +77,7 @@ describe("static scan", () => {
     ).toEqual([]);
   });
 
-  it("sets inner HTML only in SpecMarkdown, and only through markdown-it with html off", () => {
+  it("sets inner HTML only in SpecMarkdown, through markdown-it with html and images off", () => {
     const specMarkdown = join(srcRoot, "components", "intake", "SpecMarkdown.tsx");
     const isTest = (file: string) => file.includes(`${sep}__tests__${sep}`);
     expect(
@@ -89,6 +89,7 @@ describe("static scan", () => {
     expect(readFileSync(specMarkdown, "utf8")).toMatch(
       /new MarkdownIt\(\{ html: false, linkify: false \}\)/,
     );
+    expect(readFileSync(specMarkdown, "utf8")).toMatch(/^markdown\.disable\("image"\);$/m);
   });
 
   it("fails any test with an unmatched fake request, from the shared afterEach", () => {
