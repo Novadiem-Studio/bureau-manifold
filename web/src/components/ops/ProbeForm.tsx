@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { upsertProbe } from "../../lib/api/endpoints";
 import type { ProbeUpsertBody } from "../../lib/api/types";
 import { describeError } from "../../lib/errors";
@@ -10,8 +10,12 @@ import { isProbesDisabled } from "./probesDisabled";
 interface ProbeFormProps {
   // True once the API answered probes_disabled: the form stays off for the session.
   disabled: boolean;
+  // Another probe write is in flight, or its reload has not landed yet.
+  locked: boolean;
+  // Takes the panel's one write lock; false means another write holds it and nothing is sent.
+  claim: () => boolean;
   onProbesDisabled: () => void;
-  // Called after every answered save, so the list reloads.
+  // Called after every answered save: releases the lock and reloads the list.
   onSettled: () => void;
 }
 
@@ -25,14 +29,13 @@ const inputClass = "rounded-md border border-line bg-panel-raised px-3 py-2 text
 const DEFAULT_EXPECTED_STATUS = "200";
 
 /** Adds a probe (or replaces one with the same slug) through POST /v1/ops/probes. */
-export function ProbeForm({ disabled, onProbesDisabled, onSettled }: ProbeFormProps) {
+export function ProbeForm({ disabled, locked, claim, onProbesDisabled, onSettled }: ProbeFormProps) {
   const [slug, setSlug] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [targetUrl, setTargetUrl] = useState("");
   const [expectedStatus, setExpectedStatus] = useState(DEFAULT_EXPECTED_STATUS);
   const [enabled, setEnabled] = useState(true);
   const [save, setSave] = useState<SaveState>({ status: "idle" });
-  const inFlight = useRef(false);
   const ids = {
     heading: useId(),
     slug: useId(),
@@ -44,10 +47,9 @@ export function ProbeForm({ disabled, onProbesDisabled, onSettled }: ProbeFormPr
 
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (inFlight.current || disabled) {
+    if (disabled || !claim()) {
       return;
     }
-    inFlight.current = true;
     const body: ProbeUpsertBody = {
       slug: slug.trim(),
       display_name: displayName.trim(),
@@ -58,7 +60,6 @@ export function ProbeForm({ disabled, onProbesDisabled, onSettled }: ProbeFormPr
     setSave({ status: "sending" });
     upsertProbe(body).then(
       (reply) => {
-        inFlight.current = false;
         setSave({ status: "saved", slug: reply.probe.slug });
         setSlug("");
         setDisplayName("");
@@ -68,7 +69,6 @@ export function ProbeForm({ disabled, onProbesDisabled, onSettled }: ProbeFormPr
         onSettled();
       },
       (err: unknown) => {
-        inFlight.current = false;
         if (isProbesDisabled(err)) {
           setSave({ status: "idle" });
           onProbesDisabled();
@@ -87,7 +87,7 @@ export function ProbeForm({ disabled, onProbesDisabled, onSettled }: ProbeFormPr
       <h4 id={ids.heading} className="text-sm font-semibold text-ink">
         Add probe
       </h4>
-      <fieldset disabled={disabled || sending} className="flex flex-col gap-3">
+      <fieldset disabled={disabled || locked || sending} className="flex flex-col gap-3">
         <div className="grid gap-3 md:grid-cols-2">
           <div className="flex flex-col gap-1">
             <label htmlFor={ids.slug}>Slug</label>

@@ -411,3 +411,127 @@ describe("Console Zone 4", () => {
     expect(await within(zone4).findByRole("table", { name: "Model tiers" })).toBeTruthy();
   });
 });
+
+describe("Probe write coordination and refusals", () => {
+  it("holds every write while a form save or its reload is pending, then toggles fresh fields", async () => {
+    const moved = { ...atlasHealth, target_url: "https://moved.atlas.invalid/health" };
+    let releaseReload: () => void = () => undefined;
+    let lists = 0;
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    let releaseSave: () => void = () => undefined;
+    let saves = 0;
+    const api = await renderPanel([
+      {
+        method: "POST",
+        path: PROBES_PATH,
+        raw: () => {
+          saves += 1;
+          if (saves > 1) {
+            return json({ probe: { ...moved, enabled: false } });
+          }
+          return new Promise<Response>((resolve) => {
+            releaseSave = () => resolve(json({ probe: moved }));
+          });
+        },
+      },
+      {
+        method: "GET",
+        path: PROBES_PATH,
+        raw: () => {
+          lists += 1;
+          if (lists === 1) {
+            return json({ probes });
+          }
+          if (lists === 2) {
+            return new Promise<Response>((resolve) => {
+              releaseReload = () => resolve(json({ probes: [moved, probes[1]] }));
+            });
+          }
+          return json({ probes: [{ ...moved, enabled: false }, probes[1]] });
+        },
+      },
+      ...routes().filter((r) => r.path !== PROBES_PATH),
+    ]);
+    const toggleButton = () => screen.getByRole("button", { name: "Disable atlas-health" });
+    const disabled = (el: HTMLElement) => el.matches(":disabled");
+
+    fireEvent.submit(
+      fillForm({ slug: "atlas-health", name: "Atlas health", url: moved.target_url, status: "200", enabled: true }),
+    );
+    // Save in flight: no card write can start.
+    await waitFor(() => expect(disabled(toggleButton())).toBe(true));
+    expect(disabled(screen.getByRole("button", { name: "Run now" }))).toBe(true);
+    expect(disabled(screen.getByRole("button", { name: "Delete atlas-health" }))).toBe(true);
+    fireEvent.click(toggleButton());
+
+    releaseSave();
+    // Saved, reload not landed: the card still holds the old URL, so it stays locked.
+    await waitFor(() => expect(lists).toBe(2));
+    expect(disabled(toggleButton())).toBe(true);
+    expect(disabled(within(screen.getByRole("form", { name: "Add probe" })).getByRole("button", { name: "Add probe" }))).toBe(true);
+    fireEvent.click(toggleButton());
+
+    releaseReload();
+    await waitFor(() => expect(disabled(toggleButton())).toBe(false));
+    expect(cardValue("atlas-health", "Target URL")).toBe(moved.target_url);
+    fireEvent.click(toggleButton());
+    await waitFor(() => expect(lists).toBe(3));
+
+    const posts = api.requestLog.filter((r) => r.method === "POST");
+    expect(posts).toHaveLength(2);
+    expect(posts[1]?.body).toEqual({
+      slug: "atlas-health",
+      display_name: "Atlas health",
+      target_url: moved.target_url,
+      expected_status: 200,
+      enabled: false,
+    });
+  });
+
+  it("a 403 with another code shows an error and leaves add, toggle and run enabled", async () => {
+    const api = await renderPanel([
+      { method: "POST", path: "/v1/ops/probes/run", response: { status: 403, body: { error: "forbidden" } } },
+      ...routes(),
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Run now" }));
+    const panel = screen.getByRole("region", { name: "Health probes" });
+    expect(await within(panel).findByRole("alert")).toBeTruthy();
+    await waitFor(() => expect(probeLists(api)).toBe(2));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Run now" }).matches(":disabled")).toBe(false),
+    );
+    expect(within(panel).queryByText(messageForCode("probes_disabled"), { exact: false })).toBeNull();
+    expect(screen.getByRole("button", { name: "Disable atlas-health" }).matches(":disabled")).toBe(false);
+    const form = screen.getByRole("form", { name: "Add probe" });
+    expect(within(form).getByRole("button", { name: "Add probe" }).matches(":disabled")).toBe(false);
+  });
+
+  it("a 422 on add shows its field lines", async () => {
+    await renderPanel([
+      {
+        method: "POST",
+        path: PROBES_PATH,
+        response: {
+          status: 422,
+          body: {
+            error: "invalid_request",
+            fields: [{ loc: ["body", "expected_status"], msg: "Input should be less than or equal to 599" }],
+          },
+        },
+      },
+      ...routes(),
+    ]);
+    const form = fillForm({
+      slug: "atlas-api",
+      name: "Atlas API",
+      url: "https://api.atlas.invalid/ready",
+      status: "200",
+      enabled: true,
+    });
+    fireEvent.submit(form);
+    const alert = await within(form).findByRole("alert");
+    expect(alert.textContent).toContain(ERROR_MESSAGES.invalid_request);
+    expect(within(alert).getByText("body.expected_status: Input should be less than or equal to 599")).toBeTruthy();
+  });
+});

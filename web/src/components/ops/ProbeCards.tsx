@@ -48,30 +48,58 @@ export function ProbeCards() {
   // Held for the session: once the API says probes_disabled, add, toggle and run stay off.
   const [probesDisabled, setProbesDisabled] = useState(false);
   const [action, setAction] = useState<ActionState>({ status: "idle" });
-  // State alone can let a second click through before React re-renders the disabled buttons.
+  const [formSaving, setFormSaving] = useState(false);
+  // One lock for every probe write, the form's included: state alone can let a second click
+  // through before React re-renders the disabled controls.
   const inFlight = useRef(false);
+  // After a write, the cards hold the old probe fields until the reload lands. A toggle sends
+  // those fields back, so it could undo a save made a moment ago: every write waits for it.
+  const [awaitingReload, setAwaitingReload] = useState(false);
+  const [seenLoad, setSeenLoad] = useState({ value, error, waitingForToken });
+  if (
+    seenLoad.value !== value ||
+    seenLoad.error !== error ||
+    seenLoad.waitingForToken !== waitingForToken
+  ) {
+    // refresh() supersedes any older load, so a change after a write is the reload's answer.
+    setSeenLoad({ value, error, waitingForToken });
+    if (awaitingReload) {
+      setAwaitingReload(false);
+    }
+  }
 
-  const act = (label: string, send: () => Promise<unknown>) => {
-    if (inFlight.current) {
-      return;
+  const claim = (): boolean => {
+    if (inFlight.current || awaitingReload) {
+      return false;
     }
     inFlight.current = true;
+    return true;
+  };
+
+  const release = () => {
+    inFlight.current = false;
+    setAwaitingReload(true);
+    refresh();
+  };
+
+  const act = (label: string, send: () => Promise<unknown>) => {
+    if (!claim()) {
+      return;
+    }
     setAction({ status: "pending", label });
     send().then(
       () => {
-        inFlight.current = false;
         setAction({ status: "idle" });
-        refresh();
+        release();
       },
       (err: unknown) => {
-        inFlight.current = false;
         if (isProbesDisabled(err)) {
           setProbesDisabled(true);
           setAction({ status: "idle" });
         } else {
           setAction({ status: "error", ...describeError(err) });
         }
-        refresh();
+        release();
       },
     );
   };
@@ -90,6 +118,8 @@ export function ProbeCards() {
     );
 
   const pending = action.status === "pending";
+  // Any write in flight, from a card or the form, or a reload still to land after one.
+  const locked = pending || formSaving || awaitingReload;
   const failure = error === null ? null : describeError(error);
   const probes = value?.probes ?? null;
 
@@ -99,7 +129,7 @@ export function ProbeCards() {
         <h3 className="text-sm font-semibold text-ink">Health probes</h3>
         <button
           type="button"
-          disabled={probesDisabled || pending}
+          disabled={probesDisabled || locked}
           aria-busy={pending}
           onClick={() => act("Running probes...", () => runProbes())}
           className={smallButton}
@@ -161,7 +191,7 @@ export function ProbeCards() {
               <div className="flex gap-2">
                 <button
                   type="button"
-                  disabled={probesDisabled || pending}
+                  disabled={probesDisabled || locked}
                   aria-busy={pending}
                   aria-label={`${probe.enabled ? "Disable" : "Enable"} ${probe.slug}`}
                   onClick={() => toggle(probe)}
@@ -171,7 +201,7 @@ export function ProbeCards() {
                 </button>
                 <button
                   type="button"
-                  disabled={pending}
+                  disabled={locked}
                   aria-busy={pending}
                   aria-label={`Delete ${probe.slug}`}
                   onClick={() => act(`Deleting ${probe.slug}...`, () => deleteProbe(probe.slug))}
@@ -186,8 +216,19 @@ export function ProbeCards() {
       )}
       <ProbeForm
         disabled={probesDisabled}
+        locked={pending || awaitingReload}
+        claim={() => {
+          if (!claim()) {
+            return false;
+          }
+          setFormSaving(true);
+          return true;
+        }}
         onProbesDisabled={() => setProbesDisabled(true)}
-        onSettled={refresh}
+        onSettled={() => {
+          setFormSaving(false);
+          release();
+        }}
       />
     </section>
   );
