@@ -259,6 +259,7 @@ describe("Health probes (AC-14, AC-19)", () => {
 
     fireEvent.click(within(confirm).getByRole("button", { name: "Keep" }));
     expect(within(card).queryByRole("group", { name: "Delete probe atlas-docs?" })).toBeNull();
+    expect(document.activeElement).toBe(within(card).getByRole("button", { name: "Delete atlas-docs" }));
     expect(api.requestLog.filter((r) => r.method === "DELETE")).toEqual([]);
     expect(probeLists(api)).toBe(1);
   });
@@ -269,6 +270,8 @@ describe("Health probes (AC-14, AC-19)", () => {
       ...routes(),
     ]);
     confirmDelete("atlas-docs");
+    // The card locks and then goes away: focus rests on the section heading, not the page.
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Health probes" }));
     await waitFor(() => expect(probeLists(api)).toBe(2));
     const del = api.requestLog.filter((r) => r.method === "DELETE");
     expect(del.map((r) => r.path)).toEqual(["/v1/ops/probes/atlas-docs"]);

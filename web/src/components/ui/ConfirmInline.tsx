@@ -8,29 +8,34 @@ interface ConfirmInlineProps {
   onConfirm: () => void;
   // Keep sends nothing: the caller only disarms.
   onKeep: () => void;
+  // The button that armed this step; Keep focuses it again. Passed explicitly because after a
+  // mouse click some browsers (Safari, Firefox) leave focus on the page, not on the button.
+  returnFocusTo: () => HTMLElement | null;
   confirmDisabled?: boolean;
 }
 
 /**
  * The second step before an action that cannot be taken back. Focus moves to Keep, the safe
- * choice, when it appears; Keep hands focus back to whatever held it before.
+ * choice, when it appears; Keep hands focus back to the trigger. Where focus goes after Confirm
+ * is the caller's call, since the trigger is disabled or gone by then.
  */
-export function ConfirmInline({ prompt, onConfirm, onKeep, confirmDisabled = false }: ConfirmInlineProps) {
+export function ConfirmInline({
+  prompt,
+  onConfirm,
+  onKeep,
+  returnFocusTo,
+  confirmDisabled = false,
+}: ConfirmInlineProps) {
   const promptId = useId();
   const keepRef = useRef<HTMLButtonElement>(null);
-  const returnTo = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    // Capture once: StrictMode runs this twice, and the second run would find Keep focused.
-    if (returnTo.current === null) {
-      returnTo.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    }
     keepRef.current?.focus();
   }, []);
 
   const keep = () => {
-    const target = returnTo.current;
     onKeep();
+    const target = returnFocusTo();
     if (target !== null && target.isConnected) {
       target.focus();
     }

@@ -47,6 +47,15 @@ body {
   }
 }
 
+/* Outline buttons: the brightness lift barely shows on a transparent fill, so their border
+   lightens on hover too. Unlayered on purpose, so it beats the border-line utility; filled and
+   danger buttons use other border utilities and keep only the lift. */
+@media (hover: hover) {
+  button.border-line:not(:disabled):hover {
+    border-color: var(--color-ink-muted);
+  }
+}
+
 /* Loader: three dots that scale and fade. Only transform and opacity animate. */
 @keyframes loader-pulse {
   0%,

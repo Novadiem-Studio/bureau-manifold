@@ -350,6 +350,7 @@ describe("text interview drawer", () => {
     await click("Keep");
     expect(confirmGroup()).toBeNull();
     expect(slotBox("outcome").value).toBe(ANSWERS.outcome);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Start a new interview" }));
 
     await click("Start a new interview");
     await click("Confirm");

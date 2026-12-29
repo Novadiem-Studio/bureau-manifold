@@ -146,5 +146,17 @@ describe("static scan", () => {
     }
     expect(css).toMatch(/^html \{\s*(\/\*[^*]*\*\/\s*)?color-scheme: dark;/m);
     expect(css).toMatch(/button:not\(:disabled\) \{\s*cursor: pointer;/);
+    // Outline buttons show hover through the border, at 3:1 or more against the panels, and the
+    // rule sits outside the base layer so the border-line utility cannot win over it.
+    expect(css).toMatch(
+      /@media \(hover: hover\) \{\s*button\.border-line:not\(:disabled\):hover \{\s*border-color: var\(--color-ink-muted\);/,
+    );
+    const baseStart = css.indexOf("@layer base {");
+    const baseBlock = css.slice(baseStart, css.indexOf("\n}\n", baseStart));
+    expect(baseStart).toBeGreaterThan(-1);
+    expect(baseBlock).not.toContain("button.border-line");
+    for (const background of ["panel", "panel-raised"]) {
+      expect(contrast(token("ink-muted"), token(background))).toBeGreaterThanOrEqual(3);
+    }
   });
 });

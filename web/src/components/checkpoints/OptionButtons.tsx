@@ -57,6 +57,10 @@ export function OptionButtons({ checkpoint, onDecided, onRefresh }: OptionButton
   const [armed, setArmed] = useState<string | null>(null);
   // State alone can let a second click through before React re-renders the disabled buttons.
   const inFlight = useRef(false);
+  // Each option's button, so Keep can focus the one that armed the confirm step.
+  const buttons = useRef(new Map<string, HTMLButtonElement>());
+  // After Confirm the options lock and the confirm step goes away: focus lands on the group.
+  const groupRef = useRef<HTMLDivElement>(null);
 
   const decide = (optionKey: string) => {
     if (inFlight.current) {
@@ -97,10 +101,23 @@ export function OptionButtons({ checkpoint, onDecided, onRefresh }: OptionButton
 
   return (
     <div className="flex flex-col gap-2">
-      <div role="group" aria-label="Decision" className="flex flex-wrap gap-2">
+      <div
+        ref={groupRef}
+        role="group"
+        aria-label="Decision"
+        tabIndex={-1}
+        className="flex flex-wrap gap-2"
+      >
         {options.map((option) => (
           <button
             key={option.option_key}
+            ref={(el) => {
+              if (el === null) {
+                buttons.current.delete(option.option_key);
+              } else {
+                buttons.current.set(option.option_key, el);
+              }
+            }}
             type="button"
             disabled={locked}
             // Busy marks the one choice going out; the rest are only disabled.
@@ -118,8 +135,10 @@ export function OptionButtons({ checkpoint, onDecided, onRefresh }: OptionButton
           onConfirm={() => {
             setArmed(null);
             decide(armedOption.option_key);
+            groupRef.current?.focus();
           }}
           onKeep={() => setArmed(null)}
+          returnFocusTo={() => buttons.current.get(armedOption.option_key) ?? null}
         />
       )}
       {state.status === "done" && !state.applied && (

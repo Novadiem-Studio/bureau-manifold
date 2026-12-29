@@ -55,6 +55,10 @@ export function ProbeCards() {
   const [formSaving, setFormSaving] = useState(false);
   // The probe whose Delete waits on Confirm / Keep. Arming takes no lock; only Confirm writes.
   const [armedDelete, setArmedDelete] = useState<string | null>(null);
+  // Each probe's Delete button, so Keep can focus it again.
+  const deleteButtons = useRef(new Map<string, HTMLButtonElement>());
+  // After Confirm the card locks and then goes away: focus lands on the section heading.
+  const headingRef = useRef<HTMLHeadingElement>(null);
   // One lock for every probe write, the form's included: state alone can let a second click
   // through before React re-renders the disabled controls.
   const inFlight = useRef(false);
@@ -142,7 +146,9 @@ export function ProbeCards() {
   return (
     <section aria-label="Health probes" className="flex flex-col gap-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 className="text-sm font-semibold text-ink">Health probes</h3>
+        <h3 ref={headingRef} tabIndex={-1} className="text-sm font-semibold text-ink">
+          Health probes
+        </h3>
         <button
           type="button"
           disabled={probesDisabled || locked}
@@ -227,6 +233,13 @@ export function ProbeCards() {
                   {probe.enabled ? "Disable" : "Enable"}
                 </button>
                 <button
+                  ref={(el) => {
+                    if (el === null) {
+                      deleteButtons.current.delete(probe.slug);
+                    } else {
+                      deleteButtons.current.set(probe.slug, el);
+                    }
+                  }}
                   type="button"
                   disabled={locked}
                   aria-busy={busy(`delete:${probe.slug}`)}
@@ -246,8 +259,10 @@ export function ProbeCards() {
                     act(`delete:${probe.slug}`, `Deleting ${probe.slug}...`, () =>
                       deleteProbe(probe.slug),
                     );
+                    headingRef.current?.focus();
                   }}
                   onKeep={() => setArmedDelete(null)}
+                  returnFocusTo={() => deleteButtons.current.get(probe.slug) ?? null}
                 />
               )}
             </li>

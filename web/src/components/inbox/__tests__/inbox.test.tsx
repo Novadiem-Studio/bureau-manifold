@@ -264,9 +264,13 @@ describe("checkpoint inbox (AC-10, AC-25(iii))", () => {
     await click(within(confirmGroup()!).getByRole("button", { name: "Keep" }));
     expect(confirmGroup()).toBeNull();
     expect(decideBodies(api)).toEqual([]);
+    // Mouse path: the trigger was never focused, and Keep still hands focus back to it.
+    expect(document.activeElement).toBe(within(push).getByRole("button", { name: "Cancel the push" }));
 
     await click(within(push).getByRole("button", { name: "Cancel the push" }));
     await click(within(confirmGroup()!).getByRole("button", { name: "Confirm" }));
+    // The options lock and the confirm step goes: focus rests on the Decision group, not the page.
+    expect(document.activeElement).toBe(within(push).getByRole("group", { name: "Decision" }));
     await waitFor(() => expect(decideBodies(api)).toEqual([{ decision: "cancel" }]));
   });
 

@@ -743,6 +743,7 @@ export function InterviewDrawer({ open, onClose, resumeSlug, voiceAgentId }: Int
   }, []);
   // "Start a new interview" waiting on Confirm / Keep because unsaved answers would be lost.
   const [confirmNew, setConfirmNew] = useState(false);
+  const startNewRef = useRef<HTMLButtonElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const titleId = useId();
 
@@ -829,7 +830,7 @@ export function InterviewDrawer({ open, onClose, resumeSlug, voiceAgentId }: Int
             New Build Interview
           </h2>
           <div className="flex gap-2">
-            <button type="button" onClick={requestNew} className={secondaryButton}>
+            <button ref={startNewRef} type="button" onClick={requestNew} className={secondaryButton}>
               Start a new interview
             </button>
             <button type="button" onClick={close} className={secondaryButton}>
@@ -842,6 +843,7 @@ export function InterviewDrawer({ open, onClose, resumeSlug, voiceAgentId }: Int
             prompt="Discard the unsaved answers and start a new interview?"
             onConfirm={startNew}
             onKeep={() => setConfirmNew(false)}
+            returnFocusTo={() => startNewRef.current}
           />
         )}
         <DrawerBody
