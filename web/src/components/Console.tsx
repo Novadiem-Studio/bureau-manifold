@@ -7,6 +7,7 @@ import { DispatchForm } from "./dispatch/DispatchForm";
 import { CheckpointInbox } from "./inbox/CheckpointInbox";
 import { InterviewDrawer } from "./intake/InterviewDrawer";
 import { TelemetryBar } from "./telemetry/TelemetryBar";
+import { RunWorkspace } from "./workspace/RunWorkspace";
 
 interface ConsoleProps {
   // ElevenLabs agent id read at server start; null means voice intake is off.
@@ -88,7 +89,7 @@ export function Console({ voiceAgentId }: ConsoleProps) {
           </div>
         </Zone>
         <Zone id="zone-3" title="Zone 3: Run workspace">
-          Nothing here yet.
+          <RunWorkspace slug={selectedSlug} onGrillRevise={openInterview} />
         </Zone>
       </div>
       <Zone id="zone-4" title="Zone 4: Ops">

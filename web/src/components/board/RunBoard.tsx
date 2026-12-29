@@ -120,7 +120,9 @@ export function RunBoard({ selectedSlug, onSelect, onResumeInterview }: RunBoard
                   <li
                     key={run.slug}
                     aria-label={`Run ${run.slug}`}
-                    className="flex flex-col gap-2 rounded-md border border-line bg-panel-raised p-2"
+                    className={`flex flex-col gap-2 rounded-md border bg-panel-raised p-2 ${
+                      run.slug === selectedSlug ? "border-accent ring-1 ring-accent" : "border-line"
+                    }`}
                   >
                     <button
                       type="button"
