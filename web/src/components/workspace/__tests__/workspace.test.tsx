@@ -439,6 +439,83 @@ describe("artifacts and steering (AC-13)", () => {
     }
   });
 
+  it("waits for a token after a 401 on the diff, then reloads once when one is saved", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let clears = 0;
+    const unsubscribe = tokenStore.subscribe((token) => {
+      if (token === null) {
+        clears += 1;
+      }
+    });
+    try {
+      const api = installFakeApi([
+        runRoute(RAT),
+        {
+          method: "GET",
+          path: SPEC_DIFF_PATH,
+          handler: (request) =>
+            request.headers.authorization === undefined
+              ? { status: 401, body: { error: "unauthorized" } }
+              : diffRoute.response!,
+        },
+      ]);
+      render(<RunWorkspace slug={SLUG} onGrillRevise={vi.fn()} />);
+      const region = await workspace();
+      expect((await within(region).findByRole("status")).textContent).toBe(
+        "Waiting for a bearer token to load the diff.",
+      );
+      await act(async () => {
+        vi.advanceTimersByTime(130000);
+      });
+      expect(count(api, `GET ${SPEC_DIFF_PATH}`)).toBe(1);
+      expect(clears).toBe(1);
+
+      act(() => {
+        tokenStore.set("test-bearer-token");
+      });
+      expect(await within(region).findByLabelText("Diff v1 to v2")).toBeTruthy();
+      expect(count(api, `GET ${SPEC_DIFF_PATH}`)).toBe(2);
+      expect(within(region).queryByText(/Waiting for a bearer token/)).toBeNull();
+    } finally {
+      unsubscribe();
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops on a content read the API refuses with a 404 and retries only when asked", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let refuse = true;
+      const api = installFakeApi([
+        runRoute(RAT),
+        diffRoute,
+        {
+          method: "GET",
+          path: SPEC_V2_PATH,
+          handler: () => (refuse ? { status: 404, body: { error: "not_found" } } : { body: artifactV2 }),
+        },
+      ]);
+      render(<RunWorkspace slug={SLUG} onGrillRevise={vi.fn()} />);
+      const region = await workspace();
+      await click(within(region).getByRole("button", { name: "View v2" }));
+      const alert = await within(region).findByText(/Could not load the artifact\./);
+      expect(alert.textContent).toContain("That item no longer exists.");
+
+      await act(async () => {
+        vi.advanceTimersByTime(130000);
+      });
+      expect(count(api, `GET ${SPEC_V2_PATH}`)).toBe(1);
+
+      refuse = false;
+      await click(within(region).getByRole("button", { name: "Retry" }));
+      const content = await within(region).findByRole("region", { name: "spec.md v2" });
+      expect(await within(content).findByRole("heading", { name: "Scope" })).toBeTruthy();
+      expect(count(api, `GET ${SPEC_V2_PATH}`)).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps retrying a diff that failed with a 5xx", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {

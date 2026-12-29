@@ -1,12 +1,10 @@
 "use client";
 
-import { useState } from "react";
-import { ApiError } from "../../lib/api/client";
+import { useState, type ReactNode } from "react";
 import { getArtifact, getArtifactDiff } from "../../lib/api/endpoints";
 import type { Artifact, ArtifactKind } from "../../lib/api/types";
-import { WORKSPACE_POLL_MS } from "../../lib/config";
 import { describeError } from "../../lib/errors";
-import { usePoll } from "../../lib/usePoll";
+import { useArtifactLoad, type ArtifactLoadState } from "../../lib/useArtifactLoad";
 import { SpecMarkdown } from "../intake/SpecMarkdown";
 import { Skeleton } from "../ui/Skeleton";
 
@@ -75,24 +73,6 @@ const LINE_CLASS: Readonly<Record<DiffLineKind, string>> = {
 };
 
 const smallButton = "rounded-md border border-line px-3 py-1 text-sm text-ink";
-// A one-shot load: stop after the first answer. A refusal the API would repeat (see below) is an
-// answer too; other failures (5xx, network) retry on the poll's backoff. A 401 is not a refusal:
-// it clears the token, and the next saved token loads again.
-const REFUSED_STATUSES: ReadonlySet<number> = new Set([400, 403, 404, 409, 422]);
-
-type Settled<T> = { ok: true; value: T } | { ok: false; error: ApiError };
-
-async function settleRefusal<T>(load: Promise<T>): Promise<Settled<T>> {
-  try {
-    return { ok: true, value: await load };
-  } catch (err: unknown) {
-    if (err instanceof ApiError && REFUSED_STATUSES.has(err.status)) {
-      return { ok: false, error: err };
-    }
-    throw err;
-  }
-}
-const once = () => true;
 
 interface ArtifactTarget {
   slug: string;
@@ -113,21 +93,30 @@ function LoadError({ what, error, onRetry }: { what: string; error: unknown; onR
   );
 }
 
+/** The not-yet-loaded states shared by the diff and content views; null once there is a value. */
+function pendingView<T>(load: ArtifactLoadState<T>, what: string, skeleton: ReactNode): ReactNode {
+  if (load.waitingForToken) {
+    return (
+      <p role="status" className="text-warn">
+        Waiting for a bearer token to load the {what}.
+      </p>
+    );
+  }
+  if (load.value === null && load.error !== null) {
+    return <LoadError what={what} error={load.error} onRetry={load.refresh} />;
+  }
+  if (load.value === null) {
+    return skeleton;
+  }
+  return null;
+}
+
 function DiffView({ slug, kind, name, from, to }: ArtifactTarget & { from: number; to: number }) {
-  const { data: settled, error, refresh } = usePoll(
-    (signal) => settleRefusal(getArtifactDiff(slug, kind, name, from, to, signal)),
-    { intervalMs: WORKSPACE_POLL_MS, stopWhen: once },
-  );
-  if (settled !== null && !settled.ok) {
-    return <LoadError what="diff" error={settled.error} onRetry={refresh} />;
+  const load = useArtifactLoad((signal) => getArtifactDiff(slug, kind, name, from, to, signal));
+  const data = load.value;
+  if (data === null) {
+    return pendingView(load, "diff", <Skeleton label="Loading the diff" lines={4} />);
   }
-  if (settled === null && error !== null) {
-    return <LoadError what="diff" error={error} onRetry={refresh} />;
-  }
-  if (settled === null) {
-    return <Skeleton label="Loading the diff" lines={4} />;
-  }
-  const data = settled.value;
   const lines = data.unified_diff.split("\n");
   if (lines.length > 0 && lines[lines.length - 1] === "") {
     lines.pop();
@@ -154,20 +143,11 @@ function DiffView({ slug, kind, name, from, to }: ArtifactTarget & { from: numbe
 }
 
 function ContentView({ slug, kind, name, version }: ArtifactTarget & { version: number }) {
-  const { data: settled, error, refresh } = usePoll(
-    (signal) => settleRefusal(getArtifact(slug, kind, name, version, signal)),
-    { intervalMs: WORKSPACE_POLL_MS, stopWhen: once },
-  );
-  if (settled !== null && !settled.ok) {
-    return <LoadError what="artifact" error={settled.error} onRetry={refresh} />;
+  const load = useArtifactLoad((signal) => getArtifact(slug, kind, name, version, signal));
+  if (load.value === null) {
+    return pendingView(load, "artifact", <Skeleton label={`Loading ${name} v${version}`} lines={6} />);
   }
-  if (settled === null && error !== null) {
-    return <LoadError what="artifact" error={error} onRetry={refresh} />;
-  }
-  if (settled === null) {
-    return <Skeleton label={`Loading ${name} v${version}`} lines={6} />;
-  }
-  const text = settled.value.artifact.content_text ?? "";
+  const text = load.value.artifact.content_text ?? "";
   return (
     <div aria-label={`${name} v${version}`} role="region" className="rounded-md border border-line p-3">
       {kind === "spec" || kind === "plan" ? (
