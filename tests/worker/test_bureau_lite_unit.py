@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import locale
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -964,10 +967,19 @@ def _git(repo: Path, *args: str) -> str:
     return out.stdout.decode("ascii").strip()
 
 
-def test_real_window_with_removed_non_utf8_line_fails_with_fixed_text(tmp_path: Path) -> None:
+def test_real_window_with_removed_non_utf8_line_fails_with_fixed_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """With real git: commit A adds a Latin-1 file, flagged commit B deletes it. Each commit
     scans (bytes-safe) and the net diff is clean, but the window `A..B` carries the raw byte on
     a removed line, which `capture_diff` cannot decode."""
+    # Pin Python's default text encoding to UTF-8 (as `test_git_commit_ops.py` pins it), so a
+    # Latin-1 locale cannot decode the byte and pass the test for the wrong reason.
+    real = sys.flags
+    names = [n for n in dir(real) if not n.startswith("_") and not n.startswith("n_")]
+    flags = {n: getattr(real, n) for n in names if n not in ("count", "index")}
+    monkeypatch.setattr(sys, "flags", SimpleNamespace(**{**flags, "utf8_mode": 0}))
+    monkeypatch.setattr(locale, "getencoding", lambda: "utf-8")
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "--initial-branch=main")

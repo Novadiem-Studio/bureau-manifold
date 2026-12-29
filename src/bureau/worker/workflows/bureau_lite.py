@@ -295,14 +295,6 @@ class BureauLiteDriver:
         if diff_snap.head_sha != window_head:
             raise BureauError(WINDOW_HEAD_MOVED)
 
-        unit_art = self._store.save_artifact(
-            run_id=current.id,
-            kind="diff",
-            name=UNIT_PATCH_NAME,
-            content_text=diff_snap.diff_text,
-            git_base_sha=window_base,
-            git_head_sha=window_head,
-        )
         route = resolve_role_model(
             self._store.get_routing_snapshot(), runtime=current.runtime, role="cold_reviewer"
         )
@@ -328,6 +320,14 @@ class BureauLiteDriver:
                 phase=PHASE_UNIT_REVIEW,
             )
 
+        unit_art = self._store.save_artifact(
+            run_id=current.id,
+            kind="diff",
+            name=UNIT_PATCH_NAME,
+            content_text=diff_snap.diff_text,
+            git_base_sha=window_base,
+            git_head_sha=window_head,
+        )
         verdict = self._store.record_verdict(
             run_id=current.id,
             spawn_id=outcome.spawn.record.id,
