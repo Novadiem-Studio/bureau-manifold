@@ -688,7 +688,8 @@ function DrawerBody({ open, resumeSlug, voiceAgentId, onClose, onEnded }: Drawer
             setStep((prev) => (prev.kind === "voice" ? { ...prev, widget: "loading" } : prev));
             loadVoiceWidget(slug);
           }}
-          onFinishByText={(decisions) => toAnswers(slug, decisions)}
+          // The resume path's reload: the form if still interviewing, ratification if finished.
+          onFinishByText={() => setStep({ kind: "loading", slug })}
           renderRatification={(detail) => ratification(slug, { detail })}
           onEnded={onEnded}
         />

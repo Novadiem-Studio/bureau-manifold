@@ -27,8 +27,9 @@ interface VoiceInterviewProps {
   initialDecisions: RunDecision[];
   widget: WidgetState;
   onRetryWidget: () => void;
-  // Leaves voice for the text form on the same run, with the decisions captured so far.
-  onFinishByText: (decisions: RunDecision[]) => void;
+  // Leaves voice for the text form on the same run. The caller rereads the run first, since the
+  // agent may have saved more (or finished) since the last poll.
+  onFinishByText: () => void;
   // The shared written-spec ratification for this run, given the run as just read.
   renderRatification: (detail: RunDetail) => ReactNode;
   // Nothing is left to do here (the run was cancelled or failed): the next close resets the drawer.
@@ -156,7 +157,7 @@ export function VoiceInterview({
       <div>
         <button
           type="button"
-          onClick={() => onFinishByText(decisions)}
+          onClick={onFinishByText}
           className={secondaryButton}
         >
           Finish by text

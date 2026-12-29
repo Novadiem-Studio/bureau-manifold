@@ -334,12 +334,55 @@ describe("voice interview", () => {
     expect(loader).toHaveBeenCalledTimes(2);
     expect(widget()).not.toBeNull();
 
-    // Finish by text: the form on the same run, prefilled with what the agent captured.
+    // Finish by text: a fresh read of the run, then the form prefilled with what the agent captured.
+    const readsBefore = runReads(api);
     await click(within(dialog).getByRole("button", { name: "Finish by text" }));
+    expect(runReads(api)).toBe(readsBefore + 1);
     expect((within(dialog).getByLabelText("Outcome") as HTMLTextAreaElement).value).toBe(OUTCOME);
     expect(widget()).toBeNull();
     expect(calls(api).filter((c) => c === "POST /v1/interviews")).toHaveLength(1);
     expect(hasBuildRequest(api)).toBe(false);
+  });
+
+  it("goes to ratification, not the form, when Finish by text finds the agent already finished", async () => {
+    const api = installFakeApi([
+      telemetryRoute,
+      projectsRoute,
+      startRoute,
+      runRoute(interviewing, runRatification),
+      artifactRoute,
+    ]);
+    render(<Console voiceAgentId={AGENT_ID} />);
+    const dialog = await startVoice();
+    expect(runReads(api)).toBe(1);
+
+    // The agent finished between polls: the reread finds spec_ratification.
+    await click(within(dialog).getByRole("button", { name: "Finish by text" }));
+    await flush();
+    expect(within(dialog).getByRole("heading", { name: "Written spec v2" })).toBeTruthy();
+    expect(within(dialog).queryByLabelText("Outcome")).toBeNull();
+    expect(hasBuildRequest(api)).toBe(false);
+  });
+
+  it("stops polling on a cancelled status even while the phase still reads interview", async () => {
+    // Not what the API sends today (it sets both together); pins the status half of the stop rule.
+    const cancelledMidInterview = { ...interviewing, run: { ...interviewing.run, status: "cancelled" } };
+    const api = installFakeApi([
+      telemetryRoute,
+      projectsRoute,
+      startRoute,
+      runRoute(interviewing, cancelledMidInterview),
+    ]);
+    render(<Console voiceAgentId={AGENT_ID} />);
+    const dialog = await startVoice();
+
+    await flush(VOICE_POLL_MS);
+    expect(within(dialog).getByText(/so the voice interview has stopped/).textContent).toBe(
+      `Run ${SLUG} has status cancelled, so the voice interview has stopped.`,
+    );
+    expect(widget()).toBeNull();
+    await flush(VOICE_POLL_MS * 5);
+    expect(runReads(api)).toBe(2);
   });
 
   it("stops polling at the deadline and checks again on request", async () => {
