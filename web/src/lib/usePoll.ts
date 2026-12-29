@@ -160,9 +160,6 @@ export function usePoll<T>(
     };
 
     document.addEventListener("visibilitychange", onVisibility);
-    // A restart begins idle and unexpired, even if the tab is hidden and run() loads nothing.
-    setExpired(false);
-    setLoading(false);
     run();
 
     return () => {
@@ -172,6 +169,9 @@ export function usePoll<T>(
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
       refreshRef.current = () => undefined;
+      // So a restart begins idle and unexpired, even if the tab is hidden and run() loads nothing.
+      setExpired(false);
+      setLoading(false);
     };
   }, [enabled, intervalMs, deadlineMs]);
 
