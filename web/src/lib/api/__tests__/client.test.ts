@@ -51,8 +51,11 @@ describe("apiFetch", () => {
   it("throws on any path that is not a relative /v1/ path", async () => {
     const api = installFakeApi([]);
 
-    await expect(apiFetch("GET", "https://api.invalid/v1/runs")).rejects.toThrow();
-    await expect(apiFetch("GET", "/health")).rejects.toThrow();
+    // Refused by apiFetch itself, before any request: not an ApiError from a failed send.
+    await expect(apiFetch("GET", "https://api.invalid/v1/runs")).rejects.toThrow(
+      "relative /v1/ paths only",
+    );
+    await expect(apiFetch("GET", "/health")).rejects.toThrow("relative /v1/ paths only");
     expect(api.requestLog).toHaveLength(0);
   });
 
