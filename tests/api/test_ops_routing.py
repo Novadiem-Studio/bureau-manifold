@@ -1,24 +1,23 @@
-"""`GET /v1/ops/routing` on Postgres (AC-18): the seeded routing policy, sorted, behind auth.
+"""`GET /v1/ops/routing` (AC-18): the routing policy, sorted, behind auth.
 
-The repository reads have no `order by`, so the route sorts. The seed inserts tiers and roles
-out of order already; the rungs go in sorted, so one test rewrites the `claude` rungs in place
-first, which moves those rows to the end of the heap. Runs only with Postgres 17 (PR CI).
+The repository reads have no `order by`, so the serializer sorts. A unit test pins that order on
+a snapshot built out of order; the route tests run only with Postgres 17 (PR CI) and check the
+seeded values, auth and open mode.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
 from bureau.api.app import create_app
 from bureau.api.auth import AuthConfig
+from bureau.api.serializers import serialize_routing_policy
+from bureau.models import RolePolicyConfig, RoutingPolicySnapshot
 from bureau.repositories.postgres import PostgresStore
 from tests.api._auth_tokens import bearer_headers
-
-pytestmark = pytest.mark.postgres
 
 BASE_URL = "https://api.thebureau.invalid"
 AUTH = AuthConfig(
@@ -78,25 +77,67 @@ EXPECTED = {
 }
 
 
+def _assert_json_types(body: dict[str, Any]) -> None:
+    # `==` treats True and 1 alike; the contract types are JSON booleans and integers.
+    assert all(type(r["fresh_context_required"]) is bool for r in body["role_policies"])
+    assert all(type(r["bounce_no"]) is int for r in body["escalation_rungs"])
+
+
+def test_serializer_sorts_each_list_whatever_the_snapshot_order() -> None:
+    # Every dict is built in reverse of the wanted order, so no sort can pass by accident.
+    snapshot = RoutingPolicySnapshot(
+        tier_models={
+            ("openai", "strong"): "atlas-model-d",
+            ("openai", "cheap"): "atlas-model-c",
+            ("claude", "strong"): "atlas-model-b",
+            ("claude", "cheap"): "atlas-model-a",
+        },
+        roles={
+            "mage": RolePolicyConfig("mage", "standard", True, "standard"),
+            "conductor": RolePolicyConfig("conductor", "strong", False, "standard"),
+            "architect": RolePolicyConfig("architect", "strong", True, "strong"),
+        },
+        escalation_rungs={
+            ("openai", 2): "escalated",
+            ("openai", 1): "strong",
+            ("claude", 2): "frontier",
+            ("claude", 1): "standard",
+        },
+    )
+
+    body = serialize_routing_policy(snapshot)
+
+    assert body == {
+        "routing_tiers": [
+            {"runtime": "claude", "tier": "cheap", "model_slug": "atlas-model-a"},
+            {"runtime": "claude", "tier": "strong", "model_slug": "atlas-model-b"},
+            {"runtime": "openai", "tier": "cheap", "model_slug": "atlas-model-c"},
+            {"runtime": "openai", "tier": "strong", "model_slug": "atlas-model-d"},
+        ],
+        "role_policies": [
+            _role("architect", "strong", True, "strong"),
+            _role("conductor", "strong", False, "standard"),
+            _role("mage", "standard", True, "standard"),
+        ],
+        "escalation_rungs": [
+            {"runtime": "claude", "bounce_no": 1, "target_tier": "standard"},
+            {"runtime": "claude", "bounce_no": 2, "target_tier": "frontier"},
+            {"runtime": "openai", "bounce_no": 1, "target_tier": "strong"},
+            {"runtime": "openai", "bounce_no": 2, "target_tier": "escalated"},
+        ],
+    }
+    assert list(body) == ["routing_tiers", "role_policies", "escalation_rungs"]
+    _assert_json_types(body)
+
+
 def _client(store: PostgresStore, *, auth: AuthConfig | None, bearer: bool) -> TestClient:
     app = create_app(store, auth=auth)
     headers = bearer_headers(auth) if auth is not None and bearer else None
     return TestClient(app, base_url=BASE_URL, headers=headers)
 
 
-def _unsort_rungs(owner_dsn: str) -> None:
-    """A no-op update writes new row versions, so a plain scan returns `claude` rows last."""
-    with psycopg.connect(owner_dsn) as conn:
-        conn.execute(
-            "update bureau.escalation_rungs set target_tier = target_tier where runtime = 'claude'"
-        )
-
-
-def test_routing_with_a_bearer_returns_the_seeded_policy_sorted(
-    store: PostgresStore, migrated_db_urls: dict[str, str]
-) -> None:
-    _unsort_rungs(migrated_db_urls["owner"])
-
+@pytest.mark.postgres
+def test_routing_with_a_bearer_returns_the_seeded_policy(store: PostgresStore) -> None:
     resp = _client(store, auth=AUTH, bearer=True).get("/v1/ops/routing")
 
     assert resp.status_code == 200
@@ -104,11 +145,10 @@ def test_routing_with_a_bearer_returns_the_seeded_policy_sorted(
     assert list(body) == ["routing_tiers", "role_policies", "escalation_rungs"]
     assert [len(body[k]) for k in body] == [10, 12, 4]
     assert body == EXPECTED
-    # `==` treats True and 1 alike; the contract types are JSON booleans and integers.
-    assert all(type(r["fresh_context_required"]) is bool for r in body["role_policies"])
-    assert all(type(r["bounce_no"]) is int for r in body["escalation_rungs"])
+    _assert_json_types(body)
 
 
+@pytest.mark.postgres
 def test_routing_without_a_bearer_is_401_when_auth_is_configured(store: PostgresStore) -> None:
     resp = _client(store, auth=AUTH, bearer=False).get("/v1/ops/routing")
 
@@ -116,6 +156,7 @@ def test_routing_without_a_bearer_is_401_when_auth_is_configured(store: Postgres
     assert resp.content == b'{"error":"unauthorized"}'
 
 
+@pytest.mark.postgres
 def test_routing_answers_in_open_mode(store: PostgresStore) -> None:
     resp = _client(store, auth=None, bearer=False).get("/v1/ops/routing")
 
