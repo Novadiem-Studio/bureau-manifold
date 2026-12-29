@@ -49,9 +49,10 @@ body {
 
 /* Outline buttons: the brightness lift barely shows on a transparent fill, so their border
    lightens on hover too. Unlayered on purpose, so it beats the border-line utility; filled and
-   danger buttons use other border utilities and keep only the lift. */
+   danger buttons use other border utilities and keep only the lift. A pressed toggle keeps its
+   accent border. */
 @media (hover: hover) {
-  button.border-line:not(:disabled):hover {
+  button.border-line:not(:disabled):not([aria-pressed="true"]):hover {
     border-color: var(--color-ink-muted);
   }
 }
