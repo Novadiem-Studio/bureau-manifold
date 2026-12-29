@@ -23,10 +23,10 @@ export function sortedOptions(options: readonly CheckpointOption[]): CheckpointO
   return [...options].sort((a, b) => a.ordinal - b.ordinal);
 }
 
-// Option keys whose decide cannot be taken back, so the UI asks once more before sending.
-// `cancel` ends the run: the worker's "Cancel run", the design checkpoint's "Cancel the run" and a
-// fork's "Cancel the run" all use it. No other key the API emits (approve, hold, retry, revise,
-// accept, keep, shift) ends or discards a run.
+// Option keys that end the run and discard its work (the worker removes the run's worktree and
+// marks it cancelled), so the UI asks once more before sending. `cancel` is the worker's "Cancel
+// run", the design checkpoint's "Cancel the run" and a fork's "Cancel the run". No other key the API
+// emits (approve, hold, retry, revise, accept, keep, shift) ends or discards a run.
 const DESTRUCTIVE_KEYS: ReadonlySet<string> = new Set(["cancel"]);
 
 /** True when deciding this option ends the run, so it gets a danger style and a confirm step. */

@@ -21,7 +21,10 @@ export function ConfirmInline({ prompt, onConfirm, onKeep, confirmDisabled = fal
   const returnTo = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    returnTo.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // Capture once: StrictMode runs this twice, and the second run would find Keep focused.
+    if (returnTo.current === null) {
+      returnTo.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     keepRef.current?.focus();
   }, []);
 
