@@ -690,6 +690,7 @@ function DrawerBody({ open, resumeSlug, voiceAgentId, onClose, onEnded }: Drawer
           }}
           onFinishByText={(decisions) => toAnswers(slug, decisions)}
           renderRatification={(detail) => ratification(slug, { detail })}
+          onEnded={onEnded}
         />
       );
     }

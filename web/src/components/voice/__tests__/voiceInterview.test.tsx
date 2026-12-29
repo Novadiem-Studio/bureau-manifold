@@ -360,8 +360,13 @@ describe("voice interview", () => {
     expect(hasBuildRequest(api)).toBe(false);
   });
 
-  it("stops polling and drops the widget when the run is cancelled", async () => {
-    const cancelled = { ...interviewing, run: { ...interviewing.run, status: "cancelled" } };
+  it("stops polling and drops the widget when the run is cancelled, then resets on reopen", async () => {
+    // The API cancels an intake run with status and phase both "cancelled"; the open grill a
+    // finished interview had is left in the fixture, so Ratify must still not be offered.
+    const cancelled = {
+      ...runRatification,
+      run: { ...runRatification.run, status: "cancelled", phase: "cancelled" },
+    };
     const api = installFakeApi([
       telemetryRoute,
       projectsRoute,
@@ -373,10 +378,38 @@ describe("voice interview", () => {
     expect(widget()).not.toBeNull();
 
     await flush(VOICE_POLL_MS);
-    expect(within(dialog).getByText(/was cancelled, so the voice interview has stopped/)).toBeTruthy();
+    expect(within(dialog).getByText(/so the voice interview has stopped/).textContent).toBe(
+      `Run ${SLUG} has status cancelled, so the voice interview has stopped.`,
+    );
     expect(widget()).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: "Ratify Spec & Start Build" })).toBeNull();
     await flush(VOICE_POLL_MS * 5);
     expect(runReads(api)).toBe(2);
+
+    // Nothing is left to do, so close and reopen starts a new interview.
+    await click(within(dialog).getAllByRole("button", { name: "Close" })[0]!);
+    const reopened = await openDrawer();
+    expect(within(reopened).getByRole("button", { name: "Start text interview" })).toBeTruthy();
+    expect(within(reopened).queryByText(/voice interview has stopped/)).toBeNull();
+    expect(hasBuildRequest(api)).toBe(false);
+  });
+
+  it("stops at a failed run whose phase moved on, without offering ratification", async () => {
+    const failed = {
+      ...runRatification,
+      run: { ...runRatification.run, status: "failed", phase: "failed" },
+    };
+    const api = installFakeApi([telemetryRoute, projectsRoute, startRoute, runRoute(interviewing, failed)]);
+    render(<Console voiceAgentId={AGENT_ID} />);
+    const dialog = await startVoice();
+
+    await flush(VOICE_POLL_MS);
+    expect(within(dialog).getByText(/so the voice interview has stopped/).textContent).toBe(
+      `Run ${SLUG} has status failed, so the voice interview has stopped.`,
+    );
+    expect(within(dialog).queryByRole("heading", { name: /^Written spec v/ })).toBeNull();
+    expect(calls(api)).not.toContain(`GET ${ARTIFACT_PATH}`);
+    expect(hasBuildRequest(api)).toBe(false);
   });
 
   it("stops polling and removes the widget while the drawer is closed", async () => {
@@ -392,6 +425,15 @@ describe("voice interview", () => {
     await flush(VOICE_POLL_MS * 5);
     expect(runReads(api)).toBe(1);
     // Closing loads nothing new either.
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    // Reopened: the same run's widget is back and polling resumes, with no second script load.
+    await openDrawer();
+    expect(widget()).not.toBeNull();
+    expect(widget()!.getAttribute("dynamic-variables")).toContain(SLUG);
+    expect(runReads(api)).toBe(2);
+    await flush(VOICE_POLL_MS);
+    expect(runReads(api)).toBe(3);
     expect(loader).toHaveBeenCalledTimes(1);
   });
 });

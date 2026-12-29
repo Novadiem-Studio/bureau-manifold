@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, type ReactNode } from "react";
+import { useCallback, useEffect, type ReactNode } from "react";
 import { getRun } from "../../lib/api/endpoints";
 import type { Run, RunDecision, RunDetail } from "../../lib/api/types";
 import { VOICE_POLL_DEADLINE_MS, VOICE_POLL_MS } from "../../lib/config";
@@ -31,6 +31,8 @@ interface VoiceInterviewProps {
   onFinishByText: (decisions: RunDecision[]) => void;
   // The shared written-spec ratification for this run, given the run as just read.
   renderRatification: (detail: RunDetail) => ReactNode;
+  // Nothing is left to do here (the run was cancelled or failed): the next close resets the drawer.
+  onEnded: () => void;
 }
 
 const secondaryButton =
@@ -50,6 +52,7 @@ export function VoiceInterview({
   onRetryWidget,
   onFinishByText,
   renderRatification,
+  onEnded,
 }: VoiceInterviewProps) {
   const slug = run.slug;
   const load = useCallback((signal: AbortSignal) => getRun(slug, signal), [slug]);
@@ -62,20 +65,28 @@ export function VoiceInterview({
     enabled: open,
   });
   const detail = poll.data;
+  // Checked before the phase: a cancelled or failed run carries a phase of the same name.
+  const stopped = detail !== null && STOPPED_STATUSES.includes(detail.run.status);
 
+  useEffect(() => {
+    if (stopped) {
+      onEnded();
+    }
+  }, [stopped, onEnded]);
+
+  if (detail !== null && stopped) {
+    return (
+      <p role="status" className="text-ink-muted">
+        Run <span className="font-mono text-ink">{slug}</span> has status{" "}
+        <span className="font-mono">{detail.run.status}</span>, so the voice interview has stopped.
+      </p>
+    );
+  }
   // At spec_ratification (or past it, decided elsewhere) the shared view takes over: it shows the
   // written spec, or its own empty state when no grill is open. The widget is not rendered from
   // here on, which ends the voice session.
   if (detail !== null && detail.run.phase !== INTERVIEW_PHASE) {
     return renderRatification(detail);
-  }
-  if (detail !== null && STOPPED_STATUSES.includes(detail.run.status)) {
-    return (
-      <p role="status" className="text-ink-muted">
-        Run <span className="font-mono text-ink">{slug}</span> was {detail.run.status}, so the
-        voice interview has stopped.
-      </p>
-    );
   }
 
   const decisions = detail?.decisions ?? initialDecisions;
