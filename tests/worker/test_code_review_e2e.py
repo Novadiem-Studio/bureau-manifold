@@ -26,11 +26,11 @@ from fastapi.testclient import TestClient
 from bureau.api.app import create_app
 from bureau.exceptions import InvalidRequestError
 from bureau.models import CheckpointOption, Run, TokenUsage, WorkflowId
-from bureau.providers.base import ProviderResult, SpawnSpec
+from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
 from bureau.repositories.postgres import PostgresStore
 from bureau.worker.git_ops import GitWorktreeManager
 from bureau.worker.runner import StepWorker
-from bureau.worker.workflows.code_review import REVIEW_LINE
+from bureau.worker.workflows.code_review import MISSING_TARGET, REVIEW_LINE, CodeReviewDriver
 
 pytestmark = pytest.mark.postgres
 
@@ -435,6 +435,74 @@ def test_run_without_a_target_fails(store: PostgresStore, tmp_path: Path) -> Non
 
     assert w.worker.step_once() is True
     _assert_failed_without_review(w, run.id)
+    # The driver's own refusal, by exact text: `capture_target_diff` would refuse too, with
+    # different words, so only the text proves the driver checks before any git work.
+    driver = CodeReviewDriver(
+        store,
+        GuaranteedSpawnRunner(store, w.reviewer),
+        w.git,
+        tmp_path / "stage",
+        lambda _run_id: (None, []),
+    )
+    assert run.phase == "queued"  # the row as created, before the worker failed it
+    with pytest.raises(InvalidRequestError) as exc_info:
+        driver.drive(run, project, _NoopHeartbeat())
+    assert str(exc_info.value) == MISSING_TARGET
+    assert w.reviewer.tasks == []
+
+
+def test_restarted_job_closes_an_already_reviewed_run_without_a_second_review(
+    store: PostgresStore, tmp_path: Path
+) -> None:
+    """A job that lost its lease after the verdict landed is claimed again: it closes the run."""
+    w = _world(store, tmp_path)
+    project = store.get_project_by_slug(PROJECT)
+    assert project is not None
+    run = store.create_run(
+        slug="20261229-review-restarted",
+        project_id=project.id,
+        title=TITLE,
+        workflow="code-review",
+        branch=TARGET_BRANCH,
+    )
+    run = store.update_run_state(run.id, status="running", phase="code_review")
+    patch = store.save_artifact(
+        run_id=run.id,
+        kind="diff",
+        name="review.patch",
+        content_text="diff --git a/ledger.py b/ledger.py\n",
+        git_base_sha=w.origin.branch_point,
+        git_head_sha=w.origin.target_tip,
+    )
+    spawn = store.start_spawn(
+        run_id=run.id,
+        role="cold_reviewer",
+        host="claude",
+        configured_model="model-alpha-7",
+        actual_model="model-alpha-7",
+        attempt_no=1,
+        phase="code_review",
+    )
+    store.finish_spawn(spawn.id, status="complete")
+    store.record_verdict(
+        run_id=run.id,
+        spawn_id=spawn.id,
+        review_mode="code_review",
+        decision="APPROVED",
+        artifact_version_id=patch.id,
+        git_head_sha=w.origin.target_tip,
+        diff_sha="0" * 64,
+    )
+
+    assert w.worker.step_once() is True
+
+    after = store.get_run_by_id(run.id)
+    assert after is not None
+    assert (after.status, after.phase) == ("complete", "complete")
+    assert len(store.list_verdicts(run.id)) == 1
+    assert len(store.list_spawns(run.id)) == 1
+    assert w.reviewer.tasks == []
+    _assert_read_only(w)
 
 
 def test_merge_refused_for_code_review(store: PostgresStore, tmp_path: Path) -> None:
