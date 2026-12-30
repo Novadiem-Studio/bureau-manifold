@@ -1,13 +1,16 @@
-"""`BugFixDriver` repro stage against a stub store, git, sandbox and host (run-local AC-9).
+"""`BugFixDriver` against a stub store, git, sandbox and host (run-local AC-9, AC-10).
 
-No database and no real CLI. The Analizer goes through the real `GuaranteedSpawnRunner`, backed
-by a scripted provider that fails the test on any other role or an unexpected spawn. The repro
-command runs only through the stub sandbox; the stub git answers only the clean and HEAD checks,
-so any other git call fails the test.
+No database and no real CLI. The Analizer and the cold reviewer go through the real
+`GuaranteedSpawnRunner`, backed by a scripted provider that fails the test on any other role or
+an unexpected spawn. The repro command runs only through the stub sandbox; the stub git answers
+only the clean and HEAD checks, so any other git call fails the test. The stub host's coder pass
+raises `_CoderReached` unless coder passes are scripted, so the repro-stage tests stop exactly
+where the first coder spawn would happen.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -17,15 +20,19 @@ from typing import Any, cast
 
 import pytest
 
-from bureau.exceptions import BureauError, InvalidRequestError
+from bureau.exceptions import BureauError, GatePairingError, InvalidRequestError
 from bureau.models import (
     ArtifactKind,
     ArtifactVersion,
     Checkpoint,
     CheckpointKind,
     CheckpointOption,
+    FindingInput,
+    FindingRecord,
     GateRun,
     Project,
+    ProjectGate,
+    ReviewMode,
     RolePolicyConfig,
     RoutingPolicySnapshot,
     Run,
@@ -34,17 +41,28 @@ from bureau.models import (
     SpawnStatus,
     SurfaceCode,
     TokenUsage,
+    VerdictDecision,
+    VerdictRecord,
 )
 from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
 from bureau.repositories.protocols import Store
-from bureau.rules.bug_fix import REPRO_JSON_SCHEMA, ReproSpec, parse_repro_md
+from bureau.rules.bug_fix import (
+    REPRO_JSON_SCHEMA,
+    ReproSpec,
+    coder_repro_context,
+    compose_red_green_md,
+    parse_repro_md,
+    render_repro_md,
+)
 from bureau.worker.git_ops import GateCommandResult, GitWorktreeManager
 from bureau.worker.runner import LeaseLostError
 from bureau.worker.sandbox import ExecutionSandbox
 from bureau.worker.workflows.bug_fix import (
     ANALIZER_LEFT_TREE,
-    FIX_STAGE_PENDING,
+    GATES_LEFT_TREE,
+    NO_RED_REPRO,
     REPRO_LEFT_TREE,
+    REVIEW_RULES,
     UNKNOWN_PHASE,
     BugFixDriver,
 )
@@ -59,6 +77,17 @@ CMD = "uv run pytest tests/test_atlas_reports.py::test_summary_totals -x"
 EXPECTED = "AssertionError: assert 41 == 42"
 RED_LOG = "E   AssertionError: assert 41 == 42\n1 failed in 0.12s\n"
 MISSING_FILE_LOG = "ERROR: file or directory not found: tests/test_atlas_new.py\n\nno tests ran\n"
+STILL_RED_LOG = "E   AssertionError: assert 41 == 42\n1 failed in 0.10s\n"
+GREEN_LOG = "1 passed in 0.11s\n"
+TASK_MD = "# Fix report totals\n\nReport totals are off by one.\n"
+FINDING = {
+    "code": "no-regression-test",
+    "severity": "blocker",
+    "root_domain": "code",
+    "anchor_path": "src/atlas/reports.py",
+    "anchor_quote": "return total",
+    "summary": "The fix adds no regression test.",
+}
 PROJECT = Project(
     id=1,
     slug="atlas-service",
@@ -165,6 +194,7 @@ class _StubStore:
         self.artifacts: list[ArtifactVersion] = []
         self.gate_runs: list[GateRun] = []
         self.checkpoints: list[Checkpoint] = []
+        self.verdicts: list[VerdictRecord] = []
         self.phases: list[str] = []
 
     def update_run_state(self, run_id: int, **kw: Any) -> Run:
@@ -188,7 +218,13 @@ class _StubStore:
                     default_tier="strong",
                     fresh_context_required=False,
                     floor_tier="standard",
-                )
+                ),
+                "cold_reviewer": RolePolicyConfig(
+                    role_key="cold_reviewer",
+                    default_tier="strong",
+                    fresh_context_required=True,
+                    floor_tier="strong",
+                ),
             },
             escalation_rungs={},
         )
@@ -259,6 +295,64 @@ class _StubStore:
         )
         self.artifacts.append(art)
         return art
+
+    def get_artifact(
+        self, run_id: int, *, kind: ArtifactKind, name: str, version_no: int | None = None
+    ) -> ArtifactVersion | None:
+        assert version_no is None
+        matching = [a for a in self.artifacts if a.kind == kind and a.name == name]
+        return matching[-1] if matching else None
+
+    def record_verdict(
+        self,
+        *,
+        run_id: int,
+        spawn_id: int,
+        review_mode: ReviewMode,
+        decision: VerdictDecision,
+        findings: Sequence[FindingInput] = (),
+        checkpoint_id: int | None = None,
+        artifact_version_id: int | None = None,
+        git_head_sha: str | None = None,
+        diff_sha: str | None = None,
+    ) -> VerdictRecord:
+        verdict_id = 900 + len(self.verdicts)
+        verdict = VerdictRecord(
+            id=verdict_id,
+            run_id=run_id,
+            checkpoint_id=checkpoint_id,
+            spawn_id=spawn_id,
+            review_mode=review_mode,
+            artifact_version_id=artifact_version_id,
+            git_head_sha=git_head_sha,
+            diff_sha=diff_sha,
+            decision=decision,
+            findings=tuple(
+                FindingRecord(
+                    id=verdict_id * 10 + n,
+                    verdict_id=verdict_id,
+                    code=f.code,
+                    severity=f.severity,
+                    root_domain=f.root_domain,
+                    anchor_path=f.anchor_path,
+                    anchor_quote=f.anchor_quote,
+                    summary=f.summary,
+                    status="raised",
+                    closed_by_spawn_id=None,
+                    overrule_reason=None,
+                    created_at=NOW,
+                )
+                for n, f in enumerate(findings)
+            ),
+            created_at=NOW,
+        )
+        self.verdicts.append(verdict)
+        return verdict
+
+    def list_verdicts(
+        self, run_id: int, *, git_head_sha: str | None = None
+    ) -> list[VerdictRecord]:
+        return [v for v in self.verdicts if git_head_sha is None or v.git_head_sha == git_head_sha]
 
     def record_gate_run(
         self,
@@ -339,14 +433,126 @@ class _StubStore:
         self.finish_spawn(rec.id, status="complete")
 
 
-class _StubHost:
-    """`BuildHost` over the stub store. Setup and the fork steps mirror `StepWorker`'s; every
-    coder, gate, review and merge step fails the test (zero `mage` spawns before a red repro)."""
+class _CoderReached(Exception):
+    """The stub coder pass was called with no coder pass scripted: the repro stage is over."""
 
-    def __init__(self, store: _StubStore) -> None:
+
+class _StubHost:
+    """`BuildHost` over the stub store, mirroring `StepWorker`'s steps.
+
+    Coder passes and gate results are scripted. With no coder pass scripted, `run_coder_pass`
+    records its call and raises `_CoderReached` before any `mage` spawn. A scripted `"fix"` pass
+    adds a `mage` spawn, moves the stub HEAD to a new commit and saves `diff.patch` there;
+    `"dirty"` adds the spawn and reports uncommitted files. Any step not defined here fails."""
+
+    def __init__(self, store: _StubStore, git: _StubGit) -> None:
         self.store = store
+        self.git = git
         self.setup_calls = 0
         self.park_phases: list[str] = []
+        self.coder_script: list[str] = []
+        self.coder_calls: list[tuple[int, str, str]] = []
+        self.gate_script: list[bool] = []
+        self.gate_calls: list[str] = []
+        self.on_gates: Callable[[], None] | None = None
+        self.escalations: list[str] = []
+        self.merge_checkpoint_heads: list[str | None] = []
+        self.merge_decisions: list[Callable[[Run, Project], None] | None] = []
+
+    def count_prior_coder_spawns(self, run_id: int) -> int:
+        return sum(1 for s in self.store.spawns if s.role == "mage")
+
+    def latest_failure_feedback(self, run: Run) -> str:
+        return "STORED-FAILURE-FEEDBACK"
+
+    def run_coder_pass(
+        self,
+        run: Run,
+        project: Project,
+        *,
+        bounce_no: int,
+        feedback_notes: str,
+        extra_context: str = "",
+    ) -> tuple[Run, str]:
+        self.coder_calls.append((bounce_no, feedback_notes, extra_context))
+        if not self.coder_script:
+            raise _CoderReached()
+        self.store.seed_spawn("mage", "coding")
+        if self.coder_script.pop(0) == "dirty":
+            return run, "uncommitted or untracked files remain in worktree"
+        head = f"{len(self.coder_calls):x}" * 40
+        self.git.head = head
+        self.store.save_artifact(
+            run_id=run.id,
+            kind="diff",
+            name="diff.patch",
+            content_text=f"diff --git a/src/atlas/reports.py b/src/atlas/reports.py\n# {head}\n",
+            git_base_sha=BASE,
+            git_head_sha=head,
+        )
+        return (
+            self.store.update_run_state(
+                run.id, status="running", phase="local_gates", head_sha=head
+            ),
+            "",
+        )
+
+    def run_local_gates(self, run: Run, project: Project) -> tuple[bool, str]:
+        assert self.gate_script, "no gate run was expected here"
+        self.gate_calls.append(self.git.head)
+        ok = self.gate_script.pop(0)
+        self.store.record_gate_run(
+            run_id=run.id,
+            mode="local",
+            head_sha=self.git.head,
+            gate_name="git-diff-check",
+            exit_code=0 if ok else 2,
+            duration_ms=5,
+            log_text="" if ok else "src/atlas/reports.py:3: trailing whitespace.",
+        )
+        if self.on_gates is not None:
+            self.on_gates()
+        return ok, "" if ok else "[git-diff-check] exit 2: trailing whitespace"
+
+    def cold_task_markdown(self, run: Run) -> str:
+        return TASK_MD
+
+    def park_for_human_escalation(self, run: Run, *, question: str) -> None:
+        self.escalations.append(question)
+        self.open_checkpoint(
+            run,
+            kind="genuine_fork",
+            question=question,
+            options=(
+                CheckpointOption(ordinal=1, option_key="retry", label="Retry coder pass"),
+                CheckpointOption(ordinal=2, option_key="cancel", label="Cancel run"),
+            ),
+            signals=(1,),
+            status="awaiting_human",
+            phase="awaiting_adjudication",
+        )
+
+    def open_merge_checkpoint(self, run: Run, project: Project) -> None:
+        self.merge_checkpoint_heads.append(run.head_sha)
+        diff = self.store.get_artifact(run.id, kind="diff", name="diff.patch")
+        self.open_checkpoint(
+            run,
+            kind="external_action",
+            question="Approve merge?",
+            artifact_version_id=diff.id if diff is not None else None,
+            status="awaiting_human",
+            phase="awaiting_merge_approval",
+        )
+
+    def handle_merge_decision(
+        self,
+        run: Run,
+        project: Project,
+        *,
+        heartbeat: Heartbeat,
+        terminal_check: Callable[[Run, Project], None] | None = None,
+    ) -> None:
+        self.merge_decisions.append(terminal_check)
 
     def setup_delivery(self, run: Run, project: Project) -> Run:
         self.setup_calls += 1
@@ -402,18 +608,23 @@ class _StubHost:
         return "Report totals are off by one."
 
     def __getattr__(self, name: str) -> Any:
-        raise AssertionError(f"the repro stage must not reach host.{name}")
+        raise AssertionError(f"the bug-fix driver must not reach host.{name}")
 
 
 class _Analizer:
-    """Scripted Analizer: each spawn pops one reply; any other role or extra spawn fails."""
+    """Scripted Analizer and cold reviewer: each Analizer spawn pops one reply, each review one
+    decision (its packet files are kept by name); any other role or extra spawn fails."""
 
     def __init__(self, replies: Sequence[str] = ()) -> None:
         self.replies = list(replies)
         self.specs: list[SpawnSpec] = []
         self.on_invoke: Callable[[], None] | None = None
+        self.reviews: list[str] = []
+        self.packets: list[dict[str, str]] = []
 
     def invoke(self, spec: SpawnSpec) -> ProviderResult:
+        if spec.role == "cold_reviewer":
+            return self._review(spec)
         assert spec.role == "analizer", f"unexpected spawn {spec.role}"
         assert self.replies, "no Analizer spawn was expected here"
         self.specs.append(spec)
@@ -421,6 +632,28 @@ class _Analizer:
             self.on_invoke()
         return ProviderResult(
             status="complete", output_text=self.replies.pop(0), usage=TokenUsage(turns=1)
+        )
+
+    def _review(self, spec: SpawnSpec) -> ProviderResult:
+        assert spec.isolated is True and spec.read_only is True
+        assert self.reviews, "no cold review was expected here"
+        decision = self.reviews.pop(0)
+        self.packets.append(
+            {p.name: p.read_text(encoding="utf-8") for p in spec.cwd.iterdir()}
+        )
+        files = {
+            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in spec.cwd.iterdir()
+            if p.name != "artifacts.sha256"
+        }
+        payload = {
+            "decision": decision,
+            "diff_sha": files["diff.patch"],
+            "artifacts_read": files,
+            "findings": [FINDING] if decision == "BLOCKED" else [],
+        }
+        return ProviderResult(
+            status="complete", output_text=json.dumps(payload), usage=TokenUsage(turns=1)
         )
 
 
@@ -433,7 +666,7 @@ class _H:
     def __init__(self, tmp_path: Path, run: Run) -> None:
         self.git = _StubGit()
         self.store = _StubStore(run)
-        self.host = _StubHost(self.store)
+        self.host = _StubHost(self.store, self.git)
         self.sandbox = _StubSandbox(self.git)
         self.analizer = _Analizer()
         stage_root = tmp_path / "stage"
@@ -458,21 +691,61 @@ class _H:
                 self.analizer.replies.append(_reply())
                 self.sandbox.results.append(r)
 
-    def drive(self, heartbeat: Heartbeat | None = None) -> None:
-        self.driver.drive(self.store.run, PROJECT, heartbeat or _Heartbeat())
+    def drive(self, heartbeat: Heartbeat | None = None, project: Project = PROJECT) -> None:
+        self.driver.drive(self.store.run, project, heartbeat or _Heartbeat())
 
-    def drive_to_pending(self) -> None:
-        with pytest.raises(InvalidRequestError, match=FIX_STAGE_PENDING):
+    def drive_to_coder(self) -> None:
+        """Drive until the first coder pass would spawn; the run then reads `coding`."""
+        with pytest.raises(_CoderReached):
             self.drive()
+        assert self.store.run.phase == "coding"
 
     def roles(self) -> list[str]:
         return [s.role for s in self.store.spawns]
 
+    def seed_red(self) -> None:
+        """A finished repro stage: `repro.md` saved and a red `repro` run at the starting HEAD."""
+        self.store.save_artifact(
+            run_id=self.store.run.id,
+            kind="repro",
+            name="repro.md",
+            content_text=render_repro_md(
+                ReproSpec(command=CMD, expected_failure=EXPECTED, notes="")
+            ),
+        )
+        self.store.record_gate_run(
+            run_id=self.store.run.id,
+            mode="local",
+            head_sha=BASE,
+            gate_name="repro",
+            exit_code=1,
+            duration_ms=25,
+            log_text=RED_LOG,
+        )
+
+    def fix_script(
+        self,
+        coder: Sequence[str],
+        gates: Sequence[bool] = (),
+        repro: Sequence[tuple[int, str]] = (),
+        reviews: Sequence[str] = (),
+    ) -> None:
+        self.host.coder_script.extend(coder)
+        self.host.gate_script.extend(gates)
+        self.sandbox.results.extend(repro)
+        self.analizer.reviews.extend(reviews)
+
 
 def _done(h: _H) -> None:
-    """Every scripted reply and repro result was used, and no coder ever ran."""
+    """Every scripted reply and repro result was used, and no coder ever spawned."""
     assert h.analizer.replies == [] and h.sandbox.results == []
     assert "mage" not in h.roles()
+
+
+def _fix_done(h: _H) -> None:
+    """Every scripted coder pass, gate result, repro result and review was used."""
+    assert h.host.coder_script == [] and h.host.gate_script == []
+    assert h.sandbox.results == [] and h.analizer.reviews == []
 
 
 # --- construction and phase guards ------------------------------------------------------------
@@ -489,19 +762,33 @@ def test_constructor_makes_no_store_or_git_call(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "phase", ["local_gates", "cold_review", "awaiting_adjudication", "triage", "complete"]
+    "phase", ["risk_scan", "phase_gates", "code_review", "triage", "complete"]
 )
 def test_unknown_phase_refuses_without_spawn(tmp_path: Path, phase: str) -> None:
     h = _H(tmp_path, _started(phase))
     with pytest.raises(InvalidRequestError, match=UNKNOWN_PHASE):
         h.drive()
     assert h.store.spawns == [] and h.store.phases == [] and h.host.setup_calls == 0
+    assert h.host.coder_calls == []
 
 
-def test_coding_refuses_until_the_fix_stage_lands(tmp_path: Path) -> None:
+def test_coding_without_a_red_repro_goes_back_to_repro(tmp_path: Path) -> None:
     h = _H(tmp_path, _started("coding"))
-    h.drive_to_pending()
-    assert h.store.spawns == [] and h.store.phases == [] and h.sandbox.calls == []
+    h.script((1, RED_LOG))
+    h.drive_to_coder()
+    # The Analizer ran first; the coder pass was reached only after the red run.
+    assert h.store.phases == ["repro", "coding"]
+    assert h.roles() == ["analizer"]
+    assert len(h.host.coder_calls) == 1
+    _done(h)
+
+
+@pytest.mark.parametrize("phase", ["local_gates", "cold_review"])
+def test_later_fix_phase_without_a_red_repro_fails(tmp_path: Path, phase: str) -> None:
+    h = _H(tmp_path, _started(phase))
+    with pytest.raises(BureauError, match=NO_RED_REPRO):
+        h.drive()
+    assert h.store.spawns == [] and h.store.phases == [] and h.host.coder_calls == []
 
 
 # --- red path ---------------------------------------------------------------------------------
@@ -510,7 +797,7 @@ def test_coding_refuses_until_the_fix_stage_lands(tmp_path: Path) -> None:
 def test_queued_reaches_a_red_repro_then_coding(tmp_path: Path) -> None:
     h = _H(tmp_path, _run("queued"))
     h.script((1, RED_LOG))
-    h.drive_to_pending()
+    h.drive_to_coder()
 
     assert h.host.setup_calls == 1
     assert h.store.phases == ["coding", "repro", "coding"]
@@ -543,15 +830,51 @@ def test_queued_reaches_a_red_repro_then_coding(tmp_path: Path) -> None:
         RED_LOG,
     )
     assert h.store.run.phase == "coding" and h.store.checkpoints == []
+    # The same step goes on to the coder pass, which carries the saved repro.
+    [(bounce_no, feedback, extra)] = h.host.coder_calls
+    assert (bounce_no, feedback) == (0, "")
+    assert extra == coder_repro_context(art.content_text)
     _done(h)
 
 
 def test_resume_in_repro_skips_delivery(tmp_path: Path) -> None:
     h = _H(tmp_path, _started("repro"))
     h.script((1, RED_LOG))
-    h.drive_to_pending()
+    h.drive_to_coder()
     assert h.host.setup_calls == 0
     assert h.store.phases == ["coding"]
+    _done(h)
+
+
+def test_resume_in_repro_with_a_recorded_red_goes_to_coding(tmp_path: Path) -> None:
+    """The restart after the red run was recorded but before `coding` was written: no new
+    Analizer, no new repro run; the tree is checked again first."""
+    h = _H(tmp_path, _started("repro"))
+    h.seed_red()
+    h.drive_to_coder()
+    assert h.store.spawns == [] and h.sandbox.calls == []
+    assert h.store.phases == ["coding"]
+    assert h.git.checks == 1
+    [(_bounce, _feedback, extra)] = h.host.coder_calls
+    assert extra == coder_repro_context(h.store.artifacts[0].content_text)
+
+
+def test_resume_in_repro_with_a_recorded_red_rechecks_the_tree(tmp_path: Path) -> None:
+    h = _H(tmp_path, _started("repro"))
+    h.seed_red()
+    h.git.clean = False
+    with pytest.raises(BureauError, match=REPRO_LEFT_TREE):
+        h.drive()
+    assert h.store.phases == [] and h.host.coder_calls == [] and h.store.spawns == []
+
+
+def test_resume_in_repro_without_repro_md_asks_the_analizer(tmp_path: Path) -> None:
+    h = _H(tmp_path, _started("repro"))
+    h.seed_red()
+    h.store.artifacts.clear()
+    h.script((1, RED_LOG))
+    h.drive_to_coder()
+    assert h.roles() == ["analizer"]
     _done(h)
 
 
@@ -566,7 +889,7 @@ def test_not_red_exit_bounces_the_analizer(tmp_path: Path, exit_code: int, reaso
     log = "HEAD-OF-LOG " + "x" * 600 + " TAIL-OF-LOG"
     h = _H(tmp_path, _started("repro"))
     h.script((exit_code, log), (1, RED_LOG))
-    h.drive_to_pending()
+    h.drive_to_coder()
 
     first, second = h.analizer.specs
     assert (second.attempt_no, second.is_rework) == (2, True)
@@ -582,7 +905,7 @@ def test_missing_test_file_bounces_not_red(tmp_path: Path) -> None:
     h = _H(tmp_path, _started("repro"))
     h.analizer.replies = [_reply("uv run pytest tests/test_atlas_new.py"), _reply()]
     h.sandbox.results = [(4, MISSING_FILE_LOG), (1, RED_LOG)]
-    h.drive_to_pending()
+    h.drive_to_coder()
 
     second = h.analizer.specs[1]
     assert "collection, usage or import error (exit 4)" in second.prompt
@@ -593,7 +916,7 @@ def test_missing_test_file_bounces_not_red(tmp_path: Path) -> None:
 def test_malformed_reply_gets_the_same_bounded_rework(tmp_path: Path) -> None:
     h = _H(tmp_path, _started("repro"))
     h.script("not json at all", (1, RED_LOG))
-    h.drive_to_pending()
+    h.drive_to_coder()
 
     second = h.analizer.specs[1]
     assert "analizer reply is not valid JSON" in second.prompt
@@ -653,7 +976,7 @@ def test_retry_then_red_reaches_coding(tmp_path: Path) -> None:
     h.drive()
     h.store.resolve_latest("retry")
     h.script((1, RED_LOG))
-    h.drive_to_pending()
+    h.drive_to_coder()
     assert h.store.phases[-2:] == ["repro", "coding"]
     _done(h)
 
@@ -747,6 +1070,7 @@ class _DyingHeartbeat:
         (4, 1, 1, 0, 0, 0, ["coding", "repro"]),  # before the artifact
         (5, 1, 1, 1, 1, 0, ["coding", "repro"]),  # during the repro run: no gate run
         (6, 1, 1, 1, 1, 1, ["coding", "repro"]),  # before the `coding` write
+        (7, 1, 1, 1, 1, 1, ["coding", "repro", "coding"]),  # `coding` written, no coder pass
     ],
 )
 def test_lost_lease_stops_before_the_next_write(
@@ -769,6 +1093,8 @@ def test_lost_lease_stops_before_the_next_write(
     assert len(h.sandbox.calls) == repro_runs
     assert len(h.store.gate_runs) == gate_runs
     assert h.store.phases == phases
+    # The coder pass is never reached while the lease is gone.
+    assert h.host.coder_calls == []
 
 
 def test_lost_lease_before_the_fork_opens_no_checkpoint(tmp_path: Path) -> None:
@@ -802,3 +1128,459 @@ def test_lost_lease_at_the_repro_fork_writes_nothing(
         h.drive(_DyingHeartbeat(alive_calls))
     assert len(h.host.park_phases) == handler_calls
     assert h.store.phases == phases_before and len(h.store.spawns) == 3
+
+
+# --- fix stage (AC-10) --------------------------------------------------------------------------
+
+H1 = "1" * 40
+H2 = "2" * 40
+H3 = "3" * 40
+
+
+def _at_coding(tmp_path: Path) -> _H:
+    """A run whose repro stage is done: red `repro` run at the starting HEAD, phase `coding`."""
+    h = _H(tmp_path, _started("coding"))
+    h.seed_red()
+    return h
+
+
+def _repro_runs(h: _H) -> list[tuple[str, int]]:
+    return [(g.head_sha, g.exit_code) for g in h.store.gate_runs if g.gate_name == "repro"]
+
+
+def _red_green(green_sha: str, green_log: str = GREEN_LOG) -> str:
+    return compose_red_green_md(
+        command=CMD,
+        expected_failure=EXPECTED,
+        red_sha=BASE,
+        red_exit=1,
+        red_log=RED_LOG,
+        green_sha=green_sha,
+        green_exit=0,
+        green_log=green_log,
+    )
+
+
+def test_fix_stage_reaches_the_merge_checkpoint(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    h.fix_script(["fix"], gates=[True], repro=[(0, GREEN_LOG)], reviews=["APPROVED"])
+    h.drive()
+
+    assert h.store.phases == ["local_gates", "cold_review", "awaiting_merge_approval"]
+    [(bounce_no, feedback, extra)] = h.host.coder_calls
+    assert (bounce_no, feedback) == (0, "")
+    assert extra == coder_repro_context(h.store.artifacts[0].content_text)
+    # Project gates, then the repro, both at the coder's commit; the repro only via the sandbox.
+    assert h.host.gate_calls == [H1]
+    assert h.sandbox.calls == [(Path(WORKTREE), CMD, H1)]
+    assert [g.gate_name for g in h.store.gate_runs if g.head_sha == H1] == [
+        "git-diff-check",
+        "repro",
+    ]
+    assert _repro_runs(h) == [(BASE, 1), (H1, 0)]
+    assert h.git.checks == 2  # gate leftovers, then repro leftovers
+
+    [packet] = h.analizer.packets
+    assert set(packet) == {"artifacts.sha256", "diff.patch", "task.md", "repro.md", "red_green.md"}
+    diff = h.store.get_artifact(9, kind="diff", name="diff.patch")
+    assert diff is not None and diff.git_head_sha == H1
+    assert packet["diff.patch"] == diff.content_text
+    assert packet["repro.md"] == h.store.artifacts[0].content_text
+    assert packet["task.md"] == f"{TASK_MD}\n{REVIEW_RULES}"
+    assert packet["red_green.md"] == _red_green(H1)
+
+    [review] = [s for s in h.store.spawns if s.role == "cold_reviewer"]
+    assert review.phase == "cold_review"
+    [verdict] = h.store.verdicts
+    assert (verdict.review_mode, verdict.decision, verdict.git_head_sha) == (
+        "build_diff",
+        "APPROVED",
+        H1,
+    )
+    assert verdict.artifact_version_id == diff.id
+    assert h.host.merge_checkpoint_heads == [H1]
+    [merge_cp] = h.store.checkpoints
+    assert merge_cp.kind == "external_action" and merge_cp.artifact_version_id == diff.id
+    _fix_done(h)
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "log"),
+    [(1, STILL_RED_LOG), (124, "timed out after 900s"), (4, MISSING_FILE_LOG)],
+)
+def test_repro_not_green_at_head_bounces_and_evidence_keeps_the_start(
+    tmp_path: Path, exit_code: int, log: str
+) -> None:
+    """Green is exit 0 exactly. After a bounce, `red_green.md` still pairs the red run at the
+    starting HEAD with the green run at the new HEAD, never the failed run in between."""
+    h = _at_coding(tmp_path)
+    h.fix_script(
+        ["fix", "fix"],
+        gates=[True, True],
+        repro=[(exit_code, log), (0, GREEN_LOG)],
+        reviews=["APPROVED"],
+    )
+    h.drive()
+
+    first, second = h.host.coder_calls
+    assert (first[0], second[0]) == (0, 1)
+    assert f"The repro command still fails at HEAD (exit {exit_code})." in second[1]
+    assert log[-500:] in second[1]
+    assert "Fix failing local gate(s)" not in second[1]
+    assert first[2] == second[2]  # the repro context rides every pass
+    assert h.store.phases == [
+        "local_gates",
+        "coding",
+        "local_gates",
+        "cold_review",
+        "awaiting_merge_approval",
+    ]
+    assert _repro_runs(h) == [(BASE, 1), (H1, exit_code), (H2, 0)]
+    [packet] = h.analizer.packets
+    assert packet["red_green.md"] == _red_green(H2)
+    assert H1 not in packet["red_green.md"]
+    assert h.host.merge_checkpoint_heads == [H2]
+    _fix_done(h)
+
+
+def test_red_gate_bounces_with_the_gate_log(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    h.fix_script(
+        ["fix", "fix"],
+        gates=[False, True],
+        repro=[(0, GREEN_LOG), (0, GREEN_LOG)],
+        reviews=["APPROVED"],
+    )
+    h.drive()
+    second = h.host.coder_calls[1]
+    assert second[1] == "Fix failing local gate(s):\n[git-diff-check] exit 2: trailing whitespace"
+    # The repro still ran (and was recorded) at the commit whose gates failed.
+    assert _repro_runs(h) == [(BASE, 1), (H1, 0), (H2, 0)]
+    assert h.host.merge_checkpoint_heads == [H2]
+    _fix_done(h)
+
+
+def test_dirty_coder_pass_bounces(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    h.fix_script(["dirty", "fix"], gates=[True], repro=[(0, GREEN_LOG)], reviews=["APPROVED"])
+    h.drive()
+    second = h.host.coder_calls[1]
+    assert second[1].startswith("Fix uncommitted working-tree state:\n")
+    assert h.host.gate_calls == [H2]
+    _fix_done(h)
+
+
+def test_blocked_review_bounces_with_findings(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    h.fix_script(
+        ["fix", "fix"],
+        gates=[True, True],
+        repro=[(0, GREEN_LOG), (0, GREEN_LOG)],
+        reviews=["BLOCKED", "APPROVED"],
+    )
+    h.drive()
+    second = h.host.coder_calls[1]
+    assert second[1].startswith("Address Cold Challenger blocker(s):\n")
+    assert "[no-regression-test] (blocker) src/atlas/reports.py" in second[1]
+    assert [(v.decision, v.git_head_sha) for v in h.store.verdicts] == [
+        ("BLOCKED", H1),
+        ("APPROVED", H2),
+    ]
+    assert h.host.merge_checkpoint_heads == [H2]
+    _fix_done(h)
+
+
+def test_still_red_exhausts_the_coder_budget_then_retry_resets_it(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    h.fix_script(["fix"] * 3, gates=[True] * 3, repro=[(1, STILL_RED_LOG)] * 3)
+    h.drive()
+
+    assert h.host.escalations == [
+        f"Local gates or the repro failed at HEAD {H3[:8]} after 3 coder attempt(s)."
+        " Retry or cancel?"
+    ]
+    assert (h.store.run.status, h.store.run.phase) == ("awaiting_human", "awaiting_adjudication")
+    assert h.analizer.packets == [] and h.host.merge_checkpoint_heads == []
+    _fix_done(h)
+
+    h.drive()  # still open: re-park, no spawn
+    assert h.host.park_phases == ["awaiting_adjudication"]
+    assert len(h.host.coder_calls) == 3
+
+    h.store.resolve_latest("retry")
+    h.fix_script(["fix"], gates=[True], repro=[(0, GREEN_LOG)], reviews=["APPROVED"])
+    h.drive()
+    fourth = h.host.coder_calls[3]
+    assert (fourth[0], fourth[1]) == (3, "ADJUDICATION-FEEDBACK")
+    assert h.store.run.phase == "awaiting_merge_approval"
+    assert h.host.merge_checkpoint_heads == ["4" * 40]
+    _fix_done(h)
+
+
+def test_adjudication_cancel_spawns_nothing(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    h.fix_script(["fix"] * 3, gates=[True] * 3, repro=[(1, STILL_RED_LOG)] * 3)
+    h.drive()
+    h.store.resolve_latest("cancel")
+    h.drive()
+    assert h.store.run.phase == "cancelled" and len(h.host.coder_calls) == 3
+
+
+@pytest.mark.parametrize("change", ["dirty", "moved"])
+def test_gate_leftovers_fail_the_run(tmp_path: Path, change: str) -> None:
+    h = _at_coding(tmp_path)
+    h.fix_script(["fix"], gates=[True])
+
+    def touch() -> None:
+        if change == "dirty":
+            h.git.clean = False
+        else:
+            h.git.head = MOVED
+
+    h.host.on_gates = touch
+    with pytest.raises(BureauError, match=GATES_LEFT_TREE):
+        h.drive()
+    # Blamed on the gates: the repro never ran at HEAD.
+    assert h.sandbox.calls == [] and _repro_runs(h) == [(BASE, 1)]
+    assert h.store.run.phase == "local_gates" and h.analizer.packets == []
+
+
+@pytest.mark.parametrize("change", ["dirty", "moved"])
+@pytest.mark.parametrize(("exit_code", "log"), [(0, GREEN_LOG), (1, STILL_RED_LOG)])
+def test_repro_leftovers_at_head_fail_the_run(
+    tmp_path: Path, change: str, exit_code: int, log: str
+) -> None:
+    h = _at_coding(tmp_path)
+    h.fix_script(["fix"], gates=[True], repro=[(exit_code, log)])
+
+    def touch() -> None:
+        if change == "dirty":
+            h.git.clean = False
+        else:
+            h.git.head = MOVED
+
+    h.sandbox.on_run = touch
+    with pytest.raises(BureauError, match=REPRO_LEFT_TREE):
+        h.drive()
+    # The run is recorded at the coder's commit; nothing is reviewed and no coder reruns.
+    assert _repro_runs(h) == [(BASE, 1), (H1, exit_code)]
+    assert h.store.run.phase == "local_gates" and h.analizer.packets == []
+    assert len(h.host.coder_calls) == 1
+
+
+def _past_coder(h: _H) -> None:
+    """The coder pass already committed `H1` and saved `diff.patch` there."""
+    h.git.head = H1
+    h.store.save_artifact(
+        run_id=h.store.run.id,
+        kind="diff",
+        name="diff.patch",
+        content_text="diff --git a/src/atlas/reports.py b/src/atlas/reports.py\n",
+        git_base_sha=BASE,
+        git_head_sha=H1,
+    )
+    h.store.seed_spawn("mage", "coding")
+    h.store.run = replace(h.store.run, head_sha=H1)
+
+
+def test_resume_in_local_gates_runs_no_coder(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    _past_coder(h)
+    h.store.run = replace(h.store.run, phase="local_gates")
+    h.fix_script([], gates=[True], repro=[(0, GREEN_LOG)], reviews=["APPROVED"])
+    h.drive()
+    assert h.host.coder_calls == []
+    assert h.store.phases == ["cold_review", "awaiting_merge_approval"]
+    _fix_done(h)
+
+
+def test_resume_in_cold_review_reviews_only(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    _past_coder(h)
+    h.store.record_gate_run(
+        run_id=h.store.run.id,
+        mode="local",
+        head_sha=H1,
+        gate_name="repro",
+        exit_code=0,
+        duration_ms=25,
+        log_text=GREEN_LOG,
+    )
+    h.store.run = replace(h.store.run, phase="cold_review")
+    h.fix_script([], reviews=["APPROVED"])
+    h.drive()
+    assert h.host.coder_calls == [] and h.host.gate_calls == [] and h.sandbox.calls == []
+    [packet] = h.analizer.packets
+    assert packet["red_green.md"] == _red_green(H1)
+    assert h.store.phases == ["awaiting_merge_approval"]
+    _fix_done(h)
+
+
+def test_resume_in_coding_with_prior_passes_uses_stored_feedback(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    h.store.seed_spawn("mage", "coding")
+    with pytest.raises(_CoderReached):
+        h.drive()
+    [(bounce_no, feedback, _extra)] = h.host.coder_calls
+    assert (bounce_no, feedback) == (1, "STORED-FAILURE-FEEDBACK")
+
+
+def test_merge_phase_hands_the_terminal_check_to_the_host(tmp_path: Path) -> None:
+    h = _H(tmp_path, _started("awaiting_merge_approval"))
+    h.drive()
+    assert h.host.merge_decisions == [h.driver.terminal_check]
+    assert h.store.spawns == [] and h.store.phases == []
+
+
+# --- terminal check (AC-10) ---------------------------------------------------------------------
+
+
+def _paired(
+    h: _H, gates: dict[str, int], *, verdict: VerdictDecision | None = "APPROVED"
+) -> Run:
+    """Gate runs (name -> exit) and, unless `verdict` is None, a `build_diff` verdict at H1."""
+    for name, exit_code in gates.items():
+        h.store.record_gate_run(
+            run_id=h.store.run.id,
+            mode="local",
+            head_sha=H1,
+            gate_name=name,
+            exit_code=exit_code,
+            duration_ms=5,
+            log_text="",
+        )
+    if verdict is not None:
+        h.store.record_verdict(
+            run_id=h.store.run.id,
+            spawn_id=1,
+            review_mode="build_diff",
+            decision=verdict,
+            git_head_sha=H1,
+        )
+    return replace(h.store.run, head_sha=H1, phase="awaiting_merge_approval")
+
+
+def test_terminal_check_without_repro_at_head_refuses(tmp_path: Path) -> None:
+    h = _H(tmp_path, _started("awaiting_merge_approval"))
+    run = _paired(h, {"git-diff-check": 0})
+    with pytest.raises(GatePairingError, match=r"missing gate runs at HEAD 11111111: \['repro'\]"):
+        h.driver.terminal_check(run, PROJECT)
+
+
+def test_terminal_check_with_a_red_repro_at_head_refuses(tmp_path: Path) -> None:
+    h = _H(tmp_path, _started("awaiting_merge_approval"))
+    run = _paired(h, {"git-diff-check": 0, "repro": 1})
+    with pytest.raises(GatePairingError, match=r"failing gates at HEAD 11111111: \['repro'\]"):
+        h.driver.terminal_check(run, PROJECT)
+
+
+def test_terminal_check_names_git_diff_check_when_there_are_no_gates(tmp_path: Path) -> None:
+    """With no project gates the list is `git-diff-check` + `repro`, never the any-green rule."""
+    h = _H(tmp_path, _started("awaiting_merge_approval"))
+    run = _paired(h, {"repro": 0})
+    with pytest.raises(GatePairingError, match=r"\['git-diff-check'\]"):
+        h.driver.terminal_check(run, PROJECT)
+
+
+def test_terminal_check_requires_the_project_gates(tmp_path: Path) -> None:
+    project = replace(PROJECT, gates=(ProjectGate(name="tests", command="uv run pytest"),))
+    h = _H(tmp_path, _started("awaiting_merge_approval"))
+    run = _paired(h, {"git-diff-check": 0, "repro": 0})
+    with pytest.raises(GatePairingError, match=r"\['tests'\]"):
+        h.driver.terminal_check(run, project)
+    _paired(h, {"tests": 0}, verdict=None)
+    h.driver.terminal_check(run, project)
+
+
+def test_terminal_check_requires_a_passing_verdict_at_head(tmp_path: Path) -> None:
+    h = _H(tmp_path, _started("awaiting_merge_approval"))
+    run = _paired(h, {"git-diff-check": 0, "repro": 0}, verdict=None)
+    with pytest.raises(GatePairingError, match="missing cold review verdict"):
+        h.driver.terminal_check(run, PROJECT)
+    _paired(h, {}, verdict="APPROVED")
+    h.driver.terminal_check(run, PROJECT)
+
+
+# --- fix-stage lease ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("alive_calls", "coder", "gates", "repro_runs", "head_runs", "phases", "reviews", "verdicts"),
+    [
+        (0, 0, 0, 0, 0, [], 0, 0),  # before the loop
+        (1, 0, 0, 0, 0, [], 0, 0),  # before the coder pass
+        (2, 1, 0, 0, 0, ["local_gates"], 0, 0),  # during the coder pass
+        (3, 1, 0, 0, 0, ["local_gates"], 0, 0),  # before the gates
+        (4, 1, 1, 0, 0, ["local_gates"], 0, 0),  # during the gates: no repro run
+        (5, 1, 1, 1, 0, ["local_gates"], 0, 0),  # during the repro run: not recorded
+        (6, 1, 1, 1, 1, ["local_gates"], 0, 0),  # before the `cold_review` write
+        (7, 1, 1, 1, 1, ["local_gates", "cold_review"], 0, 0),  # before the review
+        (8, 1, 1, 1, 1, ["local_gates", "cold_review"], 1, 0),  # during it: no verdict
+        (9, 1, 1, 1, 1, ["local_gates", "cold_review"], 1, 1),  # before the merge checkpoint
+    ],
+)
+def test_lost_lease_in_the_fix_stage_stops_before_the_next_write(
+    tmp_path: Path,
+    alive_calls: int,
+    coder: int,
+    gates: int,
+    repro_runs: int,
+    head_runs: int,
+    phases: list[str],
+    reviews: int,
+    verdicts: int,
+) -> None:
+    h = _at_coding(tmp_path)
+    h.fix_script(["fix"], gates=[True], repro=[(0, GREEN_LOG)], reviews=["APPROVED"])
+    with pytest.raises(LeaseLostError):
+        h.drive(_DyingHeartbeat(alive_calls))
+    assert len(h.host.coder_calls) == coder
+    assert len(h.host.gate_calls) == gates
+    assert len(h.sandbox.calls) == repro_runs
+    assert len([r for r in _repro_runs(h) if r[0] == H1]) == head_runs
+    assert h.store.phases == phases
+    assert len(h.analizer.packets) == reviews
+    assert len(h.store.verdicts) == verdicts
+    assert h.host.merge_checkpoint_heads == [] and h.store.checkpoints == []
+
+
+def test_lost_lease_before_the_bounce_write_and_the_coder_park(tmp_path: Path) -> None:
+    # One still-red round is six checks; the seventh guards the `coding` write.
+    h = _at_coding(tmp_path)
+    h.fix_script(["fix"], gates=[True], repro=[(1, STILL_RED_LOG)])
+    with pytest.raises(LeaseLostError):
+        h.drive(_DyingHeartbeat(6))
+    assert h.store.phases == ["local_gates"]
+
+    # Three rounds: two bounces of seven checks, six more, then the check before the park.
+    park_dir = tmp_path / "park"
+    park_dir.mkdir()
+    h = _at_coding(park_dir)
+    h.fix_script(["fix"] * 3, gates=[True] * 3, repro=[(1, STILL_RED_LOG)] * 3)
+    with pytest.raises(LeaseLostError):
+        h.drive(_DyingHeartbeat(20))
+    assert len(h.host.coder_calls) == 3
+    assert h.host.escalations == [] and h.store.checkpoints == []
+    assert h.store.run.phase == "local_gates"
+
+
+def test_lost_lease_before_the_merge_handler(tmp_path: Path) -> None:
+    h = _H(tmp_path, _started("awaiting_merge_approval"))
+    with pytest.raises(LeaseLostError):
+        h.drive(_DyingHeartbeat(0))
+    assert h.host.merge_decisions == []
+
+
+@pytest.mark.parametrize(("alive_calls", "handler_calls"), [(0, 0), (1, 1)])
+def test_lost_lease_at_the_coder_fork_writes_nothing(
+    tmp_path: Path, alive_calls: int, handler_calls: int
+) -> None:
+    h = _at_coding(tmp_path)
+    h.fix_script(["fix"] * 3, gates=[True] * 3, repro=[(1, STILL_RED_LOG)] * 3)
+    h.drive()
+    h.store.resolve_latest("retry")
+    phases_before = list(h.store.phases)
+    with pytest.raises(LeaseLostError):
+        h.drive(_DyingHeartbeat(alive_calls))
+    assert len(h.host.park_phases) == handler_calls
+    assert h.store.phases == phases_before and len(h.host.coder_calls) == 3

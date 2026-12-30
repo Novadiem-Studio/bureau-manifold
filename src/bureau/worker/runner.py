@@ -60,6 +60,7 @@ from bureau.worker.sandbox import (
     SandboxedRuntimeProvider,
 )
 from bureau.worker.stager import run_cold_diff_review
+from bureau.worker.workflows.bug_fix import BugFixDriver
 from bureau.worker.workflows.bureau_lite import BureauLiteDriver
 from bureau.worker.workflows.code_review import REVIEW_WORKFLOW, CodeReviewDriver
 from bureau.worker.workflows.planning import Heartbeat, PlanningDriver
@@ -182,6 +183,9 @@ class StepWorker:
         self._code_review = CodeReviewDriver(
             store, self._spawn_runner, git_manager, self._stage_root, self._task_inputs
         )
+        self._bug_fix = BugFixDriver(
+            store, self._spawn_runner, git_manager, self._sandbox, self._stage_root, self
+        )
 
     def step_once(self) -> bool:
         """Reap expired leases, then claim and process at most one pending `worker_jobs` row."""
@@ -241,11 +245,8 @@ class StepWorker:
                     self._bureau_lite.drive(run, project, heartbeat)
                 elif run.workflow == "code-review":
                     self._code_review.drive(run, project, heartbeat)
-                elif run.workflow != "build-review-cold":
-                    raise InvalidRequestError(
-                        f"workflow {run.workflow} is scheduled for Milestone 3;"
-                        " use build-review-cold"
-                    )
+                elif run.workflow == "bug-fix":
+                    self._bug_fix.drive(run, project, heartbeat)
                 else:
                     self._drive_build_review_cold(run, project, heartbeat=heartbeat)
                 heartbeat.assert_active()

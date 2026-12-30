@@ -40,6 +40,7 @@ PLANNING_TEST_MODULES: tuple[str, ...] = (
     "tests/worker/test_code_review_e2e.py",
     "tests/rules/test_bug_fix_rules.py",
     "tests/worker/test_bug_fix_unit.py",
+    "tests/worker/test_bug_fix_e2e.py",
 )
 
 

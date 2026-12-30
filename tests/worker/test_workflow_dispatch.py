@@ -1,9 +1,9 @@
 """`StepWorker.step_once` sends each workflow to its driver (run-local AC-19).
 
 DB-free: a stub store holds one leased job. The driver entry points are replaced by recorders,
-so each test proves only where a run goes. Two tests leave the `bureau-lite` and `code-review`
-drivers real and show each refuses a phase it does not own without spawning. Prompt 09 extends
-this file.
+so each test proves only where a run goes. The refusal tests leave the `bureau-lite`,
+`code-review` and `bug-fix` drivers real and show each refuses a phase it does not own without
+spawning.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from bureau.repositories.protocols import Store
 from bureau.worker.git_ops import GitWorktreeManager
 from bureau.worker.github_delivery import DeliveryTransport
 from bureau.worker.runner import StepWorker
+from bureau.worker.workflows.bug_fix import UNKNOWN_PHASE as BUG_FIX_UNKNOWN_PHASE
 from bureau.worker.workflows.bureau_lite import UNKNOWN_PHASE
 from bureau.worker.workflows.code_review import UNKNOWN_PHASE as CODE_REVIEW_UNKNOWN_PHASE
 
@@ -149,6 +150,7 @@ def _record_drivers(
     monkeypatch.setattr(worker._planning, "drive", recorder("planning"))
     monkeypatch.setattr(worker._bureau_lite, "drive", recorder("bureau-lite"))
     monkeypatch.setattr(worker._code_review, "drive", recorder("code-review"))
+    monkeypatch.setattr(worker._bug_fix, "drive", recorder("bug-fix"))
     monkeypatch.setattr(worker, "_drive_build_review_cold", recorder("build-review-cold"))
     return reached
 
@@ -161,6 +163,7 @@ def _record_drivers(
         ("build-review-cold", "build-review-cold"),
         ("bureau-lite", "bureau-lite"),
         ("code-review", "code-review"),
+        ("bug-fix", "bug-fix"),
     ],
 )
 def test_workflow_reaches_its_driver(
@@ -173,22 +176,6 @@ def test_workflow_reaches_its_driver(
     assert worker.step_once() is True
     assert reached == [(driver, 7)]
     assert store.completed == [1] and store.failed == []
-
-
-@pytest.mark.parametrize("workflow", ["bug-fix"])
-def test_milestone_3_workflows_are_still_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workflow: WorkflowId
-) -> None:
-    store = _Store(_run(workflow, "queued"))
-    worker = _worker(tmp_path, store)
-    reached = _record_drivers(worker, monkeypatch)
-
-    assert worker.step_once() is True
-    assert reached == []
-    assert store.failed == [
-        f"workflow {workflow} is scheduled for Milestone 3; use build-review-cold"
-    ]
-    assert (store.run.status, store.run.phase) == ("failed", "failed")
 
 
 def test_bureau_lite_driver_refuses_a_phase_it_does_not_own(tmp_path: Path) -> None:
@@ -209,3 +196,30 @@ def test_code_review_driver_refuses_a_phase_it_does_not_own(tmp_path: Path) -> N
     assert store.failed == [CODE_REVIEW_UNKNOWN_PHASE]
     assert store.spawn_starts == 0
     assert (store.run.status, store.run.phase) == ("failed", "failed")
+
+
+def test_bug_fix_driver_refuses_a_phase_it_does_not_own(tmp_path: Path) -> None:
+    store = _Store(_run("bug-fix", "risk_scan"))
+    worker = _worker(tmp_path, store)
+
+    assert worker.step_once() is True
+    assert store.failed == [BUG_FIX_UNKNOWN_PHASE]
+    assert store.spawn_starts == 0
+    assert (store.run.status, store.run.phase) == ("failed", "failed")
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    ["feature", "execute-plan", "build-review-cold", "bureau-lite", "code-review", "bug-fix"],
+)
+def test_no_workflow_is_refused_as_milestone_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workflow: WorkflowId
+) -> None:
+    store = _Store(_run(workflow, "queued"))
+    worker = _worker(tmp_path, store)
+    reached = _record_drivers(worker, monkeypatch)
+
+    assert worker.step_once() is True
+    assert len(reached) == 1
+    assert not any("Milestone 3" in message for message in store.failed)
+    assert store.failed == []
