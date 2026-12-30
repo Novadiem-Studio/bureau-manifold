@@ -1050,6 +1050,54 @@ def test_lost_lease_after_a_passing_boundary_opens_no_merge_checkpoint(
     assert h.store.checkpoints == []
 
 
+class _LosesLeaseWhen:
+    """A heartbeat that is fine until `lost()` turns true, then raises on every check."""
+
+    def __init__(self, lost: Callable[[], bool]) -> None:
+        self.lost = lost
+
+    def assert_active(self) -> None:
+        if self.lost():
+            raise runner.LeaseLostError("lease lost")
+
+
+@pytest.mark.parametrize("decision", ["APPROVED", "BLOCKED"])
+def test_lost_lease_during_the_unit_review_records_nothing(tmp_path: Path, decision: str) -> None:
+    """The verdict is coverage evidence: a worker whose lease lapsed while the reviewer ran
+    saves no `unit.patch`, records no verdict and writes no phase after the review."""
+    h = _H(tmp_path, "local_gates", reviews=[decision])
+    h.commits(["migrations/0002_atlas.sql"])
+    with pytest.raises(runner.LeaseLostError):
+        h.drive(_LosesLeaseWhen(lambda: "review" in h.host.events))
+    assert h.host.events == ["review"]
+    assert h.unit_patches() == [] and h.store.verdicts == []
+    assert h.store.phases == ["risk_scan", "unit_review"]
+    assert h.store.checkpoints == []
+
+
+def test_lost_lease_before_the_bounce_write_keeps_the_phase(tmp_path: Path) -> None:
+    """A red gate bounces; a lapsed lease stops the worker before it moves the run to `coding`."""
+    h = _H(tmp_path, "local_gates")
+    h.commits(["docs/a.md"])
+    h.host.gate_results = [(False, "GATE-SUMMARY")]
+    with pytest.raises(runner.LeaseLostError):
+        h.drive(_LosesLeaseWhen(lambda: "gates" in h.host.events))
+    assert h.host.events == ["gates"]
+    assert "coding" not in h.store.phases
+    assert h.store.phases[-1] == "phase_gates"
+
+
+def test_lost_lease_before_the_exhaustion_park_opens_no_fork(tmp_path: Path) -> None:
+    """The third BLOCKED verdict exhausts the budget; a lapsed lease stops the park."""
+    h = _H(tmp_path, "coding", reviews=["BLOCKED"] * 3)
+    h.host.coder_actions = [_commit(f"migrations/000{n}.sql") for n in (2, 3, 4)]
+    with pytest.raises(runner.LeaseLostError):
+        h.drive(_LosesLeaseWhen(lambda: len(h.store.verdicts) == 3))
+    assert len(h.store.verdicts) == 3
+    assert h.store.checkpoints == []
+    assert h.store.run.phase != "awaiting_adjudication"
+
+
 # --- the two forks ----------------------------------------------------------------------------
 
 

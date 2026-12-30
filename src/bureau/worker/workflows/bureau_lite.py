@@ -202,6 +202,7 @@ class BureauLiteDriver:
             except _Bounce as bounce:
                 used = self._host.count_prior_coder_spawns(current.id)
                 if used >= max_attempts:
+                    heartbeat.assert_active()
                     self._host.park_for_human_escalation(
                         current,
                         question=(
@@ -210,6 +211,7 @@ class BureauLiteDriver:
                         ),
                     )
                     return
+                heartbeat.assert_active()
                 current = self._store.update_run_state(current.id, phase=PHASE_CODING)
                 feedback_notes = bounce.feedback
                 continue
@@ -230,7 +232,7 @@ class BureauLiteDriver:
             current = self._store.update_run_state(current.id, phase=PHASE_RISK_SCAN)
             self._risk_scan(current, heartbeat)
             heartbeat.assert_active()
-            current = self._unit_review(current)
+            current = self._unit_review(current, heartbeat)
 
         if current.phase == PHASE_PHASE_GATES:
             heartbeat.assert_active()
@@ -280,7 +282,7 @@ class BureauLiteDriver:
                 risk_tags=risk.risk_tags,
             )
 
-    def _unit_review(self, run: Run) -> Run:
+    def _unit_review(self, run: Run, heartbeat: Heartbeat) -> Run:
         """Review the next window once, if any; return the run in `phase_gates`. A BLOCKED
         verdict raises `_Bounce` with its findings."""
         worktree, base_sha, head_sha = _bound(run)
@@ -329,6 +331,9 @@ class BureauLiteDriver:
                 phase=PHASE_UNIT_REVIEW,
             )
 
+        # The review can outlast the lease; in bureau-lite this verdict is coverage evidence, so a
+        # stale worker must not record it (or move the phase) after another took the run.
+        heartbeat.assert_active()
         unit_art = self._store.save_artifact(
             run_id=current.id,
             kind="diff",
