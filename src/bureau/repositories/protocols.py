@@ -222,6 +222,7 @@ class Store(Protocol):
         *,
         status: SpawnStatus,
         usage: TokenUsage | None = None,
+        actual_model: str | None = None,
     ) -> SpawnRecord: ...
 
     def terminate_open_spawns(self, run_id: int) -> int: ...

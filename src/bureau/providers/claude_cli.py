@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import time
@@ -159,6 +160,48 @@ def parse_claude_json_envelope(stdout_text: str) -> tuple[str, TokenUsage, bool]
     return result_text, usage, is_error
 
 
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+_MODEL_USAGE_TOKEN_KEYS = (
+    "inputTokens",
+    "outputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+)
+
+
+def reported_model_from_envelope(stdout_text: str) -> str | None:
+    """The model id the CLI reports in the envelope's `modelUsage`, or `None`.
+
+    The key with the largest token sum wins; ties go to the lexically smallest key. Anything
+    malformed (not JSON, no `modelUsage` object, an empty one, a key failing `MODEL_ID_RE`, a
+    value that is not an object or a token count that is not a non-negative integer) gives `None`.
+    Never raises: `invoke` calls it on finished spawns.
+    """
+    try:
+        payload: Any = json.loads(stdout_text)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    model_usage = payload.get("modelUsage")
+    if not isinstance(model_usage, dict) or not model_usage:
+        return None
+    totals: list[tuple[int, str]] = []
+    for key, value in model_usage.items():
+        if not isinstance(key, str) or MODEL_ID_RE.fullmatch(key) is None:
+            return None
+        if not isinstance(value, dict):
+            return None
+        total = 0
+        for token_key in _MODEL_USAGE_TOKEN_KEYS:
+            count = value.get(token_key, 0)
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                return None
+            total += count
+        totals.append((-total, key))
+    return min(totals)[1]
+
+
 def _kill_process_group(pgid: int) -> None:
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -227,15 +270,18 @@ class ClaudeCliProvider:
             raise
 
         result_text, usage, is_error = parse_claude_json_envelope(stdout_text)
+        reported_model = reported_model_from_envelope(stdout_text)
         if proc.returncode != 0 or is_error:
             return ProviderResult(
                 status="failed",
                 output_text=result_text,
                 usage=usage,
                 error_detail=(stderr_text.strip() or result_text or f"exit {proc.returncode}"),
+                reported_model=reported_model,
             )
         return ProviderResult(
             status="complete",
             output_text=result_text,
             usage=usage,
+            reported_model=reported_model,
         )

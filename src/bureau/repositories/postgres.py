@@ -987,12 +987,14 @@ class PostgresStore:
         *,
         status: SpawnStatus,
         usage: TokenUsage | None = None,
+        actual_model: str | None = None,
     ) -> SpawnRecord:
         with self._tx() as conn:
             row = conn.execute(
                 """
                 update bureau.spawns
                    set status = %s,
+                       actual_model = coalesce(%s::text, actual_model),
                        turns = %s,
                        input_tokens = %s,
                        cache_create_tokens = %s,
@@ -1008,6 +1010,7 @@ class PostgresStore:
                 """,
                 (
                     status,
+                    actual_model,
                     usage.turns if usage else None,
                     usage.input_tokens if usage else None,
                     usage.cache_create_tokens if usage else None,

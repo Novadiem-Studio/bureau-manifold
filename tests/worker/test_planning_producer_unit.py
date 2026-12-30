@@ -278,7 +278,12 @@ class _StubStore:
         return rec
 
     def finish_spawn(
-        self, spawn_id: int, *, status: SpawnStatus, usage: TokenUsage | None = None
+        self,
+        spawn_id: int,
+        *,
+        status: SpawnStatus,
+        usage: TokenUsage | None = None,
+        actual_model: str | None = None,
     ) -> SpawnRecord:
         idx = spawn_id - 1
         self.spawns[idx] = replace(self.spawns[idx], status=status, ended_at=self.clock.tick())

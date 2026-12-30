@@ -90,7 +90,12 @@ class _MemoryStore:
         return rec
 
     def finish_spawn(
-        self, spawn_id: int, *, status: SpawnStatus, usage: TokenUsage | None = None
+        self,
+        spawn_id: int,
+        *,
+        status: SpawnStatus,
+        usage: TokenUsage | None = None,
+        actual_model: str | None = None,
     ) -> SpawnRecord:
         rec = replace(self.spawns[spawn_id], status=status, ended_at=NOW)
         self.spawns[spawn_id] = rec

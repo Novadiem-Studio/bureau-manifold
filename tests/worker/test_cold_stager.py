@@ -87,6 +87,7 @@ class _InMemorySpawnStore:
         *,
         status: SpawnStatus,
         usage: TokenUsage | None = None,
+        actual_model: str | None = None,
     ) -> SpawnRecord:
         prev = self.spawns[spawn_id]
         updated = SpawnRecord(

@@ -81,6 +81,8 @@ class ProviderResult:
     output_text: str
     usage: TokenUsage
     error_detail: str | None = None
+    # The model id the provider says ran (D-12), stored over the routed alias when present.
+    reported_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +113,7 @@ class SpawnStore(Protocol):
         *,
         status: SpawnStatus,
         usage: TokenUsage | None = None,
+        actual_model: str | None = None,
     ) -> SpawnRecord: ...
 
 
@@ -152,6 +155,8 @@ class GuaranteedSpawnRunner:
         )
         final_status: SpawnStatus = "terminated"
         final_usage: TokenUsage | None = None
+        # Stays None on every exception path, so the alias written at start is kept.
+        reported_model: str | None = None
         output_text = ""
         error_detail: str | None = None
         try:
@@ -159,6 +164,7 @@ class GuaranteedSpawnRunner:
                 result = self._provider.invoke(spec)
             final_status = result.status
             final_usage = result.usage
+            reported_model = result.reported_model
             output_text = result.output_text
             error_detail = result.error_detail
         except TimeoutError:
@@ -175,6 +181,7 @@ class GuaranteedSpawnRunner:
                 started.id,
                 status=final_status,
                 usage=final_usage,
+                actual_model=reported_model,
             )
         return CompletedSpawn(
             record=closed,
