@@ -191,6 +191,8 @@ class BureauLiteDriver:
                     current, dirty_error = self._host.run_coder_pass(
                         current, project, bounce_no=bounce_no, feedback_notes=feedback_notes
                     )
+                    # A coder pass can outlast the lease: no bounce or scan write after it.
+                    heartbeat.assert_active()
                     if dirty_error:
                         raise _Bounce(
                             f"Fix uncommitted working-tree state:\n{dirty_error}",

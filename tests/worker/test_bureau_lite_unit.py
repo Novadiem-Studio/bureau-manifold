@@ -1085,6 +1085,63 @@ def test_lost_lease_before_the_bounce_write_keeps_the_phase(tmp_path: Path) -> N
     assert h.store.phases[-1] == "phase_gates"
 
 
+class _LosesLeaseFromCall:
+    """A heartbeat whose `k`-th check and every later one raise. It lets one check be
+    passed and the next one lost, so each of two adjacent checks is pinned on its own."""
+
+    def __init__(self, k: int) -> None:
+        self.k = k
+        self.calls = 0
+
+    def assert_active(self) -> None:
+        self.calls += 1
+        if self.calls >= self.k:
+            raise runner.LeaseLostError("lease lost")
+
+
+def test_lost_lease_during_a_clean_coder_pass_writes_no_scan_phase(tmp_path: Path) -> None:
+    """The coder commits cleanly but the lease lapsed while it ran: the worker stops before it
+    moves the run to `risk_scan`, so no scan, review or gate follows."""
+    h = _H(tmp_path, "coding")
+    with pytest.raises(runner.LeaseLostError):
+        h.drive(_LosesLeaseWhen(lambda: "mage" in h.host.events))
+    assert h.host.events == ["mage"]
+    assert "risk_scan" not in h.store.phases
+    assert h.store.scans == [] and h.store.artifacts == []
+    assert h.roles() == ["mage"]
+
+
+@pytest.mark.parametrize(
+    "heartbeat",
+    [
+        # Every check after the coder pass fails. On this path the post-coder check and the
+        # pre-write check give the same outcome; the clean-pass test pins the former alone.
+        "lost-after-the-coder",
+        # Pins the pre-write check alone: the post-coder check passes, the next one fails.
+        "lost-before-the-bounce-write",
+    ],
+)
+def test_lost_lease_after_a_dirty_coder_pass_writes_no_bounce(
+    tmp_path: Path, heartbeat: str
+) -> None:
+    """The coder leaves uncommitted files and the lease lapses: no bounce to `coding`, no
+    second coder spawn, no fork. Checks in a coding-phase drive: 1 at the top of the loop,
+    2 after the coder pass, 3 before the bounce write."""
+    h = _H(tmp_path, "coding")
+    h.host.coder_actions = [_dirty, _commit("docs/a.md")]
+    beat: Heartbeat = (
+        _LosesLeaseWhen(lambda: "mage" in h.host.events)
+        if heartbeat == "lost-after-the-coder"
+        else _LosesLeaseFromCall(3)
+    )
+    with pytest.raises(runner.LeaseLostError):
+        h.drive(beat)
+    assert h.host.events == ["mage"]
+    assert h.roles() == ["mage"] and len(h.host.coder_calls) == 1
+    assert "coding" not in h.store.phases
+    assert h.store.checkpoints == []
+
+
 def test_lost_lease_after_green_gates_writes_no_boundary_phase(tmp_path: Path) -> None:
     """Green gates; a lease that lapsed while they ran stops the worker before it moves the run
     to `phase_boundary` (or reaches the boundary at all)."""
