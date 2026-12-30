@@ -58,6 +58,7 @@ from bureau.models import (
     RunDecision,
     RunStatus,
     RuntimeId,
+    RunTokenTotals,
     SpawnRecord,
     SpawnStatus,
     SurfaceCode,
@@ -1061,6 +1062,29 @@ class PostgresStore:
                 (run_id,),
             ).fetchall()
             return [_row_to_spawn(r) for r in rows]
+
+    def get_run_token_totals(self, run_id: int) -> RunTokenTotals:
+        with self._tx() as conn:
+            row = _must_row(
+                conn.execute(
+                    """
+                    with t as (
+                        select role,
+                               coalesce(input_tokens, 0) + coalesce(cache_create_tokens, 0)
+                             + coalesce(cache_read_tokens, 0) + coalesce(output_tokens, 0)
+                             + coalesce(advisor_tokens, 0) as tokens
+                          from bureau.spawns
+                         where run_id = %s
+                    )
+                    select coalesce(sum(tokens) filter (where role = 'conductor'), 0),
+                           coalesce(sum(tokens), 0)
+                      from t
+                    """,
+                    (run_id,),
+                ).fetchone()
+            )
+            # sum() over bigint comes back as numeric (Decimal).
+            return RunTokenTotals(conductor_tokens=int(row[0]), total_tokens=int(row[1]))
 
     def upsert_health_probe(
         self,

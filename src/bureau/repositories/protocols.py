@@ -35,6 +35,7 @@ from bureau.models import (
     RunDecision,
     RunStatus,
     RuntimeId,
+    RunTokenTotals,
     SpawnRecord,
     SpawnStatus,
     SurfaceCode,
@@ -228,6 +229,11 @@ class Store(Protocol):
     def terminate_open_spawns(self, run_id: int) -> int: ...
 
     def list_spawns(self, run_id: int) -> list[SpawnRecord]: ...
+
+    def get_run_token_totals(self, run_id: int) -> RunTokenTotals:
+        """Sum of the five token columns over every spawn of the run (any status, null as 0)
+        and the Conductor's part of it; a run with no spawns gives `(0, 0)`."""
+        ...
 
     # Health probes & ops telemetry
     def upsert_health_probe(

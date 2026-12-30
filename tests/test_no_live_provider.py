@@ -44,6 +44,8 @@ PLANNING_TEST_MODULES: tuple[str, ...] = (
     "tests/providers/test_third_party_gate.py",
     "tests/worker/test_third_party_policy_pg.py",
     "tests/repositories/test_spawn_actual_model.py",
+    "tests/repositories/test_token_totals.py",
+    "tests/worker/test_conductor_token_share.py",
 )
 
 

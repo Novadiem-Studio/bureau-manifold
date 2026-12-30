@@ -172,6 +172,15 @@ class TokenUsage:
 
 
 @dataclass(frozen=True)
+class RunTokenTotals:
+    """One run's tokens (input + cache_create + cache_read + output + advisor), any spawn
+    status, null as 0. `total_tokens` includes the Conductor's part."""
+
+    conductor_tokens: int
+    total_tokens: int
+
+
+@dataclass(frozen=True)
 class OpsSnapshot:
     pending_jobs: int
     active_leases: int
