@@ -1068,3 +1068,86 @@ def test_a_replaced_context_blob_does_not_change_the_context_read(tmp_path: Path
         github_repo=GITHUB_REPO, base_branch="main", path=CONTEXT_PATH, max_bytes=100
     )
     assert (tip, text) == (base_sha, real)
+
+
+# --- grafts, a forged commit-graph and a shallow file ---------------------------------------
+
+
+def _base_risky_tip(repo: Path) -> tuple[str, str, str]:
+    base = _commit(repo, "base")
+    (repo / "pay.py").write_text(PAY_SOURCE, encoding="utf-8")
+    risky = _commit(repo, "add pay")
+    (repo / "notes.txt").write_text("notes\n", encoding="utf-8")
+    return base, risky, _commit(repo, "notes")
+
+
+def test_a_grafts_entry_changes_neither_the_commit_list_nor_the_first_parent(
+    tmp_path: Path,
+) -> None:
+    """`info/grafts` gives the tip the base as its only parent, as `git replace --graft` does."""
+    repo = _init_repo(tmp_path / "work")
+    base, risky, tip = _base_risky_tip(repo)
+    (repo / ".git" / "info" / "grafts").write_text(f"{tip} {base}\n", encoding="ascii")
+    assert _git(["rev-list", f"{base}..{tip}"], repo).split() == [tip]
+    assert _git(["rev-parse", f"{tip}^1"], repo).strip() == base
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    assert manager.list_commits(repo, base_sha=base, head_sha=tip) == (risky, tip)
+    snap = manager.capture_commit_diff(repo, tip)
+    assert (snap.base_sha, snap.head_sha) == (risky, tip)
+    assert snap.changed_paths == ("notes.txt",)
+
+
+def _forge_commit_graph_parent(repo: Path, commit: str, parent: str) -> None:
+    """Rewrite `commit`'s first parent in `objects/info/commit-graph` (format v1: OIDL holds
+    the sorted ids, CDAT one 36-byte entry per id with parent 1 as a u32 index at offset 20).
+    The trailing SHA-1 is rewritten too, so the file still passes a checksum check."""
+    _git(["commit-graph", "write", "--reachable"], repo)
+    graph = repo / ".git" / "objects" / "info" / "commit-graph"
+    data = bytearray(graph.read_bytes())
+    offsets = {
+        bytes(data[8 + 12 * i : 12 + 12 * i]): int.from_bytes(
+            data[12 + 12 * i : 20 + 12 * i], "big"
+        )
+        for i in range(data[6])
+    }
+    oidl, cdat = offsets[b"OIDL"], offsets[b"CDAT"]
+    oids = [bytes(data[oidl + 20 * i : oidl + 20 * i + 20]) for i in range((cdat - oidl) // 20)]
+    at = cdat + 36 * oids.index(bytes.fromhex(commit)) + 20
+    data[at : at + 4] = oids.index(bytes.fromhex(parent)).to_bytes(4, "big")
+    data[-20:] = hashlib.sha1(bytes(data[:-20]), usedforsecurity=False).digest()
+    graph.chmod(0o644)
+    graph.write_bytes(bytes(data))
+
+
+def test_a_forged_commit_graph_changes_neither_the_commit_list_nor_the_first_parent(
+    tmp_path: Path,
+) -> None:
+    """A commit reached by the walk (not named on the command line) takes its parents from the
+    commit-graph, so a forged edge from `mid` to the base hides the risky commit beneath it."""
+    repo = _init_repo(tmp_path / "work")
+    base, risky, mid = _base_risky_tip(repo)
+    (repo / "tip.txt").write_text("tip\n", encoding="utf-8")
+    tip = _commit(repo, "tip")
+    _forge_commit_graph_parent(repo, mid, base)
+    assert _git(["rev-list", f"{base}..{tip}"], repo).split() == [tip, mid]
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    assert manager.list_commits(repo, base_sha=base, head_sha=tip) == (risky, mid, tip)
+    snap = manager.capture_commit_diff(repo, mid)
+    assert (snap.base_sha, snap.head_sha) == (risky, mid)
+
+
+def test_a_shallow_file_makes_the_commit_reads_refuse(tmp_path: Path) -> None:
+    """Plain git stops the walk at a commit named in `shallow` and drops everything beneath it
+    with no error; the reads refuse instead of returning that shorter list."""
+    repo = _init_repo(tmp_path / "work")
+    base, _risky, tip = _base_risky_tip(repo)
+    (repo / ".git" / "shallow").write_text(f"{tip}\n", encoding="ascii")
+    assert _git(["rev-list", f"{base}..{tip}"], repo).split() == [tip]
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    with pytest.raises(GitOperationError, match="shallow"):
+        manager.list_commits(repo, base_sha=base, head_sha=tip)
+    with pytest.raises(GitOperationError):
+        manager.capture_commit_diff(repo, tip)

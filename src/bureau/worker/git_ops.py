@@ -115,6 +115,10 @@ _RAW_DIFF_CONFIG = (
 # Inherited environment that would feed config or diff options into the read.
 _CONFIG_ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 _CONFIG_ENV_KEYS = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_DIFF_OPTS")
+# Command-line config on every isolated read: commit parents come from the commit objects, not
+# from `objects/info/commit-graph`, a cache file a coder can write (shared through the mirror
+# like `refs/replace/*`) that `rev-list` and `<sha>^1` would otherwise trust for parent edges.
+_ISOLATED_CONFIG = ("core.commitGraph=false",)
 
 
 def _isolated_env() -> dict[str, str]:
@@ -124,7 +128,10 @@ def _isolated_env() -> dict[str, str]:
     `refs/replace/*` is written from a linked worktree as easily as config and shared the same
     way, through the bare mirror: `git replace <risky blob> <benign blob>` would make every read
     of the risky blob return the benign one, and a replaced commit would rewrite the history
-    `rev-list` walks and the parent `<sha>^1` names.
+    `rev-list` walks and the parent `<sha>^1` names. `info/grafts` rewrites parents the same
+    way (git still honours it), so `GIT_GRAFT_FILE` points at the null device. A `shallow` file
+    is not overridden here: `list_commits` refuses a shallow repository, and a cut commit's
+    `^1` fails on its own.
     """
     env = {
         k: v
@@ -135,13 +142,14 @@ def _isolated_env() -> dict[str, str]:
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_GRAFT_FILE"] = os.devnull
     return env
 
 
 def _isolated_git_bytes(args: list[str], *, cwd: Path) -> bytes:
     """`_git_bytes` under `_isolated_env`: for every read that feeds the risk scan, phase
     coverage, the context file or a stored review patch (commit lists, SHA resolution, blobs)."""
-    return _git_bytes(args, cwd=cwd, env=_isolated_env())
+    return _git_bytes(args, cwd=cwd, config=_ISOLATED_CONFIG, env=_isolated_env())
 
 
 def _isolated_git(args: list[str], *, cwd: Path) -> str:
@@ -165,7 +173,7 @@ def _raw_diff_bytes(args: list[str], *, cwd: Path) -> bytes:
     return _git_bytes(
         ["diff", *_RAW_DIFF_FLAGS, *args],
         cwd=cwd,
-        config=_RAW_DIFF_CONFIG,
+        config=(*_ISOLATED_CONFIG, *_RAW_DIFF_CONFIG),
         env=_isolated_env(),
     )
 
@@ -351,7 +359,14 @@ class GitWorktreeManager:
 
     def list_commits(self, worktree: Path, *, base_sha: str, head_sha: str) -> tuple[str, ...]:
         """Commits in `(base_sha, head_sha]`, oldest first: every parent before its children,
-        whatever the commit dates say (`--topo-order`; the default walk follows dates)."""
+        whatever the commit dates say (`--topo-order`; the default walk follows dates).
+
+        Refuses a shallow repository: a `shallow` file (written from a worktree, or left by a
+        shallow fetch) makes the walk stop at the commits it names without an error, so the
+        list would silently drop every commit beneath them."""
+        shallow = _isolated_git(["rev-parse", "--is-shallow-repository"], cwd=worktree).strip()
+        if shallow != "false":
+            raise GitOperationError(f"git rev-list refused: shallow repository ({shallow})")
         out = _isolated_git(
             ["rev-list", "--topo-order", "--reverse", f"{base_sha}..{head_sha}"], cwd=worktree
         )
