@@ -1070,7 +1070,7 @@ def test_lost_lease_during_the_unit_review_records_nothing(tmp_path: Path, decis
     with pytest.raises(runner.LeaseLostError):
         h.drive(_LosesLeaseWhen(lambda: "review" in h.host.events))
     assert h.host.events == ["review"]
-    assert h.unit_patches() == [] and h.store.verdicts == []
+    assert h.store.artifacts == [] and h.store.verdicts == []
     assert h.store.phases == ["risk_scan", "unit_review"]
     assert h.store.checkpoints == []
 
