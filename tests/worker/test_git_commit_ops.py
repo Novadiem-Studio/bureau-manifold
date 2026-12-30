@@ -607,6 +607,31 @@ def test_branch_target_diffs_from_the_merge_base_in_the_mirror_only(tmp_path: Pa
     assert _heads(mirror) == heads_before
 
 
+def test_target_diff_maps_a_binary_nul_and_keeps_the_text_lines(tmp_path: Path) -> None:
+    """A target adding a binary file that holds a NUL is saved as review text: the NUL becomes
+    U+FFFD (Postgres text cannot hold one) and the text change survives untouched."""
+    origin, seed = _origin_with_seed(tmp_path, "context\n")
+    _git(["checkout", "-b", TARGET_BRANCH], seed)
+    (seed / "ledger.py").write_text("LEDGER = 1\n", encoding="utf-8")
+    (seed / "logo.bin").write_bytes(b"\x89PNG\x00\x01\n")
+    _commit(seed, "add ledger and logo")
+    _git(["push", "origin", f"HEAD:refs/heads/{TARGET_BRANCH}"], seed)
+    manager = _manager(tmp_path, origin)
+
+    snap = manager.capture_target_diff(
+        github_repo=GITHUB_REPO,
+        base_branch="main",
+        target_branch=TARGET_BRANCH,
+        target_pr_number=None,
+    )
+
+    assert "\0" not in snap.diff_text
+    assert "+\ufffdPNG\ufffd\x01\n" in snap.diff_text
+    assert "+LEDGER = 1\n" in snap.diff_text
+    assert snap.changed_paths == ("ledger.py", "logo.bin")
+    assert snap.diff_sha == hashlib.sha256(snap.diff_text.encode("utf-8")).hexdigest()
+
+
 def test_pr_target_is_fetched_outside_the_pruned_prefix_and_survives(tmp_path: Path) -> None:
     origin, seed, branch_point, target_tip = _origin_with_target(tmp_path)
     _git(["push", "origin", f"{target_tip}:refs/pull/{PR_NUMBER}/head"], seed)

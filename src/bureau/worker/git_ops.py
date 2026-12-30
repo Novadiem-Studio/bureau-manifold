@@ -83,6 +83,14 @@ def _text_mode_decode(data: bytes, *, errors: str = "strict") -> str:
 _RAW_DIFF_FLAGS = ("--text", "--no-textconv", "--no-ext-diff", "--no-renames")
 
 
+def _storable_patch_text(data: bytes) -> str:
+    """A raw patch as text that is staged for a reviewer and saved as an artifact: UTF-8 with
+    `errors="replace"`, no newline translation, and NUL as U+FFFD. `--text` prints a real
+    binary file's bytes as lines, and Postgres text cannot store NUL; the staged patch and the
+    saved artifact must be the same text."""
+    return data.decode("utf-8", errors="replace").replace("\0", "\ufffd")
+
+
 def _git_bytes(
     args: list[str], *, cwd: Path | None = None, timeout_seconds: float = 120.0
 ) -> bytes:
@@ -309,10 +317,8 @@ class GitWorktreeManager:
             out = _git(["rev-parse", "--verify", f"{sha}^{{commit}}"], cwd=worktree)
             resolved.append(out.strip())
         base, head = resolved
-        diff_text = (
+        diff_text = _storable_patch_text(
             _git_bytes(["diff", *_RAW_DIFF_FLAGS, "--binary", base, head], cwd=worktree)
-            .decode("utf-8", errors="replace")
-            .replace("\0", "\ufffd")
         )
         names_raw = _git_bytes(
             ["diff", *_RAW_DIFF_FLAGS, "--name-only", "-z", base, head], cwd=worktree
@@ -399,7 +405,7 @@ class GitWorktreeManager:
         non-UTF-8 target is reviewed rather than refused, and with `--no-renames` on both calls
         so a rename lists both paths and `diff_sha` does not depend on the host's `diff.renames`.
         The same `_RAW_DIFF_FLAGS`, so the reviewed target cannot hide its lines behind its own
-        diff attributes.
+        diff attributes; the patch is saved, so a NUL becomes U+FFFD as in `capture_range_diff`.
         """
         if (target_branch is None) == (target_pr_number is None):
             raise InvalidRequestError("exactly one review target is required")
@@ -422,9 +428,11 @@ class GitWorktreeManager:
             ["rev-parse", "--verify", f"{target_ref}^{{commit}}"], cwd=mirror_path
         ).strip()
         merge_base = _git(["merge-base", base_tip, target_sha], cwd=mirror_path).strip()
-        diff_text = _git_bytes(
-            ["diff", *_RAW_DIFF_FLAGS, "--binary", merge_base, target_sha], cwd=mirror_path
-        ).decode("utf-8", errors="replace")
+        diff_text = _storable_patch_text(
+            _git_bytes(
+                ["diff", *_RAW_DIFF_FLAGS, "--binary", merge_base, target_sha], cwd=mirror_path
+            )
+        )
         names_raw = _git_bytes(
             ["diff", *_RAW_DIFF_FLAGS, "--name-only", "-z", merge_base, target_sha],
             cwd=mirror_path,

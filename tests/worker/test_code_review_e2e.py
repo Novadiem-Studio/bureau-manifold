@@ -112,6 +112,7 @@ class _ScriptedReviewer:
         self.decisions = list(decisions)
         self.tasks: list[str] = []
         self.diffs: list[str] = []
+        self.patches: list[bytes] = []  # each staged `diff.patch`, byte for byte
 
     def invoke(self, spec: SpawnSpec) -> ProviderResult:
         assert spec.role == "cold_reviewer", f"unexpected spawn {spec.role}"
@@ -120,6 +121,7 @@ class _ScriptedReviewer:
         decision = self.decisions.pop(0)
         self.tasks.append((spec.cwd / "task.md").read_text(encoding="utf-8"))
         self.diffs.append((spec.cwd / "diff.patch").read_text(encoding="utf-8"))
+        self.patches.append((spec.cwd / "diff.patch").read_bytes())
         files = {
             name: hashlib.sha256((spec.cwd / name).read_bytes()).hexdigest()
             for name in ("diff.patch", "task.md")
@@ -410,6 +412,37 @@ def test_stale_clone_copy_is_never_the_reviewed_tip(store: PostgresStore, tmp_pa
     assert run.head_sha != stale
     assert "+LEDGER = 2" in w.reviewer.diffs[0]
     assert _git(w.mirror, "rev-parse", f"refs/heads/{TARGET_BRANCH}") == stale
+    _assert_read_only(w)
+
+
+def test_binary_file_with_a_nul_is_reviewed_and_saved(store: PostgresStore, tmp_path: Path) -> None:
+    """A target adding a binary file that holds a NUL (beside a text change) is reviewed:
+    Postgres text cannot store NUL, so the patch carries U+FFFD in its place, and the saved
+    `review.patch` is the staged bytes exactly."""
+    w = _world(store, tmp_path, "APPROVED")
+    seed = w.origin.seed
+    _git(seed, "checkout", "-b", "feat/logo", w.origin.branch_point)
+    (seed / "ledger.py").write_text("LEDGER = 1\n", encoding="utf-8")
+    (seed / "logo.bin").write_bytes(b"\x89PNG\x00\x01\n")
+    _git(seed, "add", "ledger.py", "logo.bin")
+    _git(seed, "commit", "-m", "feat: ledger and logo")
+    tip = _git(seed, "rev-parse", "HEAD")
+    _git(seed, "push", "origin", "HEAD:refs/heads/feat/logo")
+    slug = "20261229-review-binary-nul"
+
+    with _client(store) as client:
+        _create_over_mcp(client, slug, {"target_branch": "feat/logo"})
+        assert w.worker.step_once() is True
+
+    run = _assert_reviewed(w, slug, tip=tip, decision="APPROVED")
+    (staged,) = w.reviewer.patches
+    (patch,) = [a for a in w.store.list_artifacts(run.id) if a.kind == "diff"]
+    assert patch.content_text.encode("utf-8") == staged
+    assert "\0" not in patch.content_text
+    assert "+\ufffdPNG\ufffd\x01\n" in patch.content_text
+    assert "+LEDGER = 1\n" in patch.content_text
+    (verdict,) = w.store.list_verdicts(run.id)
+    assert verdict.diff_sha == hashlib.sha256(staged).hexdigest()
     _assert_read_only(w)
 
 
