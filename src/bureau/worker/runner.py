@@ -61,6 +61,7 @@ from bureau.worker.sandbox import (
 )
 from bureau.worker.stager import run_cold_diff_review
 from bureau.worker.workflows.bureau_lite import BureauLiteDriver
+from bureau.worker.workflows.code_review import REVIEW_WORKFLOW, CodeReviewDriver
 from bureau.worker.workflows.planning import Heartbeat, PlanningDriver
 
 MAX_CODER_BOUNCES = 2
@@ -178,6 +179,9 @@ class StepWorker:
         self._bureau_lite = BureauLiteDriver(
             store, self._spawn_runner, git_manager, self._stage_root, self
         )
+        self._code_review = CodeReviewDriver(
+            store, self._spawn_runner, git_manager, self._stage_root, self._task_inputs
+        )
 
     def step_once(self) -> bool:
         """Reap expired leases, then claim and process at most one pending `worker_jobs` row."""
@@ -235,6 +239,8 @@ class StepWorker:
                     self._planning.drive(run, project, heartbeat)
                 elif run.workflow == "bureau-lite":
                     self._bureau_lite.drive(run, project, heartbeat)
+                elif run.workflow == "code-review":
+                    self._code_review.drive(run, project, heartbeat)
                 elif run.workflow != "build-review-cold":
                     raise InvalidRequestError(
                         f"workflow {run.workflow} is scheduled for Milestone 3;"
@@ -296,6 +302,9 @@ class StepWorker:
                 current = self._store.update_run_state(current.id, full_tilt=enabled)
             elif cmd.kind == "shift_workflow":
                 target_wf = cmd.body_text.strip()
+                # `current`, not `run`: an earlier command in this batch may have shifted it.
+                if REVIEW_WORKFLOW in (current.workflow, target_wf):
+                    raise InvalidRequestError("shift_workflow does not apply to code-review")
                 if target_wf not in VALID_WORKFLOWS:
                     raise InvalidRequestError(f"invalid workflow: {target_wf}")
                 current = self._store.update_run_state(
@@ -797,6 +806,9 @@ class StepWorker:
         heartbeat: Heartbeat,
         terminal_check: Callable[[Run, Project], None] | None = None,
     ) -> None:
+        if run.workflow == REVIEW_WORKFLOW:
+            # Its `branch` / `pr_number` name the reviewed target, never a PR it may merge.
+            raise InvalidRequestError("code-review runs never merge")
         checkpoints = self._store.list_checkpoints(run.id, open_only=False)
         merge_cps = [cp for cp in checkpoints if cp.kind == "external_action"]
         if not merge_cps:
