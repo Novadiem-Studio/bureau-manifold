@@ -153,6 +153,14 @@ def test_malformed_usage_value_gives_none_without_raising(bad_value: Any) -> Non
     assert reported_model_from_envelope(_envelope({ALPHA: bad_value})) is None
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["top-level", "inside-model-usage"])
+def test_nesting_past_the_recursion_limit_gives_none(wrapped: bool) -> None:
+    depth = sys.getrecursionlimit() * 10
+    deep = "[" * depth + "]" * depth
+    text = '{"modelUsage": ' + deep + "}" if wrapped else deep
+    assert reported_model_from_envelope(text) is None
+
+
 def test_parse_envelope_is_unchanged_by_model_usage() -> None:
     text, usage, is_error = parse_claude_json_envelope(_envelope({ALPHA: _usage(100, 20)}))
     assert (text, is_error) == ("done", False)

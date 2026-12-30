@@ -174,11 +174,12 @@ def reported_model_from_envelope(stdout_text: str) -> str | None:
     The key with the largest token sum wins; ties go to the lexically smallest key. Anything
     malformed (not JSON, no `modelUsage` object, an empty one, a key failing `MODEL_ID_RE`, a
     value that is not an object or a token count that is not a non-negative integer) gives `None`.
-    Never raises: `invoke` calls it on finished spawns.
+    Never raises: `invoke` calls it on finished spawns. Nesting deep enough to exhaust the
+    parser's recursion limit gives `None` too.
     """
     try:
         payload: Any = json.loads(stdout_text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
         return None
