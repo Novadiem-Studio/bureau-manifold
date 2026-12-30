@@ -787,12 +787,18 @@ def test_lost_lease_before_the_fork_opens_no_checkpoint(tmp_path: Path) -> None:
     assert h.store.run.phase == "repro"
 
 
-def test_lost_lease_after_retry_writes_no_phase(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("alive_calls", "handler_calls"), [(0, 0), (1, 1)])
+def test_lost_lease_at_the_repro_fork_writes_nothing(
+    tmp_path: Path, alive_calls: int, handler_calls: int
+) -> None:
+    """Lost before the adjudication handler: the handler never runs. Lost after it: no
+    `repro` phase is written and nothing spawns."""
     h = _H(tmp_path, _started("repro"))
     h.script((0, "1 passed"), (0, "1 passed"), (0, "1 passed"))
     h.drive()
     h.store.resolve_latest("retry")
     phases_before = list(h.store.phases)
     with pytest.raises(LeaseLostError):
-        h.drive(_DyingHeartbeat(0))
+        h.drive(_DyingHeartbeat(alive_calls))
+    assert len(h.host.park_phases) == handler_calls
     assert h.store.phases == phases_before and len(h.store.spawns) == 3

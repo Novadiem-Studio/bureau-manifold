@@ -97,6 +97,8 @@ class BugFixDriver:
         max_attempts = 1 + MAX_REPRO_BOUNCES
 
         if phase == PHASE_AWAITING_REPRO:
+            # The handler writes state (a re-park, or a cancel that removes the worktree).
+            heartbeat.assert_active()
             # The handler's feedback is the coder's; the rework text comes from the repro runs.
             proceed, _ = self._host.handle_adjudication_decision(
                 current, project, park_phase=PHASE_AWAITING_REPRO
