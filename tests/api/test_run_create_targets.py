@@ -229,6 +229,10 @@ SHAPE_REFUSALS = [
     pytest.param({"target_pr_number": 0}, "target_pr_number", id="pr-zero"),
     pytest.param({"target_pr_number": -SENTINEL_PR}, "target_pr_number", id="pr-negative"),
     pytest.param({"target_pr_number": SENTINEL}, "target_pr_number", id="pr-wrong-type"),
+    # Strict, as MCP is: lax mode would coerce each of these to a PR number.
+    pytest.param({"target_pr_number": True}, "target_pr_number", id="pr-bool"),
+    pytest.param({"target_pr_number": str(SENTINEL_PR)}, "target_pr_number", id="pr-numeric-str"),
+    pytest.param({"target_pr_number": float(SENTINEL_PR)}, "target_pr_number", id="pr-whole-float"),
     pytest.param({"target_branch": SENTINEL_PR}, "target_branch", id="branch-wrong-type"),
 ]
 

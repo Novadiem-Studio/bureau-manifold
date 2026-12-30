@@ -491,6 +491,29 @@ def test_branch_target_resolves_the_origin_tip_not_the_stale_clone_copy(tmp_path
     assert _git(["rev-parse", f"refs/heads/{TARGET_BRANCH}"], mirror).strip() == old_tip
 
 
+def test_target_rename_yields_both_paths(tmp_path: Path) -> None:
+    origin, seed = _origin_with_seed(tmp_path, "VALUE = 1\n" * 20)
+    _git(["checkout", "-b", TARGET_BRANCH], seed)
+    _git(["mv", CONTEXT_PATH, "moved-context.md"], seed)
+    _commit(seed, "move context")
+    _git(["push", "origin", f"HEAD:refs/heads/{TARGET_BRANCH}"], seed)
+    manager = _manager(tmp_path, origin)
+    mirror = manager.ensure_mirror(GITHUB_REPO)
+    # Rename detection on in the mirror's config: `--no-renames` must still win.
+    _git(["config", "diff.renames", "true"], mirror)
+
+    snap = manager.capture_target_diff(
+        github_repo=GITHUB_REPO,
+        base_branch="main",
+        target_branch=TARGET_BRANCH,
+        target_pr_number=None,
+    )
+
+    assert sorted(snap.changed_paths) == sorted([CONTEXT_PATH, "moved-context.md"])
+    assert "rename from" not in snap.diff_text
+    assert "deleted file mode" in snap.diff_text and "new file mode" in snap.diff_text
+
+
 @pytest.mark.parametrize(
     ("target_branch", "target_pr_number"),
     [("feat/absent-branch", None), (None, 41)],

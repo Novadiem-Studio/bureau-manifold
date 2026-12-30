@@ -348,7 +348,8 @@ class GitWorktreeManager:
         `refs/remotes/origin/*` prefix that `ensure_mirror`'s `--prune` empties of unknown refs.
         `base_sha` is the merge base, `head_sha` the target tip. An empty diff is returned as
         is; refusing it is the caller's call. Decoded as `capture_commit_diff` does, so a
-        non-UTF-8 target is reviewed rather than refused.
+        non-UTF-8 target is reviewed rather than refused, and with `--no-renames` on both calls
+        so a rename lists both paths and `diff_sha` does not depend on the host's `diff.renames`.
         """
         if (target_branch is None) == (target_pr_number is None):
             raise InvalidRequestError("exactly one review target is required")
@@ -372,10 +373,10 @@ class GitWorktreeManager:
         ).strip()
         merge_base = _git(["merge-base", base_tip, target_sha], cwd=mirror_path).strip()
         diff_text = _git_bytes(
-            ["diff", "--binary", merge_base, target_sha], cwd=mirror_path
+            ["diff", "--binary", "--no-renames", merge_base, target_sha], cwd=mirror_path
         ).decode("utf-8", errors="replace")
         names_raw = _git_bytes(
-            ["diff", "--name-only", "-z", merge_base, target_sha], cwd=mirror_path
+            ["diff", "--name-only", "-z", "--no-renames", merge_base, target_sha], cwd=mirror_path
         )
         changed_paths = tuple(
             p.decode("utf-8", errors="replace") for p in names_raw.split(b"\0") if p

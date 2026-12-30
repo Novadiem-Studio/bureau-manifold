@@ -17,7 +17,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from jwt import PyJWKClient
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bureau.api.auth import AuthConfig, BearerAuthMiddleware, TokenVerifier
@@ -106,7 +106,8 @@ class _NewRunBody(BaseModel):
 class RunCreateBody(_NewRunBody):
     # code-review only; the service checks which workflow may take them.
     target_branch: str | None = Field(default=None, max_length=200)
-    target_pr_number: int | None = Field(default=None, ge=1)
+    # Strict like the MCP schema: lax mode would take `true`, "42" and 42.0 as PR numbers.
+    target_pr_number: Annotated[StrictInt, Field(ge=1)] | None = None
 
 
 class InterviewStartBody(_NewRunBody):
