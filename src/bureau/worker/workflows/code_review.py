@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Final
 
 from bureau.exceptions import InvalidRequestError
-from bureau.models import Project, Run, WorkflowId
+from bureau.models import REVIEW_WORKFLOW as REVIEW_WORKFLOW
+from bureau.models import Project, Run
 from bureau.providers.base import GuaranteedSpawnRunner
 from bureau.repositories.protocols import Store
 from bureau.rules.interview import compose_cold_task_md
@@ -25,8 +26,6 @@ from bureau.worker.git_ops import DiffSnapshot, GitWorktreeManager
 from bureau.worker.stager import run_cold_diff_review
 from bureau.worker.workflows.planning import Heartbeat, TaskInputs
 
-# The worker's copy of `control_plane.REVIEW_WORKFLOW` (the worker does not import services).
-REVIEW_WORKFLOW: Final[WorkflowId] = "code-review"
 PHASE_QUEUED: Final = "queued"
 PHASE_CODE_REVIEW: Final = "code_review"
 REVIEW_PATCH_NAME: Final = "review.patch"
@@ -83,6 +82,8 @@ class CodeReviewDriver:
             target_branch=current.branch,
             target_pr_number=current.pr_number,
         )
+        # A fetch can outlast the lease: check again before anything is saved.
+        heartbeat.assert_active()
         if not snap.diff_text.strip():
             raise InvalidRequestError(EMPTY_DIFF)
         artifact = self._store.save_artifact(
@@ -123,6 +124,8 @@ class CodeReviewDriver:
                 phase=PHASE_CODE_REVIEW,
             )
 
+        # A worker that lost its lease during the review must not record it or close the run.
+        heartbeat.assert_active()
         self._store.record_verdict(
             run_id=current.id,
             spawn_id=outcome.spawn.record.id,

@@ -29,8 +29,13 @@ from bureau.models import CheckpointOption, Run, TokenUsage, WorkflowId
 from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
 from bureau.repositories.postgres import PostgresStore
 from bureau.worker.git_ops import GitWorktreeManager
-from bureau.worker.runner import StepWorker
-from bureau.worker.workflows.code_review import MISSING_TARGET, REVIEW_LINE, CodeReviewDriver
+from bureau.worker.runner import LeaseLostError, StepWorker
+from bureau.worker.workflows.code_review import (
+    EMPTY_DIFF,
+    MISSING_TARGET,
+    REVIEW_LINE,
+    CodeReviewDriver,
+)
 
 pytestmark = pytest.mark.postgres
 
@@ -162,6 +167,19 @@ class _FailingDelivery:
 class _NoopHeartbeat:
     def assert_active(self) -> None:
         return None
+
+
+class _DyingHeartbeat:
+    """Passes its first `alive_calls` checks, then raises like a lost lease on every later one."""
+
+    def __init__(self, alive_calls: int) -> None:
+        self.alive_calls = alive_calls
+        self.calls = 0
+
+    def assert_active(self) -> None:
+        self.calls += 1
+        if self.calls > self.alive_calls:
+            raise LeaseLostError("worker test-worker lost lease on job 1")
 
 
 @dataclass
@@ -406,18 +424,37 @@ def _assert_failed_without_review(w: _World, run_id: int) -> None:
     _assert_read_only(w)
 
 
+def _driver(w: _World, tmp_path: Path) -> CodeReviewDriver:
+    return CodeReviewDriver(
+        w.store,
+        GuaranteedSpawnRunner(w.store, w.reviewer),
+        w.git,
+        tmp_path / "stage",
+        lambda _run_id: (None, []),
+    )
+
+
 def test_empty_diff_fails_the_run(store: PostgresStore, tmp_path: Path) -> None:
     w = _world(store, tmp_path)
     _git(w.origin.seed, "push", "origin", f"{w.origin.branch_point}:refs/heads/feat/empty")
     slug = "20261229-review-empty"
+    project = store.get_project_by_slug(PROJECT)
+    assert project is not None
 
     with _client(store) as client:
         _create_over_mcp(client, slug, {"target_branch": "feat/empty"})
+    queued = store.get_run_by_slug(slug)
+    assert queued is not None and queued.phase == "queued"
     assert w.worker.step_once() is True
+    _assert_failed_without_review(w, queued.id)
 
-    run = store.get_run_by_slug(slug)
-    assert run is not None
-    _assert_failed_without_review(w, run.id)
+    # The driver's own refusal, by exact text: a failed run alone does not say why it failed.
+    with pytest.raises(InvalidRequestError) as exc_info:
+        _driver(w, tmp_path).drive(queued, project, _NoopHeartbeat())
+    assert str(exc_info.value) == EMPTY_DIFF
+    assert w.store.list_spawns(queued.id) == []
+    assert [a for a in w.store.list_artifacts(queued.id) if a.kind == "diff"] == []
+    assert w.reviewer.tasks == []
 
 
 def test_run_without_a_target_fails(store: PostgresStore, tmp_path: Path) -> None:
@@ -437,18 +474,55 @@ def test_run_without_a_target_fails(store: PostgresStore, tmp_path: Path) -> Non
     _assert_failed_without_review(w, run.id)
     # The driver's own refusal, by exact text: `capture_target_diff` would refuse too, with
     # different words, so only the text proves the driver checks before any git work.
-    driver = CodeReviewDriver(
-        store,
-        GuaranteedSpawnRunner(store, w.reviewer),
-        w.git,
-        tmp_path / "stage",
-        lambda _run_id: (None, []),
-    )
+    driver = _driver(w, tmp_path)
     assert run.phase == "queued"  # the row as created, before the worker failed it
     with pytest.raises(InvalidRequestError) as exc_info:
         driver.drive(run, project, _NoopHeartbeat())
     assert str(exc_info.value) == MISSING_TARGET
     assert w.reviewer.tasks == []
+
+
+@pytest.mark.parametrize(
+    ("alive_calls", "stage"),
+    [(0, "before-start"), (1, "after-fetch"), (2, "before-review"), (3, "after-review")],
+)
+def test_lost_lease_stops_the_review_before_its_next_write(
+    store: PostgresStore, tmp_path: Path, alive_calls: int, stage: str
+) -> None:
+    """`drive` checks the lease four times: before the first state write, after the fetch,
+    before the spawn and after the review. A lease lost before any check stops the driver
+    there: nothing after it is written, and the verdict is never recorded or the run closed."""
+    w = _world(store, tmp_path, "APPROVED")
+    project = store.get_project_by_slug(PROJECT)
+    assert project is not None
+    run = store.create_run(
+        slug=f"20261229-review-lease-{stage}",
+        project_id=project.id,
+        title=TITLE,
+        workflow="code-review",
+        initial_prompt=PROMPT,
+        branch=TARGET_BRANCH,
+    )
+    heartbeat = _DyingHeartbeat(alive_calls)
+
+    with pytest.raises(LeaseLostError):
+        _driver(w, tmp_path).drive(run, project, heartbeat)
+
+    assert heartbeat.calls == alive_calls + 1
+    after = store.get_run_by_id(run.id)
+    assert after is not None
+    assert after.closed_at is None
+    assert store.list_verdicts(run.id) == []
+    patches = [a for a in store.list_artifacts(run.id) if a.kind == "diff"]
+    spawns = store.list_spawns(run.id)
+    if stage == "before-start":
+        assert (after.status, after.phase) == ("queued", "queued")
+    else:
+        assert (after.status, after.phase) == ("running", "code_review")
+    assert len(patches) == (0 if stage in ("before-start", "after-fetch") else 1)
+    assert [s.role for s in spawns] == (["cold_reviewer"] if stage == "after-review" else [])
+    assert len(w.reviewer.tasks) == (1 if stage == "after-review" else 0)
+    _assert_read_only(w)
 
 
 def test_restarted_job_closes_an_already_reviewed_run_without_a_second_review(

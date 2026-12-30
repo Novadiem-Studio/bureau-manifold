@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from bureau.exceptions import InvalidRequestError, NotFoundError
+from bureau.models import REVIEW_WORKFLOW as REVIEW_WORKFLOW
 from bureau.models import (
     ArtifactKind,
     ArtifactVersion,
@@ -31,7 +32,6 @@ from bureau.repositories.protocols import Store
 from bureau.rules.interview import INTAKE_PHASES
 from bureau.services import interviews
 
-REVIEW_WORKFLOW: WorkflowId = "code-review"
 _TARGET_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 
 

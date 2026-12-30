@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Final, Literal
 
 WorkflowId = Literal[
     "feature",
@@ -14,6 +14,10 @@ WorkflowId = Literal[
     "bug-fix",
     "code-review",
 ]
+
+# The read-only cold-audit workflow. The API refuses targets for any other workflow and the
+# worker refuses to merge it or shift a run into or out of it.
+REVIEW_WORKFLOW: Final[WorkflowId] = "code-review"
 
 RunStatus = Literal[
     "queued",
