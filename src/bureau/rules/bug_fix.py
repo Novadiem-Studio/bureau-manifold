@@ -183,7 +183,8 @@ def build_repro_prompt(title: str, brief: str | None, feedback: str) -> str:
 
 
 # pytest 9.1.1 (pinned in uv.lock) prints these for exit codes 2..5 (`_pytest/main.py`,
-# `_pytest/terminal.py`). Case-sensitive substrings.
+# `_pytest/terminal.py`, and the usage and conftest-import errors of `_pytest/config/`).
+# Case-sensitive substrings.
 NOT_RED_LOG_MARKERS: Final[tuple[str, ...]] = (
     "file or directory not found: ",
     "module or package not found: ",
@@ -192,6 +193,8 @@ NOT_RED_LOG_MARKERS: Final[tuple[str, ...]] = (
     " during collection",
     "no tests ran",
     "INTERNALERROR> ",
+    "ERROR: usage: ",
+    "ImportError while loading conftest ",
 )
 
 REASON_PASSED: Final = "passed"

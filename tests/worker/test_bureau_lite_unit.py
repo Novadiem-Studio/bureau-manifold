@@ -1129,6 +1129,29 @@ def test_exhaustion_retry_resumes_coding(tmp_path: Path) -> None:
     assert h.roles().count("mage") == 5
 
 
+class _LostLease:
+    def assert_active(self) -> None:
+        raise runner.LeaseLostError("lease lost before the fork handler")
+
+
+@pytest.mark.parametrize("phase", ["awaiting_adjudication", "awaiting_boundary_adjudication"])
+@pytest.mark.parametrize("decision", ["retry", "cancel", None])
+def test_lost_lease_before_the_fork_handler_never_calls_it(
+    tmp_path: Path, phase: str, decision: str | None
+) -> None:
+    """The handler writes state (a re-park, or a cancel that removes the worktree), so a worker
+    that lost its lease stops before it, whatever the fork's decision."""
+    h = _H(tmp_path, phase)
+    h.commits(["docs/a.md"])
+    _parked_at(h, phase, decision)
+    run_before = h.store.run
+    with pytest.raises(runner.LeaseLostError):
+        h.drive(_LostLease())
+    assert h.host.park_phases == []
+    assert h.store.run == run_before and h.store.phases == []
+    assert h.store.spawns == [] and h.host.events == []
+
+
 def test_exhaustion_fork_open_stays_in_its_phase(tmp_path: Path) -> None:
     h = _H(tmp_path, "awaiting_adjudication")
     _parked_at(h, "awaiting_adjudication", None)

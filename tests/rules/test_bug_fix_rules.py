@@ -205,6 +205,8 @@ def test_markers_are_the_pinned_pytest_strings() -> None:
         " during collection",
         "no tests ran",
         "INTERNALERROR> ",
+        "ERROR: usage: ",
+        "ImportError while loading conftest ",
     )
 
 
@@ -216,6 +218,8 @@ MARKER_LINES = (
     "!!!!! Interrupted: 1 error during collection !!!!!\n",
     "no tests ran in 0.01s\n",
     "INTERNALERROR> Traceback (most recent call last):\n",
+    "ERROR: usage: pytest [options] [file_or_dir] [file_or_dir] [...]\n",
+    "ImportError while loading conftest '/repo/tests/conftest.py'.\n",
 )
 
 
@@ -230,6 +234,32 @@ def test_marker_hits_are_not_red(exit_code: int, marker_line: str) -> None:
 def test_every_marker_has_a_case() -> None:
     for marker in NOT_RED_LOG_MARKERS:
         assert any(marker in line for line in MARKER_LINES), marker
+
+
+# Real pytest 9.1.1 output (exit 4), captured from this repo's .venv.
+PYTEST_USAGE_ERROR_LOG = (
+    "ERROR: usage: pytest [options] [file_or_dir] [file_or_dir] [...]\n"
+    "pytest: error: unrecognized arguments: --bogus-option\n"
+    "  inifile: None\n"
+    "  rootdir: /repo"
+)
+PYTEST_CONFTEST_IMPORT_LOG = (
+    "ImportError while loading conftest '/repo/tests/conftest.py'.\n"
+    "conftest.py:1: in <module>\n"
+    "    import no_such_module_xyz\n"
+    "E   ModuleNotFoundError: No module named 'no_such_module_xyz'"
+)
+
+
+@pytest.mark.parametrize("log", [PYTEST_USAGE_ERROR_LOG, PYTEST_CONFTEST_IMPORT_LOG])
+def test_pytest_usage_and_conftest_import_errors_are_not_red(log: str) -> None:
+    assert repro_refusal_reason(4, log) == "collection, usage or import error"
+    assert is_red(4, log) is False
+
+
+def test_exit_4_without_a_marker_is_red() -> None:
+    """Exit 4 is not refused by code alone: a non-pytest command may fail with it."""
+    assert is_red(4, "make: *** [check] Error 4\n") is True
 
 
 def test_markers_are_case_sensitive() -> None:

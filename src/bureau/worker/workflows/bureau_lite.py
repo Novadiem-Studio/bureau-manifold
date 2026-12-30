@@ -156,6 +156,8 @@ class BureauLiteDriver:
         )
 
         if phase == PHASE_AWAITING_ADJUDICATION:
+            # The handler writes state (a re-park, or a cancel that removes the worktree).
+            heartbeat.assert_active()
             proceed, feedback_notes = self._host.handle_adjudication_decision(current, project)
             if not proceed:
                 return
@@ -164,6 +166,7 @@ class BureauLiteDriver:
                 current.id, status="running", phase=PHASE_CODING
             )
         elif phase == PHASE_AWAITING_BOUNDARY:
+            heartbeat.assert_active()
             proceed, _ = self._host.handle_adjudication_decision(
                 current, project, park_phase=PHASE_AWAITING_BOUNDARY
             )
