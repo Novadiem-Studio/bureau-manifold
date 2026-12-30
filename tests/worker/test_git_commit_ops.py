@@ -1,7 +1,8 @@
-"""Per-commit git reads for `bureau-lite` coverage, against scratch repos (run-local C1a-2).
+"""Per-commit git reads for `bureau-lite` coverage, against scratch repos (run-local C1a-2),
+and the `code-review` target diff in the bare mirror (run-local C2a).
 
-`list_commits`, `capture_commit_diff`, `read_file_at` and `read_base_tip_file` run real git in
-`tmp_path`; nothing here reaches a network or a provider.
+`list_commits`, `capture_commit_diff`, `read_file_at`, `read_base_tip_file` and
+`capture_target_diff` run real git in `tmp_path`; nothing here reaches a network or a provider.
 """
 
 from __future__ import annotations
@@ -385,3 +386,162 @@ def test_carriage_return_in_a_path_is_kept(tmp_path: Path, kind: str) -> None:
     assert manager.capture_commit_diff(target, sha).changed_paths == ("a\rb.txt",)
     assert manager.read_file_at(target, sha=sha, path="a\rb.txt", max_bytes=100) == "cr path\n"
     assert manager.read_file_at(target, sha=sha, path="a\nb.txt", max_bytes=100) is None
+
+
+# --- capture_target_diff (code-review targets, C2a) ---------------------------------------------
+
+TARGET_BRANCH = "feat/atlas-ledger"
+PR_NUMBER = 7
+
+
+def _mirror(tmp_path: Path) -> Path:
+    return tmp_path / "mirrors" / "acme-org__atlas-service.git"
+
+
+def _heads(mirror: Path) -> str:
+    return _git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"], mirror)
+
+
+def _origin_with_target(tmp_path: Path) -> tuple[Path, Path, str, str]:
+    """Origin `main` plus `TARGET_BRANCH` one commit ahead; `main` then advances on its own.
+
+    Returns the origin, the seed clone, the branch point (the merge base) and the target tip.
+    """
+    origin, seed = _origin_with_seed(tmp_path, "context\n")
+    branch_point = _git(["rev-parse", "HEAD"], seed).strip()
+    _git(["checkout", "-b", TARGET_BRANCH], seed)
+    (seed / "ledger.py").write_text("LEDGER = 1\n", encoding="utf-8")
+    target_tip = _commit(seed, "add ledger")
+    _git(["push", "origin", f"HEAD:refs/heads/{TARGET_BRANCH}"], seed)
+    _git(["checkout", "main"], seed)
+    (seed / "main_only.txt").write_text("main moves on\n", encoding="utf-8")
+    _commit(seed, "main moves on")
+    _git(["push", "origin", "HEAD:refs/heads/main"], seed)
+    return origin, seed, branch_point, target_tip
+
+
+def test_branch_target_diffs_from_the_merge_base_in_the_mirror_only(tmp_path: Path) -> None:
+    origin, _seed, branch_point, target_tip = _origin_with_target(tmp_path)
+    manager = _manager(tmp_path, origin)
+    mirror = manager.ensure_mirror(GITHUB_REPO)
+    heads_before = _heads(mirror)
+
+    snap = manager.capture_target_diff(
+        github_repo=GITHUB_REPO,
+        base_branch="main",
+        target_branch=TARGET_BRANCH,
+        target_pr_number=None,
+    )
+
+    assert (snap.base_sha, snap.head_sha) == (branch_point, target_tip)
+    assert snap.changed_paths == ("ledger.py",)
+    assert "+LEDGER = 1" in snap.diff_text
+    assert "main_only.txt" not in snap.diff_text
+    assert list((tmp_path / "worktrees").iterdir()) == []
+    assert _git(["worktree", "list", "--porcelain"], mirror).count("worktree ") == 1
+    assert _heads(mirror) == heads_before
+
+
+def test_pr_target_is_fetched_outside_the_pruned_prefix_and_survives(tmp_path: Path) -> None:
+    origin, seed, branch_point, target_tip = _origin_with_target(tmp_path)
+    _git(["push", "origin", f"{target_tip}:refs/pull/{PR_NUMBER}/head"], seed)
+    _git(["push", "origin", "--delete", TARGET_BRANCH], seed)
+    manager = _manager(tmp_path, origin)
+    mirror = manager.ensure_mirror(GITHUB_REPO)
+    heads_before = _heads(mirror)
+
+    snap = manager.capture_target_diff(
+        github_repo=GITHUB_REPO,
+        base_branch="main",
+        target_branch=None,
+        target_pr_number=PR_NUMBER,
+    )
+
+    assert (snap.base_sha, snap.head_sha) == (branch_point, target_tip)
+    assert snap.changed_paths == ("ledger.py",)
+    manager.ensure_mirror(GITHUB_REPO)
+    pr_ref = f"refs/bureau/pr/{PR_NUMBER}"
+    assert _git(["rev-parse", "--verify", pr_ref], mirror).strip() == target_tip
+    assert list((tmp_path / "worktrees").iterdir()) == []
+    assert _heads(mirror) == heads_before
+
+
+def test_branch_target_resolves_the_origin_tip_not_the_stale_clone_copy(tmp_path: Path) -> None:
+    origin, seed, branch_point, old_tip = _origin_with_target(tmp_path)
+    manager = _manager(tmp_path, origin)
+    mirror = manager.ensure_mirror(GITHUB_REPO)
+    # The clone copied the branch into refs/heads; later fetches never move that copy.
+    assert _git(["rev-parse", f"refs/heads/{TARGET_BRANCH}"], mirror).strip() == old_tip
+
+    _git(["checkout", TARGET_BRANCH], seed)
+    (seed / "ledger.py").write_text("LEDGER = 2\n", encoding="utf-8")
+    new_tip = _commit(seed, "advance ledger")
+    _git(["push", "origin", f"HEAD:refs/heads/{TARGET_BRANCH}"], seed)
+
+    snap = manager.capture_target_diff(
+        github_repo=GITHUB_REPO,
+        base_branch="main",
+        target_branch=TARGET_BRANCH,
+        target_pr_number=None,
+    )
+
+    assert snap.head_sha == new_tip != old_tip
+    assert snap.base_sha == branch_point
+    assert "+LEDGER = 2" in snap.diff_text
+    assert _git(["rev-parse", f"refs/heads/{TARGET_BRANCH}"], mirror).strip() == old_tip
+
+
+@pytest.mark.parametrize(
+    ("target_branch", "target_pr_number"),
+    [("feat/absent-branch", None), (None, 41)],
+    ids=["branch", "pr"],
+)
+def test_missing_target_ref_raises_git_error(
+    tmp_path: Path, target_branch: str | None, target_pr_number: int | None
+) -> None:
+    origin, _seed, _bp, _tip = _origin_with_target(tmp_path)
+    manager = _manager(tmp_path, origin)
+
+    with pytest.raises(GitOperationError):
+        manager.capture_target_diff(
+            github_repo=GITHUB_REPO,
+            base_branch="main",
+            target_branch=target_branch,
+            target_pr_number=target_pr_number,
+        )
+
+
+def test_a_stale_local_copy_alone_is_not_a_target(tmp_path: Path) -> None:
+    """A branch the origin deleted still has its clone-time `refs/heads` copy: never used."""
+    origin, seed, _bp, _tip = _origin_with_target(tmp_path)
+    manager = _manager(tmp_path, origin)
+    mirror = manager.ensure_mirror(GITHUB_REPO)
+    _git(["push", "origin", "--delete", TARGET_BRANCH], seed)
+    assert _git(["rev-parse", f"refs/heads/{TARGET_BRANCH}"], mirror).strip()
+
+    with pytest.raises(GitOperationError):
+        manager.capture_target_diff(
+            github_repo=GITHUB_REPO,
+            base_branch="main",
+            target_branch=TARGET_BRANCH,
+            target_pr_number=None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("target_branch", "target_pr_number"),
+    [(None, None), (TARGET_BRANCH, PR_NUMBER)],
+    ids=["neither", "both"],
+)
+def test_target_diff_needs_exactly_one_target(
+    tmp_path: Path, target_branch: str | None, target_pr_number: int | None
+) -> None:
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    with pytest.raises(InvalidRequestError):
+        manager.capture_target_diff(
+            github_repo=GITHUB_REPO,
+            base_branch="main",
+            target_branch=target_branch,
+            target_pr_number=target_pr_number,
+        )

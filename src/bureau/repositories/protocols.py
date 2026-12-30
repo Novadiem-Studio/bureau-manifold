@@ -83,7 +83,12 @@ class Store(Protocol):
         source: CommandSource = "mcp",
         actor: str = "operator",
         enqueue: bool = True,
-    ) -> Run: ...
+        branch: str | None = None,
+        pr_number: int | None = None,
+    ) -> Run:
+        """Insert a queued run and its dispatch command. For `code-review`, `branch` /
+        `pr_number` name the reviewed target, never a branch or PR the run owns."""
+        ...
 
     def create_interview_run(
         self,

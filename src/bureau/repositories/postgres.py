@@ -385,14 +385,16 @@ class PostgresStore:
         actor: str,
         status: RunStatus,
         phase: str,
+        branch: str | None = None,
+        pr_number: int | None = None,
     ) -> int:
         inserted = _must_row(
             conn.execute(
                 """
                 insert into bureau.runs (
                     slug, project_id, title, workflow, status, phase,
-                    runtime, full_tilt, issue_number
-                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    runtime, full_tilt, issue_number, branch, pr_number
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 returning id
                 """,
                 (
@@ -405,6 +407,8 @@ class PostgresStore:
                     runtime,
                     full_tilt,
                     issue_number,
+                    branch,
+                    pr_number,
                 ),
             ).fetchone()
         )
@@ -455,6 +459,8 @@ class PostgresStore:
         source: CommandSource = "mcp",
         actor: str = "operator",
         enqueue: bool = True,
+        branch: str | None = None,
+        pr_number: int | None = None,
     ) -> Run:
         with self._tx() as conn:
             run_id = self._insert_run_tx(
@@ -471,6 +477,8 @@ class PostgresStore:
                 actor=actor,
                 status="queued",
                 phase="queued",
+                branch=branch,
+                pr_number=pr_number,
             )
             if enqueue:
                 self._enqueue_job_tx(conn, run_id)

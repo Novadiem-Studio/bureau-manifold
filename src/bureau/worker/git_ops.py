@@ -332,6 +332,62 @@ class GitWorktreeManager:
         ).strip()
         return tip_sha, self.read_file_at(mirror_path, sha=tip_sha, path=path, max_bytes=max_bytes)
 
+    def capture_target_diff(
+        self,
+        *,
+        github_repo: str,
+        base_branch: str,
+        target_branch: str | None,
+        target_pr_number: int | None,
+    ) -> DiffSnapshot:
+        """A `code-review` target's diff from its merge base with the base branch, in the mirror.
+
+        No worktree and no `refs/heads/*` write. Every ref is fully qualified: the clone-time
+        `refs/heads/*` copies are never updated by later fetches, so a bare name could resolve
+        a stale tip. A PR head is fetched to `refs/bureau/pr/<n>`, outside the
+        `refs/remotes/origin/*` prefix that `ensure_mirror`'s `--prune` empties of unknown refs.
+        `base_sha` is the merge base, `head_sha` the target tip. An empty diff is returned as
+        is; refusing it is the caller's call. Decoded as `capture_commit_diff` does, so a
+        non-UTF-8 target is reviewed rather than refused.
+        """
+        if (target_branch is None) == (target_pr_number is None):
+            raise InvalidRequestError("exactly one review target is required")
+        mirror_path = self.ensure_mirror(github_repo)
+        if target_pr_number is not None:
+            if target_pr_number < 1:
+                raise InvalidRequestError("target_pr_number must be a positive integer")
+            target_ref = f"refs/bureau/pr/{target_pr_number}"
+            _git(
+                ["fetch", "origin", f"+refs/pull/{target_pr_number}/head:{target_ref}"],
+                cwd=mirror_path,
+            )
+        else:
+            target_ref = f"refs/remotes/origin/{target_branch}"
+        base_tip = _git(
+            ["rev-parse", "--verify", f"refs/remotes/origin/{base_branch}^{{commit}}"],
+            cwd=mirror_path,
+        ).strip()
+        target_sha = _git(
+            ["rev-parse", "--verify", f"{target_ref}^{{commit}}"], cwd=mirror_path
+        ).strip()
+        merge_base = _git(["merge-base", base_tip, target_sha], cwd=mirror_path).strip()
+        diff_text = _git_bytes(
+            ["diff", "--binary", merge_base, target_sha], cwd=mirror_path
+        ).decode("utf-8", errors="replace")
+        names_raw = _git_bytes(
+            ["diff", "--name-only", "-z", merge_base, target_sha], cwd=mirror_path
+        )
+        changed_paths = tuple(
+            p.decode("utf-8", errors="replace") for p in names_raw.split(b"\0") if p
+        )
+        return DiffSnapshot(
+            base_sha=merge_base,
+            head_sha=target_sha,
+            diff_text=diff_text,
+            diff_sha=hashlib.sha256(diff_text.encode("utf-8")).hexdigest(),
+            changed_paths=changed_paths,
+        )
+
     def push_branch(self, worktree_path: Path, *, github_repo: str, branch: str) -> None:
         remote_url = self.resolve_remote_url(github_repo)
         _git(["push", remote_url, f"HEAD:refs/heads/{branch}"], cwd=worktree_path)
