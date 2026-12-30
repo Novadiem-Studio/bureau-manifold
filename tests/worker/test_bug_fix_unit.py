@@ -1564,6 +1564,21 @@ def test_lost_lease_before_the_bounce_write_and_the_coder_park(tmp_path: Path) -
     assert h.store.run.phase == "local_gates"
 
 
+def test_lost_lease_before_the_resume_shortcut_writes_nothing(tmp_path: Path) -> None:
+    h = _H(tmp_path, _started("repro"))
+    h.seed_red()
+    with pytest.raises(LeaseLostError):
+        h.drive(_DyingHeartbeat(0))
+    assert h.store.phases == [] and h.host.coder_calls == [] and h.git.checks == 1
+
+
+def test_lost_lease_before_going_back_to_repro_writes_nothing(tmp_path: Path) -> None:
+    h = _H(tmp_path, _started("coding"))
+    with pytest.raises(LeaseLostError):
+        h.drive(_DyingHeartbeat(0))
+    assert h.store.phases == [] and h.store.spawns == [] and h.host.coder_calls == []
+
+
 def test_lost_lease_before_the_merge_handler(tmp_path: Path) -> None:
     h = _H(tmp_path, _started("awaiting_merge_approval"))
     with pytest.raises(LeaseLostError):
