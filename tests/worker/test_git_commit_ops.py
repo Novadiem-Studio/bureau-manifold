@@ -10,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import locale
 import os
+import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +21,7 @@ import pytest
 
 from bureau.exceptions import InvalidRequestError
 from bureau.rules.risk_surfaces import classify_risk_surfaces, scan_commit
-from bureau.worker.git_ops import GitOperationError, GitWorktreeManager
+from bureau.worker.git_ops import DiffSnapshot, GitOperationError, GitWorktreeManager
 
 GITHUB_REPO = "acme-org/atlas-service"
 CONTEXT_PATH = "project-context.md"
@@ -175,12 +177,17 @@ def test_rename_yields_both_paths(tmp_path: Path) -> None:
 PAY_SOURCE = "import stripe\n\nstripe.charge(amount)\n"
 
 # Each hides a `.py` file's added lines from a plain `git diff`: `-diff` makes it a binary
-# patch, a `true` textconv blanks both sides, a `true` external diff prints nothing.
+# patch, a `true` textconv blanks both sides, a `true` external diff prints nothing, and repo
+# colour config puts an ANSI escape before every `+`, so no `^\+` content rule matches.
 _DIFF_HIDERS = {
     "minus-diff": ("*.py -diff\n", {}),
     "textconv": ("*.py diff=hide\n", {"diff.hide.textconv": "true"}),
     "ext-diff": ("*.py diff=hide\n", {"diff.hide.command": "true"}),
+    "color-diff": ("", {"color.diff": "always"}),
+    "color-ui": ("", {"color.ui": "always"}),
 }
+# An added line as the content rules see it: at the start of a line, no escape before it.
+PAY_LINE = "\n+stripe.charge(amount)\n"
 
 
 @pytest.mark.parametrize("hider", sorted(_DIFF_HIDERS))
@@ -206,7 +213,7 @@ def test_later_diff_attributes_cannot_unflag_an_earlier_commit(tmp_path: Path, h
     snap = manager.capture_commit_diff(repo, risky)
 
     assert snap.changed_paths == ("pay.py",)
-    assert "+stripe.charge(amount)" in snap.diff_text
+    assert PAY_LINE in snap.diff_text and "\x1b" not in snap.diff_text
     assert scan_commit(risky, snap.changed_paths, snap.diff_text, ()).surfaces == ("S2",)
 
 
@@ -224,15 +231,16 @@ def test_range_diff_attributes_cannot_hide_the_window(tmp_path: Path, hider: str
     for key, value in config.items():
         _git(["config", key, value], repo)
     manager = _manager(tmp_path, tmp_path / "unused")
-    # The premise: the attribute-honouring reader loses the lines.
-    assert "+stripe.charge(amount)" not in manager.capture_diff(repo, base_sha=base).diff_text
+    # The premise: the attribute- and config-honouring reader loses the lines.
+    assert PAY_LINE not in manager.capture_diff(repo, base_sha=base).diff_text
 
     snap = manager.capture_range_diff(repo, base_sha=base, head_sha=head)
 
     assert (snap.base_sha, snap.head_sha) == (base, head)
     assert snap.changed_paths == (".gitattributes", "pay.py")
-    assert "+import stripe\n" in snap.diff_text and "+stripe.charge(amount)\n" in snap.diff_text
-    assert "GIT binary patch" not in snap.diff_text
+    assert "\n+import stripe\n" in snap.diff_text and PAY_LINE in snap.diff_text
+    assert "GIT binary patch" not in snap.diff_text and "\x1b" not in snap.diff_text
+    assert scan_commit(head, snap.changed_paths, snap.diff_text, ()).surfaces == ("S2",)
 
 
 def test_range_diff_is_lossy_text_without_newline_translation_or_nul(tmp_path: Path) -> None:
@@ -288,7 +296,199 @@ def test_mirror_diff_attributes_cannot_hide_a_target(tmp_path: Path, hider: str)
     )
 
     assert snap.changed_paths == ("pay.py",)
-    assert "+stripe.charge(amount)" in snap.diff_text
+    assert PAY_LINE in snap.diff_text and "\x1b" not in snap.diff_text
+    assert scan_commit(snap.head_sha, snap.changed_paths, snap.diff_text, ()).surfaces == ("S2",)
+
+
+# --- the raw diff reads ignore every config source ---------------------------------------------
+
+SUBMODULE_PATH = "migrations/sm"
+SUBMODULE_COMMIT = b"1" * 40
+SHAPE_BASE = "".join(f"line{i}\n" if i != 4 else "\n" for i in range(1, 15))
+SHAPE_HEAD = SHAPE_BASE.replace("line2\n", "LINE2\n").replace("line13\n", "LINE13\n")
+
+
+def _shape_files(repo: Path) -> None:
+    """Content whose plain `git diff` each config row below changes: a file with a blank
+    context line and two hunks six lines apart, a non-ASCII path, a `.py` with risky lines,
+    and a gitlink at an S1 path (no submodule repo needed)."""
+    (repo / "ctx.txt").write_text(SHAPE_HEAD, encoding="utf-8")
+    (repo / "pay.py").write_text(PAY_SOURCE, encoding="utf-8")
+    (repo / "caf\u00e9.txt").write_text("menu\n", encoding="utf-8")
+    _git(["add", "-A"], repo)
+    _stage_entry(repo, SUBMODULE_PATH.encode(), SUBMODULE_COMMIT, mode=b"160000")
+    _git(["commit", "-m", "shape"], repo)
+
+
+def _shape_base(repo: Path) -> None:
+    (repo / "ctx.txt").write_text(SHAPE_BASE, encoding="utf-8")
+
+
+# Each row is repo (or mirror) config that changes a plain `git diff` of `_shape_files`; the
+# premise is asserted per row. `diff.mnemonicPrefix` and `diff.relative` are pinned too but have
+# no row: neither changes a commit-to-commit diff read from the repository root.
+_SHAPE_KEYS = {
+    "color.diff": "always",
+    "color.ui": "always",
+    "diff.noprefix": "true",
+    "diff.srcPrefix": "src/",
+    "diff.dstPrefix": "dst/",
+    "diff.context": "0",
+    "diff.interHunkContext": "20",
+    "diff.suppressBlankEmpty": "true",
+    "diff.submodule": "log",
+    "diff.ignoreSubmodules": "all",
+    "core.quotePath": "false",
+    "diff.orderFile": "ORDER_FILE",
+}
+_READERS = ("commit", "range", "target")
+
+
+@dataclass
+class _ShapeWorld:
+    manager: GitWorktreeManager
+    reader: str
+    repo: Path  # the repo whose config the reader honours: the work repo or the bare mirror
+    base: str
+    head: str
+
+    def read(self) -> DiffSnapshot:
+        if self.reader == "commit":
+            return self.manager.capture_commit_diff(self.repo, self.head)
+        if self.reader == "range":
+            return self.manager.capture_range_diff(
+                self.repo, base_sha=self.base, head_sha=self.head
+            )
+        return self.manager.capture_target_diff(
+            github_repo=GITHUB_REPO,
+            base_branch="main",
+            target_branch=TARGET_BRANCH,
+            target_pr_number=None,
+        )
+
+    def plain_diff(self) -> str:
+        return _git(["diff", "--binary", self.base, self.head], self.repo)
+
+
+def _shape_world(tmp_path: Path, reader: str) -> _ShapeWorld:
+    if reader != "target":
+        repo = _init_repo(tmp_path / "work")
+        _shape_base(repo)
+        base = _commit(repo, "base")
+        _shape_files(repo)
+        head = _git(["rev-parse", "HEAD"], repo).strip()
+        return _ShapeWorld(_manager(tmp_path, tmp_path / "unused"), reader, repo, base, head)
+    origin, seed = _origin_with_seed(tmp_path, "context\n")
+    _shape_base(seed)
+    base = _commit(seed, "base")
+    _git(["push", "origin", "HEAD:refs/heads/main"], seed)
+    _git(["checkout", "-b", TARGET_BRANCH], seed)
+    _shape_files(seed)
+    head = _git(["rev-parse", "HEAD"], seed).strip()
+    _git(["push", "origin", f"HEAD:refs/heads/{TARGET_BRANCH}"], seed)
+    manager = _manager(tmp_path, origin)
+    return _ShapeWorld(manager, reader, manager.ensure_mirror(GITHUB_REPO), base, head)
+
+
+def _assert_same_read(clean: DiffSnapshot, snap: DiffSnapshot) -> None:
+    assert snap.diff_text == clean.diff_text
+    assert snap.changed_paths == clean.changed_paths
+    assert snap.diff_sha == clean.diff_sha
+    assert "\x1b" not in snap.diff_text
+    assert SUBMODULE_PATH in snap.changed_paths
+    assert set(scan_commit(snap.head_sha, snap.changed_paths, snap.diff_text, ()).surfaces) == {
+        "S1",
+        "S2",
+    }
+
+
+@pytest.mark.parametrize("key", sorted(_SHAPE_KEYS))
+@pytest.mark.parametrize("reader", _READERS)
+def test_repo_config_cannot_reshape_a_raw_diff_read(tmp_path: Path, reader: str, key: str) -> None:
+    """Repo config, which a coder can write from its linked worktree and the bare mirror
+    shares, changes none of the three raw reads: same text, same paths, same `diff_sha`."""
+    world = _shape_world(tmp_path, reader)
+    clean = world.read()
+    plain = world.plain_diff()
+    value = _SHAPE_KEYS[key]
+    if value == "ORDER_FILE":
+        order = tmp_path / "order"
+        order.write_text("pay.py\n", encoding="utf-8")
+        value = str(order)
+    _git(["config", key, value], world.repo)
+    assert world.plain_diff() != plain  # the premise: this key reshapes a plain diff
+
+    _assert_same_read(clean, world.read())
+
+
+def test_committed_gitmodules_cannot_hide_a_submodule_path(tmp_path: Path) -> None:
+    """A checked-out `.gitmodules` with `ignore = all` drops the gitlink from a plain diff of
+    an earlier commit; the commit and range reads still list it, so S1 still flags."""
+    world = _shape_world(tmp_path, "commit")
+    clean = world.read()
+    (world.repo / ".gitmodules").write_text(
+        f'[submodule "sm"]\n\tpath = {SUBMODULE_PATH}\n\turl = ../sm\n\tignore = all\n',
+        encoding="utf-8",
+    )
+    _commit(world.repo, "ignore the submodule")
+    assert SUBMODULE_PATH not in world.plain_diff()  # the premise
+
+    _assert_same_read(clean, world.read())
+    range_world = _ShapeWorld(world.manager, "range", world.repo, world.base, world.head)
+    snap = range_world.read()
+    assert SUBMODULE_PATH in snap.changed_paths
+    assert "+Subproject commit " + SUBMODULE_COMMIT.decode() in snap.diff_text
+
+
+# Host configuration the worker never chose: a global file, a system file, and config passed
+# through the environment. `diff.default.xfuncname` has no command-line pin (it only rewrites
+# the text after `@@ ... @@`), so these rows fail if the read stops ignoring the source.
+_HOST_HEADER_KEY = "diff.default.xfuncname"
+_HOST_CONFIG = (
+    '[color]\n\tui = always\n[diff]\n\tnoprefix = true\n[diff "default"]\n\txfuncname = "^NEVER$"\n'
+)
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _hunk_headers(diff_text: str) -> list[str]:
+    return [line for line in diff_text.splitlines() if line.startswith("@@")]
+
+
+_HOST_SOURCES = ("global", "system", "environment")
+
+
+def _set_host_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str) -> None:
+    config_file = tmp_path / f"{source}.gitconfig"
+    config_file.write_text(_HOST_CONFIG, encoding="utf-8")
+    if source == "global":
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config_file))
+    elif source == "system":
+        monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(config_file))
+    else:
+        entries = [("color.ui", "always"), ("diff.noprefix", "true"), (_HOST_HEADER_KEY, "^NEVER$")]
+        monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(entries)))
+        for i, (key, value) in enumerate(entries):
+            monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", key)
+            monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", value)
+
+
+@pytest.mark.parametrize("source", _HOST_SOURCES)
+@pytest.mark.parametrize("reader", _READERS)
+def test_host_config_cannot_reshape_a_raw_diff_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str, source: str
+) -> None:
+    """Global, system and environment config on the worker's host change none of the reads."""
+    world = _shape_world(tmp_path, reader)
+    clean = world.read()
+    plain = world.plain_diff()
+    _set_host_config(monkeypatch, tmp_path, source)
+    reshaped = world.plain_diff()
+    # The premise: colour reaches a plain diff, and so does the header key on its own.
+    assert "\x1b" in reshaped
+    assert _hunk_headers(_ANSI.sub("", reshaped)) != _hunk_headers(plain)
+
+    _assert_same_read(clean, world.read())
 
 
 def _commit_at(repo: Path, message: str, date: str) -> str:

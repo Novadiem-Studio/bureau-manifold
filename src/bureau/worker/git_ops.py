@@ -78,9 +78,77 @@ def _text_mode_decode(data: bytes, *, errors: str = "strict") -> str:
     return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
-# Read every line as text, whatever `.gitattributes` or config says (`-diff`, `binary`,
-# `diff=<driver>` with a textconv or external command), and never detect renames.
-_RAW_DIFF_FLAGS = ("--text", "--no-textconv", "--no-ext-diff", "--no-renames")
+# The raw diff reads (`_raw_diff_bytes`) behind the S1..S5 scan and the staged reviewer patches.
+# Flags first, since a flag beats every config file: every line as text whatever
+# `.gitattributes` or config says (`-diff`, `binary`, a textconv or external driver), no rename
+# detection, no colour, every submodule change listed (`diff.ignoreSubmodules` or a committed
+# `.gitmodules` `ignore = all` would drop a gitlink path from the names), and git's default
+# prefixes, context, hunk joining, algorithm and file order.
+_RAW_DIFF_FLAGS = (
+    "--text",
+    "--no-textconv",
+    "--no-ext-diff",
+    "--no-renames",
+    "--no-color",
+    "--ignore-submodules=none",
+    "--submodule=short",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--no-relative",
+    "-U3",
+    "--inter-hunk-context=0",
+    "--diff-algorithm=myers",
+    "--indent-heuristic",
+    f"-O{os.devnull}",
+)
+# Command-line config, which outranks repo, worktree and included config, for the keys that
+# shape the output and have no flag (and the colour keys again, behind `--no-color`).
+_RAW_DIFF_CONFIG = (
+    "color.ui=never",
+    "color.diff=never",
+    "diff.noprefix=false",
+    "diff.mnemonicPrefix=false",
+    "diff.relative=false",
+    "diff.suppressBlankEmpty=false",
+    "core.quotePath=true",
+)
+# Inherited environment that would feed config or diff options into the read.
+_CONFIG_ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+_CONFIG_ENV_KEYS = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_DIFF_OPTS")
+
+
+def _config_free_env() -> dict[str, str]:
+    """The process environment with no system or global config file and no config or diff
+    options passed through the environment."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in _CONFIG_ENV_KEYS and not k.startswith(_CONFIG_ENV_PREFIXES)
+    }
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    return env
+
+
+def _raw_diff_bytes(args: list[str], *, cwd: Path) -> bytes:
+    """`git diff <args>` read the same way whatever the repo, the host or the coder configured.
+
+    Invariant: these reads ignore system and global config (`GIT_CONFIG_NOSYSTEM`,
+    `GIT_CONFIG_GLOBAL` at the null device), override repo config (a coder can write it from a
+    linked worktree, it is shared through the bare mirror, and no diff or clean-tree check
+    shows it) with `_RAW_DIFF_FLAGS` and `_RAW_DIFF_CONFIG`, and ignore `.gitattributes`. No
+    added or removed line and no changed path can be hidden or reshaped by any of them.
+    Only the free text after a hunk's `@@ ... @@` can still follow a repo's
+    `diff.<driver>.xfuncname`; no rule reads it. `--text` prints a real binary file's bytes as
+    lines, which over-flags a binary on purpose: it fails safe.
+    """
+    return _git_bytes(
+        ["diff", *_RAW_DIFF_FLAGS, *args],
+        cwd=cwd,
+        config=_RAW_DIFF_CONFIG,
+        env=_config_free_env(),
+    )
 
 
 def _storable_patch_text(data: bytes) -> str:
@@ -92,17 +160,26 @@ def _storable_patch_text(data: bytes) -> str:
 
 
 def _git_bytes(
-    args: list[str], *, cwd: Path | None = None, timeout_seconds: float = 120.0
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout_seconds: float = 120.0,
+    config: tuple[str, ...] = (),
+    env: dict[str, str] | None = None,
 ) -> bytes:
     """Run git and return raw stdout: no locale decoding and no newline translation.
 
     The failure detail is decoded with `errors="replace"`, so a failing command always raises
-    `GitOperationError`, never `UnicodeDecodeError`.
+    `GitOperationError`, never `UnicodeDecodeError`. `config` entries go in as `-c` before
+    `args`, and the error label names `args` only; `env` replaces the default environment
+    (the process environment with prompts off).
     """
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if env is None:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    pins = [part for entry in config for part in ("-c", entry)]
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", *pins, *args],
             cwd=str(cwd) if cwd is not None else None,
             env=env,
             capture_output=True,
@@ -275,20 +352,20 @@ class GitWorktreeManager:
         its leading `+`, hiding whatever follows from the diff rules. `replace` (not
         `surrogateescape`) keeps `diff_text` encodable, so `diff_sha` and later writes work.
 
-        `_RAW_DIFF_FLAGS` also ignores diff attributes, which git reads from the checked-out
-        tree: a coder-committed `*.py -diff` (or a textconv or external diff driver) would
-        otherwise hide every added line of an earlier commit from the S1..S5 content rules.
+        Both calls go through `_raw_diff_bytes`, which ignores diff attributes (git reads them
+        from the checked-out tree) and every config file: a coder-committed `*.py -diff` (or a
+        textconv or external diff driver), or a repo `color.diff=always` that puts an escape
+        before every `+`, would otherwise hide every added line of an earlier commit from the
+        S1..S5 content rules.
         """
         head_sha = _git(["rev-parse", "--verify", f"{commit_sha}^{{commit}}"], cwd=worktree)
         head_sha = head_sha.strip()
         base_sha = _git(["rev-parse", "--verify", f"{head_sha}^1"], cwd=worktree).strip()
-        diff_text = _git_bytes(
-            ["diff", *_RAW_DIFF_FLAGS, "--binary", base_sha, head_sha], cwd=worktree
-        ).decode("utf-8", errors="replace")
-        # NUL-separated, so a path with unusual characters is not returned quoted.
-        names_raw = _git_bytes(
-            ["diff", *_RAW_DIFF_FLAGS, "--name-only", "-z", base_sha, head_sha], cwd=worktree
+        diff_text = _raw_diff_bytes(["--binary", base_sha, head_sha], cwd=worktree).decode(
+            "utf-8", errors="replace"
         )
+        # NUL-separated, so a path with unusual characters is not returned quoted.
+        names_raw = _raw_diff_bytes(["--name-only", "-z", base_sha, head_sha], cwd=worktree)
         changed_paths = tuple(
             p.decode("utf-8", errors="replace") for p in names_raw.split(b"\0") if p
         )
@@ -303,7 +380,7 @@ class GitWorktreeManager:
 
     def capture_range_diff(self, worktree: Path, *, base_sha: str, head_sha: str) -> DiffSnapshot:
         """The diff `base_sha..head_sha`, read the way `capture_commit_diff` reads one commit:
-        `_RAW_DIFF_FLAGS`, bytes decoded as UTF-8 with `errors="replace"`, no newline
+        `_raw_diff_bytes`, bytes decoded as UTF-8 with `errors="replace"`, no newline
         translation, NUL-separated names.
 
         This is the patch a cold reviewer reads, so a coder-committed `*.py -diff` (or a
@@ -317,12 +394,8 @@ class GitWorktreeManager:
             out = _git(["rev-parse", "--verify", f"{sha}^{{commit}}"], cwd=worktree)
             resolved.append(out.strip())
         base, head = resolved
-        diff_text = _storable_patch_text(
-            _git_bytes(["diff", *_RAW_DIFF_FLAGS, "--binary", base, head], cwd=worktree)
-        )
-        names_raw = _git_bytes(
-            ["diff", *_RAW_DIFF_FLAGS, "--name-only", "-z", base, head], cwd=worktree
-        )
+        diff_text = _storable_patch_text(_raw_diff_bytes(["--binary", base, head], cwd=worktree))
+        names_raw = _raw_diff_bytes(["--name-only", "-z", base, head], cwd=worktree)
         changed_paths = tuple(
             p.decode("utf-8", errors="replace") for p in names_raw.split(b"\0") if p
         )
@@ -404,8 +477,9 @@ class GitWorktreeManager:
         is; refusing it is the caller's call. Decoded as `capture_commit_diff` does, so a
         non-UTF-8 target is reviewed rather than refused, and with `--no-renames` on both calls
         so a rename lists both paths and `diff_sha` does not depend on the host's `diff.renames`.
-        The same `_RAW_DIFF_FLAGS`, so the reviewed target cannot hide its lines behind its own
-        diff attributes; the patch is saved, so a NUL becomes U+FFFD as in `capture_range_diff`.
+        The same `_raw_diff_bytes`, so neither the target's own diff attributes nor the mirror's
+        config can hide or recolour its lines; the patch is saved, so a NUL becomes U+FFFD as
+        in `capture_range_diff`.
         """
         if (target_branch is None) == (target_pr_number is None):
             raise InvalidRequestError("exactly one review target is required")
@@ -429,14 +503,9 @@ class GitWorktreeManager:
         ).strip()
         merge_base = _git(["merge-base", base_tip, target_sha], cwd=mirror_path).strip()
         diff_text = _storable_patch_text(
-            _git_bytes(
-                ["diff", *_RAW_DIFF_FLAGS, "--binary", merge_base, target_sha], cwd=mirror_path
-            )
+            _raw_diff_bytes(["--binary", merge_base, target_sha], cwd=mirror_path)
         )
-        names_raw = _git_bytes(
-            ["diff", *_RAW_DIFF_FLAGS, "--name-only", "-z", merge_base, target_sha],
-            cwd=mirror_path,
-        )
+        names_raw = _raw_diff_bytes(["--name-only", "-z", merge_base, target_sha], cwd=mirror_path)
         changed_paths = tuple(
             p.decode("utf-8", errors="replace") for p in names_raw.split(b"\0") if p
         )
