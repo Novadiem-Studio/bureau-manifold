@@ -6,15 +6,25 @@ for the spawn's run on every metered spawn. No provider here has a live transpor
 
 from __future__ import annotations
 
+import socket
+import subprocess
 from pathlib import Path
+from typing import NoReturn, cast
 
 import pytest
 
 from bureau.exceptions import InvalidRequestError
 from bureau.models import TokenUsage
-from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
+from bureau.providers.base import (
+    GuaranteedSpawnRunner,
+    ProviderResult,
+    RuntimeProvider,
+    SpawnSpec,
+)
 from bureau.repositories.postgres import PostgresStore
-from bureau.worker.runner import project_third_party_policy
+from bureau.worker.git_ops import GitWorktreeManager
+from bureau.worker.github_delivery import DeliveryTransport
+from bureau.worker.runner import StepWorker, project_third_party_policy
 
 pytestmark = pytest.mark.postgres
 
@@ -112,3 +122,66 @@ def test_unknown_run_id_denies(store: PostgresStore, tmp_path: Path) -> None:
     assert policy(987_654) is False
     with pytest.raises(InvalidRequestError, match="requires allow_third_party_review"):
         runner.execute(_spec(987_654, tmp_path))
+
+
+# StepWorker wiring: the worker's own runner, exactly as `StepWorker.__init__` builds it, must
+# carry the stored-flag policy. A runner built by hand (above) cannot catch a worker that drops
+# or replaces the policy.
+
+
+@pytest.fixture
+def network_tripwires(monkeypatch: pytest.MonkeyPatch) -> None:
+    # psycopg talks to Postgres through libpq, not `socket.socket`, so the store keeps working.
+    def _no_connect(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("socket connect attempted")
+
+    def _no_popen(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("subprocess spawned")
+
+    monkeypatch.setattr(socket.socket, "connect", _no_connect)
+    monkeypatch.setattr(subprocess, "Popen", _no_popen)
+
+
+def _step_worker(store: PostgresStore, provider: RuntimeProvider, tmp_path: Path) -> StepWorker:
+    # Safe cast: a spawn through the worker's runner never reaches delivery; any use of the
+    # placeholder fails loudly with AttributeError.
+    return StepWorker(
+        worker_id="worker-third-party",
+        store=store,
+        provider=provider,
+        git_manager=GitWorktreeManager(
+            mirrors_root=tmp_path / "mirrors", worktrees_root=tmp_path / "wt"
+        ),
+        delivery=cast(DeliveryTransport, object()),
+        lease_seconds=0,
+    )
+
+
+def test_step_worker_runner_refuses_when_stored_flag_false(
+    store: PostgresStore, tmp_path: Path, network_tripwires: None
+) -> None:
+    run_id = _seed_run(store, allow=False)
+    worker = _step_worker(store, _UntouchableProvider(), tmp_path)
+
+    with pytest.raises(
+        InvalidRequestError, match="^third-party host requires allow_third_party_review$"
+    ):
+        worker._spawn_runner.execute(_spec(run_id, tmp_path))
+
+    assert store.list_spawns(run_id) == []
+
+
+def test_step_worker_runner_reaches_provider_when_stored_flag_true(
+    store: PostgresStore, tmp_path: Path, network_tripwires: None
+) -> None:
+    run_id = _seed_run(store, allow=True)
+    provider = _CountingProvider()
+    worker = _step_worker(store, provider, tmp_path)
+
+    done = worker._spawn_runner.execute(_spec(run_id, tmp_path))
+
+    assert provider.calls == 1
+    spawns = store.list_spawns(run_id)
+    assert [(s.status, s.host) for s in spawns] == [("complete", "openrouter")]
+    assert spawns[0].ended_at is not None
+    assert done.record.id == spawns[0].id

@@ -198,6 +198,7 @@ def test_claude_never_consults_policy(tmp_path: Path) -> None:
     done = runner.execute(_spec("claude", tmp_path))
 
     assert provider.calls == 1
+    assert store.start_calls == 1
     assert done.record.status == "complete"
 
 
@@ -209,4 +210,5 @@ def test_openai_never_consults_policy(tmp_path: Path) -> None:
     done = runner.execute(_spec("openai", tmp_path))
 
     assert provider.calls == 1
+    assert store.start_calls == 1
     assert done.record.status == "complete"
