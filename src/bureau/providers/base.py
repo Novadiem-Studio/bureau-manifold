@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import signal
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +20,10 @@ from types import FrameType
 from typing import Any, Literal, Protocol
 
 from bureau.models import SpawnRecord, SpawnStatus, TokenUsage
+from bureau.rules.routing import SUBSCRIPTION_HOSTS, assert_host_permitted
+
+# Given a run id, whether that run's project allows metered third-party hosts.
+ThirdPartyPolicy = Callable[[int], bool]
 
 
 class SignalTerminatedError(BaseException):
@@ -117,11 +121,24 @@ class RuntimeProvider(Protocol):
 class GuaranteedSpawnRunner:
     """Wraps a `RuntimeProvider` so zero `started` rows can survive in `bureau.spawns`."""
 
-    def __init__(self, store: SpawnStore, provider: RuntimeProvider) -> None:
+    def __init__(
+        self,
+        store: SpawnStore,
+        provider: RuntimeProvider,
+        *,
+        third_party_policy: ThirdPartyPolicy | None = None,
+    ) -> None:
         self._store = store
         self._provider = provider
+        self._third_party_policy = third_party_policy
 
     def execute(self, spec: SpawnSpec) -> CompletedSpawn:
+        # Gate before any spawn row or provider call; an unwired runner denies metered hosts.
+        # Subscription hosts never consult the policy, so they cost no extra read.
+        if spec.host not in SUBSCRIPTION_HOSTS:
+            policy = self._third_party_policy
+            allow = policy(spec.run_id) if policy else False
+            assert_host_permitted(spec.host, allow_third_party_review=allow)
         started = self._store.start_spawn(
             run_id=spec.run_id,
             role=spec.role,

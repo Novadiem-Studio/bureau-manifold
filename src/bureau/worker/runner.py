@@ -44,7 +44,12 @@ from bureau.models import (
     RunStatus,
     WorkflowId,
 )
-from bureau.providers.base import GuaranteedSpawnRunner, RuntimeProvider, SpawnSpec
+from bureau.providers.base import (
+    GuaranteedSpawnRunner,
+    RuntimeProvider,
+    SpawnSpec,
+    ThirdPartyPolicy,
+)
 from bureau.providers.webhook_notifier import NullWebhookNotifier, WebhookNotifier
 from bureau.repositories.protocols import Store
 from bureau.rules.interview import INTAKE_PHASES, compose_cold_task_md, compose_task_brief
@@ -123,6 +128,25 @@ class _LeaseHeartbeat:
                 return
 
 
+def project_third_party_policy(store: Store) -> ThirdPartyPolicy:
+    """The stored `allow_third_party_review` flag of a run's project, read on each call.
+
+    Read per metered spawn, never cached, so a flag flipped mid-run applies to the next spawn.
+    A missing run or project denies.
+    """
+
+    def _allows(run_id: int) -> bool:
+        run = store.get_run_by_id(run_id)
+        if run is None:
+            return False
+        project = store.get_project_by_slug(run.project_slug)
+        if project is None:
+            return False
+        return project.allow_third_party_review
+
+    return _allows
+
+
 @contextmanager
 def _active_lease_heartbeat(
     store: Store, *, job_id: int, worker_id: str, lease_seconds: int
@@ -161,7 +185,9 @@ class StepWorker:
         )
         # Coder and cold-reviewer spawns both reach the provider through the sandbox.
         self._spawn_runner = GuaranteedSpawnRunner(
-            store, SandboxedRuntimeProvider(self._sandbox, provider)
+            store,
+            SandboxedRuntimeProvider(self._sandbox, provider),
+            third_party_policy=project_third_party_policy(store),
         )
         self._git = git_manager
         self._delivery = delivery

@@ -17,6 +17,17 @@ TIER_ORDER: dict[TierName, int] = {
 
 REVIEWER_ROLES = frozenset({"challenger", "cold_reviewer"})
 
+# Flat-rate subscription hosts (checkpoint 01). Every other host is metered and needs the
+# project's `allow_third_party_review` flag.
+SUBSCRIPTION_HOSTS = frozenset({"claude", "openai"})
+
+
+def assert_host_permitted(host: str, *, allow_third_party_review: bool) -> None:
+    """Refuse a metered host unless the project allows third-party review (D-10)."""
+    if host in SUBSCRIPTION_HOSTS or allow_third_party_review:
+        return
+    raise InvalidRequestError("third-party host requires allow_third_party_review")
+
 
 @dataclass(frozen=True)
 class ResolvedModelRoute:
