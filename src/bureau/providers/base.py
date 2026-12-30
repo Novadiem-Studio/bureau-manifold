@@ -20,7 +20,7 @@ from types import FrameType
 from typing import Any, Literal, Protocol
 
 from bureau.models import SpawnRecord, SpawnStatus, TokenUsage
-from bureau.rules.routing import SUBSCRIPTION_HOSTS, assert_host_permitted
+from bureau.rules.routing import MODEL_ID_RE, SUBSCRIPTION_HOSTS, assert_host_permitted
 
 # Given a run id, whether that run's project allows metered third-party hosts.
 ThirdPartyPolicy = Callable[[int], bool]
@@ -121,6 +121,16 @@ class RuntimeProvider(Protocol):
     def invoke(self, spec: SpawnSpec) -> ProviderResult: ...
 
 
+def _valid_model_id(reported: object) -> str | None:
+    """The reported id when it fullmatches `MODEL_ID_RE`, else `None` (D-12: keep the alias).
+
+    A blank, whitespace or NUL-bearing id would break the closing update and strand the row.
+    """
+    if isinstance(reported, str) and MODEL_ID_RE.fullmatch(reported) is not None:
+        return reported
+    return None
+
+
 class GuaranteedSpawnRunner:
     """Wraps a `RuntimeProvider` so zero `started` rows can survive in `bureau.spawns`."""
 
@@ -164,7 +174,7 @@ class GuaranteedSpawnRunner:
                 result = self._provider.invoke(spec)
             final_status = result.status
             final_usage = result.usage
-            reported_model = result.reported_model
+            reported_model = _valid_model_id(result.reported_model)
             output_text = result.output_text
             error_detail = result.error_detail
         except TimeoutError:

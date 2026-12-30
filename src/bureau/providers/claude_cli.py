@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
 import subprocess
 import time
@@ -34,6 +33,7 @@ from bureau.providers.credentials import (
     CredentialProvider,
     HostFileCredentialProvider,
 )
+from bureau.rules.routing import MODEL_ID_RE
 
 ALLOWED_CLAUDE_ENV_KEYS = frozenset(
     {
@@ -160,7 +160,6 @@ def parse_claude_json_envelope(stdout_text: str) -> tuple[str, TokenUsage, bool]
     return result_text, usage, is_error
 
 
-MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
 _MODEL_USAGE_TOKEN_KEYS = (
     "inputTokens",
     "outputTokens",

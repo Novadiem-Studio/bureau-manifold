@@ -114,6 +114,39 @@ def test_failed_spawn_records_the_reported_model(store: PostgresStore, tmp_path:
     assert stored.configured_model == ALIAS
 
 
+@pytest.mark.parametrize(
+    ("bad_id", "slug"),
+    [
+        ("", "20261229-model-empty"),
+        ("   ", "20261229-model-blank"),
+        ("a\x00b", "20261229-model-nul"),
+    ],
+    ids=["empty", "whitespace", "nul"],
+)
+def test_invalid_reported_model_keeps_the_alias_and_closes_the_row(
+    store: PostgresStore, tmp_path: Path, bad_id: str, slug: str
+) -> None:
+    spec = _spec(store, tmp_path, slug)
+    provider = _StubProvider(
+        ProviderResult(
+            status="complete",
+            output_text="done",
+            usage=TokenUsage(turns=3, input_tokens=12, output_tokens=7),
+            reported_model=bad_id,
+        )
+    )
+
+    done = GuaranteedSpawnRunner(store, provider).execute(spec)
+
+    assert done.output_text == "done"
+    assert done.record.actual_model == ALIAS
+    stored = _only_spawn(store, spec.run_id)
+    assert stored.status == "complete"
+    assert stored.actual_model == ALIAS
+    assert stored.configured_model == ALIAS
+    assert (stored.turns, stored.input_tokens, stored.output_tokens) == (3, 12, 7)
+
+
 def test_provider_exception_keeps_the_alias(store: PostgresStore, tmp_path: Path) -> None:
     spec = _spec(store, tmp_path, "20261229-model-raised")
 

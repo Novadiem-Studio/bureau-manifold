@@ -1,6 +1,6 @@
 """The model id the provider reports, read from the CLI JSON envelope (AC-17, issue #35).
 
-Parser cases run over invented envelopes. The three `invoke` cases run `ClaudeCliProvider`
+Parser cases run over invented envelopes. The four `invoke` cases run `ClaudeCliProvider`
 against a `tmp_path` fake CLI script (the one named exception to stub providers); no real
 `claude` binary is resolved, and no credential is read.
 """
@@ -11,17 +11,19 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
-from bureau.providers.base import SpawnSpec
+from bureau.models import TokenUsage
+from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
 from bureau.providers.claude_cli import (
-    MODEL_ID_RE,
     ClaudeCliProvider,
     build_claude_argv,
     parse_claude_json_envelope,
     reported_model_from_envelope,
 )
+from bureau.rules.routing import MODEL_ID_RE
 
 ALPHA = "model-alpha-7"
 BETA = "model-beta-2"
@@ -157,6 +159,39 @@ def test_parse_envelope_is_unchanged_by_model_usage() -> None:
     assert (usage.turns, usage.input_tokens, usage.output_tokens) == (2, 10, 5)
 
 
+# --- the runner stores only a valid reported id (D-12) -------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reported", "stored"),
+    [
+        (ALPHA, ALPHA),
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("a\x00b", None),
+        ("model-alpha-7\n", None),
+        ("m" * 129, None),
+    ],
+    ids=["valid", "none", "empty", "whitespace", "nul", "trailing-newline", "129-chars"],
+)
+def test_runner_passes_only_a_valid_reported_id(
+    tmp_path: Path, reported: str | None, stored: str | None
+) -> None:
+    store = Mock()
+    provider = Mock()
+    usage = TokenUsage(turns=1, input_tokens=4)
+    provider.invoke.return_value = ProviderResult(
+        status="complete", output_text="done", usage=usage, reported_model=reported
+    )
+
+    GuaranteedSpawnRunner(store, provider).execute(_spec(tmp_path))
+
+    store.finish_spawn.assert_called_once_with(
+        store.start_spawn.return_value.id, status="complete", usage=usage, actual_model=stored
+    )
+
+
 def test_argv_still_passes_the_routed_alias(tmp_path: Path) -> None:
     argv = build_claude_argv("claude-fake", _spec(tmp_path, actual_model="opus"))
     assert argv[argv.index("--model") + 1] == "opus"
@@ -196,6 +231,23 @@ def test_invoke_failed_still_reports_the_model(tmp_path: Path) -> None:
     result = ClaudeCliProvider(claude_bin=str(fake_cli)).invoke(_spec(tmp_path))
     assert result.status == "failed"
     assert result.reported_model == BETA
+
+
+def test_invoke_envelope_without_model_usage_reports_no_model(tmp_path: Path) -> None:
+    envelope = json.dumps(
+        {
+            "type": "result",
+            "result": "done",
+            "is_error": False,
+            "num_turns": 2,
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        }
+    )
+    fake_cli = _fake_cli(tmp_path, envelope)
+    result = ClaudeCliProvider(claude_bin=str(fake_cli)).invoke(_spec(tmp_path))
+    assert result.status == "complete"
+    assert result.output_text == "done"
+    assert result.reported_model is None
 
 
 def test_invoke_timeout_reports_no_model(tmp_path: Path) -> None:
