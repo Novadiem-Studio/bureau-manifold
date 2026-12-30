@@ -92,7 +92,6 @@ _POST_CODER_PHASES: Final = frozenset(
 
 UNIT_PATCH_NAME: Final = "unit.patch"
 UNKNOWN_PHASE: Final = "bureau-lite run is in a phase this workflow does not own"
-UNDECODABLE_WINDOW: Final = "unit review window diff is not valid text; cannot stage it for review"
 WINDOW_HEAD_MOVED: Final = "worktree HEAD does not match the unit review window head"
 BOUNDARY_HEAD_MOVED: Final = "worktree HEAD does not match the run head at the phase boundary"
 
@@ -237,6 +236,8 @@ class BureauLiteDriver:
         if current.phase == PHASE_PHASE_GATES:
             heartbeat.assert_active()
             gates_ok, gate_summary = self._host.run_local_gates(current, project)
+            # Gates can outlast the lease: no bounce or boundary write from a stale worker.
+            heartbeat.assert_active()
             if not gates_ok:
                 raise _Bounce(
                     f"Fix failing local gate(s):\n{gate_summary}",
@@ -297,14 +298,13 @@ class BureauLiteDriver:
 
         current = self._store.update_run_state(run.id, phase=PHASE_UNIT_REVIEW)
         window_base, window_head = window
-        try:
-            diff_snap = self._git.capture_diff(worktree, base_sha=window_base)
-        except UnicodeDecodeError as exc:
-            # `capture_diff` decodes strictly; a window can hold bytes the scan read lossily
-            # (a non-UTF-8 line a later commit removed). Fail with fixed text, not a bare crash.
-            raise BureauError(UNDECODABLE_WINDOW) from exc
-        if diff_snap.head_sha != window_head:
+        if self._git.read_head_sha(worktree) != window_head:
             raise BureauError(WINDOW_HEAD_MOVED)
+        # The raw reader, never `capture_diff`: diff attributes the coder committed must not hide
+        # the window's lines from the reviewer, and its lossy decode cannot raise.
+        diff_snap = self._git.capture_range_diff(
+            worktree, base_sha=window_base, head_sha=window_head
+        )
 
         route = resolve_role_model(
             self._store.get_routing_snapshot(), runtime=current.runtime, role="cold_reviewer"

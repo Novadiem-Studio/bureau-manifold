@@ -9,14 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import locale
 import subprocess
-import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -54,7 +51,6 @@ from bureau.worker.workflows import bureau_lite
 from bureau.worker.workflows.build_steps import BuildHost
 from bureau.worker.workflows.bureau_lite import (
     BOUNDARY_HEAD_MOVED,
-    UNDECODABLE_WINDOW,
     UNKNOWN_PHASE,
     BureauLiteDriver,
 )
@@ -137,7 +133,6 @@ class _StubGit:
         self.tags_elsewhere: str | None = None
         self.tip_text: str | None = TAGS
         self.unresolvable: set[tuple[str, str]] = set()
-        self.window_diff_error: BaseException | None = None
         self.window_bases: list[str] = []
         self.tip_reads = 0
         self.tag_read_shas: list[str] = []
@@ -175,13 +170,14 @@ class _StubGit:
         return DiffSnapshot(parent, commit.sha, commit.diff_text, "0" * 64, commit.paths)
 
     def capture_diff(self, worktree_path: Path, *, base_sha: str) -> DiffSnapshot:
+        raise AssertionError("bureau-lite reads its window with capture_range_diff")
+
+    def capture_range_diff(self, worktree: Path, *, base_sha: str, head_sha: str) -> DiffSnapshot:
         self.window_bases.append(base_sha)
-        if self.window_diff_error is not None:
-            raise self.window_diff_error
-        lo = self._index(base_sha)
-        text = "".join(c.diff_text for c in self.commits[lo:]) or "diff --git a/x b/x\n"
-        paths = tuple(p for c in self.commits[lo:] for p in c.paths)
-        return DiffSnapshot(base_sha, self.head(), text, "0" * 64, paths)
+        lo, hi = self._index(base_sha), self._index(head_sha)
+        text = "".join(c.diff_text for c in self.commits[lo:hi]) or "diff --git a/x b/x\n"
+        paths = tuple(p for c in self.commits[lo:hi] for p in c.paths)
+        return DiffSnapshot(base_sha, head_sha, text, "0" * 64, paths)
 
     def read_file_at(self, repo_path: Path, *, sha: str, path: str, max_bytes: int) -> str | None:
         assert path == "project-context.md"
@@ -612,12 +608,14 @@ class _Reviewer:
     def __init__(self, decisions: Sequence[str] = ()) -> None:
         self.decisions = list(decisions)
         self.specs: list[SpawnSpec] = []
+        self.patches: list[bytes] = []
         self.on_review: Callable[[], None] | None = None
 
     def invoke(self, spec: SpawnSpec) -> ProviderResult:
         assert spec.role == "cold_reviewer", f"unexpected spawn {spec.role}"
         assert self.decisions, "no cold review was expected here"
         self.specs.append(spec)
+        self.patches.append((spec.cwd / "diff.patch").read_bytes())
         if self.on_review is not None:
             self.on_review()
         decision = self.decisions.pop(0)
@@ -1087,6 +1085,19 @@ def test_lost_lease_before_the_bounce_write_keeps_the_phase(tmp_path: Path) -> N
     assert h.store.phases[-1] == "phase_gates"
 
 
+def test_lost_lease_after_green_gates_writes_no_boundary_phase(tmp_path: Path) -> None:
+    """Green gates; a lease that lapsed while they ran stops the worker before it moves the run
+    to `phase_boundary` (or reaches the boundary at all)."""
+    h = _H(tmp_path, "local_gates")
+    h.commits(["docs/a.md"])
+    with pytest.raises(runner.LeaseLostError):
+        h.drive(_LosesLeaseWhen(lambda: "gates" in h.host.events))
+    assert h.host.events == ["gates"]
+    assert "phase_boundary" not in h.store.phases
+    assert h.store.phases[-1] == "phase_gates"
+    assert h.host.merge_checkpoint_heads == [] and h.store.checkpoints == []
+
+
 def test_lost_lease_before_the_exhaustion_park_opens_no_fork(tmp_path: Path) -> None:
     """The third BLOCKED verdict exhausts the budget; a lapsed lease stops the park."""
     h = _H(tmp_path, "coding", reviews=["BLOCKED"] * 3)
@@ -1210,17 +1221,7 @@ def test_exhaustion_fork_open_stays_in_its_phase(tmp_path: Path) -> None:
     assert h.host.merge_checkpoint_heads == []
 
 
-# --- an undecodable window diff ---------------------------------------------------------------
-
-
-def test_undecodable_window_diff_fails_with_fixed_text(tmp_path: Path) -> None:
-    h = _H(tmp_path, "local_gates", reviews=["APPROVED"])
-    h.commits(["docs/a.md"], ["migrations/0002_atlas.sql"])
-    h.git.window_diff_error = UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "invalid")
-    with pytest.raises(BureauError) as caught:
-        h.drive()
-    assert str(caught.value) == UNDECODABLE_WINDOW
-    assert h.store.spawns == [] and h.store.verdicts == [] and h.unit_patches() == []
+# --- a window holding non-UTF-8 bytes ------------------------------------------------------
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1228,19 +1229,10 @@ def _git(repo: Path, *args: str) -> str:
     return out.stdout.decode("ascii").strip()
 
 
-def test_real_window_with_removed_non_utf8_line_fails_with_fixed_text(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With real git: commit A adds a Latin-1 file, flagged commit B deletes it. Each commit
-    scans (bytes-safe) and the net diff is clean, but the window `A..B` carries the raw byte on
-    a removed line, which `capture_diff` cannot decode."""
-    # Pin Python's default text encoding to UTF-8 (as `test_git_commit_ops.py` pins it), so a
-    # Latin-1 locale cannot decode the byte and pass the test for the wrong reason.
-    real = sys.flags
-    names = [n for n in dir(real) if not n.startswith("_") and not n.startswith("n_")]
-    flags = {n: getattr(real, n) for n in names if n not in ("count", "index")}
-    monkeypatch.setattr(sys, "flags", SimpleNamespace(**{**flags, "utf8_mode": 0}))
-    monkeypatch.setattr(locale, "getencoding", lambda: "utf-8")
+def test_real_window_with_removed_non_utf8_line_is_reviewed_lossily(tmp_path: Path) -> None:
+    """With real git: commit A adds a Latin-1 file, flagged commit B deletes it. The window
+    `A..B` carries the raw byte on a removed line; the raw reader decodes it as U+FFFD, so the
+    window is staged and reviewed (it once failed the run, when the window was read strictly)."""
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "--initial-branch=main")
@@ -1253,6 +1245,7 @@ def test_real_window_with_removed_non_utf8_line_fails_with_fixed_text(
     (repo / "legacy.txt").write_bytes(b"caf\xe9\n")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "a")
+    a_sha = _git(repo, "rev-parse", "HEAD")
     (repo / "legacy.txt").unlink()
     (repo / "src" / "atlas" / "reports").mkdir(parents=True)
     (repo / "src" / "atlas" / "reports" / "summary.py").write_text("X = 1\n", encoding="utf-8")
@@ -1260,11 +1253,59 @@ def test_real_window_with_removed_non_utf8_line_fails_with_fixed_text(
     _git(repo, "commit", "-m", "b")
     head_sha = _git(repo, "rev-parse", "HEAD")
 
+    store, reviewer = _drive_real(tmp_path, repo, base_sha, head_sha, ["APPROVED"])
+
+    assert [s.flagged for s in store.scans] == [False, True]
+    (staged,) = reviewer.patches
+    assert "-caf\ufffd\n" in staged.decode("utf-8")
+    (patch,) = [a for a in store.artifacts if a.name == "unit.patch"]
+    assert patch.content_text.encode("utf-8") == staged
+    assert (patch.git_base_sha, patch.git_head_sha) == (a_sha, head_sha)
+    assert [v.decision for v in store.verdicts] == ["APPROVED"]
+
+
+def test_real_window_is_staged_raw_whatever_its_diff_attributes(tmp_path: Path) -> None:
+    """With real git: flagged commit A adds `pay.py` with S2 lines, then commit B (checked out at
+    HEAD) adds `*.py -diff`. The reviewer reads A's added lines as text, never a base85 binary
+    patch; `capture_diff` honours the attribute and would stage exactly that."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "--initial-branch=main")
+    _git(repo, "config", "user.name", "Worker")
+    _git(repo, "config", "user.email", "worker@bureau.invalid")
+    (repo / "project-context.md").write_text(TAGS, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    (repo / "pay.py").write_text("import stripe\n\nstripe.charge(amount)\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "pay")
+    (repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "hide python diffs")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    store, reviewer = _drive_real(tmp_path, repo, base_sha, head_sha, ["APPROVED"])
+
+    assert [s.surfaces for s in store.scans] == [("S2",), ()]
+    (staged,) = reviewer.patches
+    text = staged.decode("utf-8")
+    assert "+import stripe\n" in text and "+stripe.charge(amount)\n" in text
+    assert "GIT binary patch" not in text and "Binary files" not in text
+    (patch,) = [a for a in store.artifacts if a.name == "unit.patch"]
+    assert patch.content_text.encode("utf-8") == staged
+    assert (patch.git_base_sha, patch.git_head_sha) == (base_sha, head_sha)
+
+
+def _drive_real(
+    tmp_path: Path, repo: Path, base_sha: str, head_sha: str, reviews: Sequence[str]
+) -> tuple[_StubStore, _Reviewer]:
+    """Drive a `local_gates` run over `repo` with real git and the scripted reviewer."""
     store = _StubStore(
         _run("local_gates", worktree_path=str(repo), base_sha=base_sha, head_sha=head_sha)
     )
     host = _StubHost(store, _StubGit())
-    reviewer = _Reviewer()
+    reviewer = _Reviewer(reviews)
     stage_root = tmp_path / "stage"
     stage_root.mkdir()
     real_git = GitWorktreeManager(
@@ -1277,8 +1318,5 @@ def test_real_window_with_removed_non_utf8_line_fails_with_fixed_text(
         stage_root,
         cast(BuildHost, host),
     )
-    with pytest.raises(BureauError) as caught:
-        driver.drive(store.run, PROJECT, _Heartbeat())
-    assert str(caught.value) == UNDECODABLE_WINDOW
-    assert [s.flagged for s in store.scans] == [False, True]
-    assert store.spawns == [] and store.verdicts == []
+    driver.drive(store.run, PROJECT, _Heartbeat())
+    return store, reviewer

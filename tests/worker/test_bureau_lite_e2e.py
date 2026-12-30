@@ -100,6 +100,7 @@ class _ScriptedLiteProvider:
     def __init__(self, passes: Sequence[Sequence[Commit]], reviews: Sequence[str] = ()) -> None:
         self.passes = [list(p) for p in passes]
         self.reviews = list(reviews)
+        self.patches: list[bytes] = []  # each staged `diff.patch`, as the reviewer read it
 
     def invoke(self, spec: SpawnSpec) -> ProviderResult:
         if spec.role == "mage":
@@ -118,6 +119,7 @@ class _ScriptedLiteProvider:
             assert spec.isolated is True and spec.read_only is True
             assert self.reviews, "no cold review was expected here"
             decision = self.reviews.pop(0)
+            self.patches.append((spec.cwd / "diff.patch").read_bytes())
             files = {
                 name: hashlib.sha256((spec.cwd / name).read_bytes()).hexdigest()
                 for name in ("diff.patch", "task.md")
@@ -617,6 +619,40 @@ def test_blocked_window_rereviews_same_base(store: PostgresStore, tmp_path: Path
         assert art is not None and art.name == "unit.patch"
         windows.append((art.git_base_sha, art.git_head_sha))
     assert windows == [(start, first), (start, fix)]
+
+
+# `pay.py` is flagged by its S2 lines only; a later commit in the same pass hides `.py` diffs
+# behind HEAD's `.gitattributes`, and `logo.bin` holds a NUL that Postgres text cannot store.
+PAY: Commit = {
+    "pay.py": "import stripe\n\nstripe.charge(amount)\n",
+    "logo.bin": "\x89PNG\x00\x01\n",
+}
+HIDE_PY: Commit = {".gitattributes": "*.py -diff\n"}
+
+
+def test_window_is_reviewed_as_text_whatever_head_attributes_say(
+    store: PostgresStore, tmp_path: Path
+) -> None:
+    """The cold reviewer and the saved `unit.patch` both hold `pay.py`'s added lines as text,
+    not the base85 binary patch HEAD's `*.py -diff` gives an attribute-honouring diff."""
+    provider = _ScriptedLiteProvider([[PAY, HIDE_PY]], reviews=["APPROVED"])
+    f = _full(store, tmp_path, provider)
+    run, commits = _park_at_merge(f)
+
+    start, pay, hide = commits
+    flagged = {s.commit_sha for s in store.list_commit_scans(run.id) if s.flagged}
+    assert flagged == {pay}
+    (staged,) = provider.patches
+    text = staged.decode("utf-8")
+    assert "+import stripe\n" in text and "+stripe.charge(amount)\n" in text
+    assert "GIT binary patch" not in text
+    (verdict,) = store.list_verdicts(run.id)
+    assert verdict.decision == "APPROVED" and verdict.artifact_version_id is not None
+    window = store.get_artifact_by_id(verdict.artifact_version_id)
+    assert window is not None and window.name == "unit.patch"
+    assert (window.git_base_sha, window.git_head_sha) == (start, hide)
+    assert window.content_text.encode("utf-8") == staged
+    assert verdict.diff_sha == hashlib.sha256(staged).hexdigest()
 
 
 @pytest.mark.parametrize("decision", ["retry", "cancel"])

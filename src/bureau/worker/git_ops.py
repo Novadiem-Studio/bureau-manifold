@@ -293,6 +293,42 @@ class GitWorktreeManager:
             changed_paths=changed_paths,
         )
 
+    def capture_range_diff(self, worktree: Path, *, base_sha: str, head_sha: str) -> DiffSnapshot:
+        """The diff `base_sha..head_sha`, read the way `capture_commit_diff` reads one commit:
+        `_RAW_DIFF_FLAGS`, bytes decoded as UTF-8 with `errors="replace"`, no newline
+        translation, NUL-separated names.
+
+        This is the patch a cold reviewer reads, so a coder-committed `*.py -diff` (or a
+        textconv or external diff driver) must not turn added lines into a base85 binary patch
+        the reviewer cannot read. `--text` prints a real binary file's bytes as lines too, so a
+        NUL becomes U+FFFD: Postgres text cannot store NUL, and the staged patch and the saved
+        artifact must be the same text.
+        """
+        resolved: list[str] = []
+        for sha in (base_sha, head_sha):
+            out = _git(["rev-parse", "--verify", f"{sha}^{{commit}}"], cwd=worktree)
+            resolved.append(out.strip())
+        base, head = resolved
+        diff_text = (
+            _git_bytes(["diff", *_RAW_DIFF_FLAGS, "--binary", base, head], cwd=worktree)
+            .decode("utf-8", errors="replace")
+            .replace("\0", "\ufffd")
+        )
+        names_raw = _git_bytes(
+            ["diff", *_RAW_DIFF_FLAGS, "--name-only", "-z", base, head], cwd=worktree
+        )
+        changed_paths = tuple(
+            p.decode("utf-8", errors="replace") for p in names_raw.split(b"\0") if p
+        )
+        diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+        return DiffSnapshot(
+            base_sha=base,
+            head_sha=head,
+            diff_text=diff_text,
+            diff_sha=diff_sha,
+            changed_paths=changed_paths,
+        )
+
     def read_file_at(self, repo_path: Path, *, sha: str, path: str, max_bytes: int) -> str | None:
         """The text of `path` at commit `sha` in a worktree or a bare mirror.
 

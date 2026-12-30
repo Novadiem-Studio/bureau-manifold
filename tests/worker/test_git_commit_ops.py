@@ -7,6 +7,7 @@ and the `code-review` target diff in the bare mirror (run-local C2a).
 
 from __future__ import annotations
 
+import hashlib
 import locale
 import os
 import subprocess
@@ -207,6 +208,60 @@ def test_later_diff_attributes_cannot_unflag_an_earlier_commit(tmp_path: Path, h
     assert snap.changed_paths == ("pay.py",)
     assert "+stripe.charge(amount)" in snap.diff_text
     assert scan_commit(risky, snap.changed_paths, snap.diff_text, ()).surfaces == ("S2",)
+
+
+@pytest.mark.parametrize("hider", sorted(_DIFF_HIDERS))
+def test_range_diff_attributes_cannot_hide_the_window(tmp_path: Path, hider: str) -> None:
+    """The reviewed window `base..HEAD` shows `pay.py`'s added lines as text, though HEAD's
+    `.gitattributes` (and repo config) hides them from `capture_diff`."""
+    attributes, config = _DIFF_HIDERS[hider]
+    repo = _init_repo(tmp_path / "work")
+    base = _commit(repo, "base")
+    (repo / "pay.py").write_text(PAY_SOURCE, encoding="utf-8")
+    _commit(repo, "add pay")
+    (repo / ".gitattributes").write_text(attributes, encoding="utf-8")
+    head = _commit(repo, "hide python diffs")
+    for key, value in config.items():
+        _git(["config", key, value], repo)
+    manager = _manager(tmp_path, tmp_path / "unused")
+    # The premise: the attribute-honouring reader loses the lines.
+    assert "+stripe.charge(amount)" not in manager.capture_diff(repo, base_sha=base).diff_text
+
+    snap = manager.capture_range_diff(repo, base_sha=base, head_sha=head)
+
+    assert (snap.base_sha, snap.head_sha) == (base, head)
+    assert snap.changed_paths == (".gitattributes", "pay.py")
+    assert "+import stripe\n" in snap.diff_text and "+stripe.charge(amount)\n" in snap.diff_text
+    assert "GIT binary patch" not in snap.diff_text
+
+
+def test_range_diff_is_lossy_text_without_newline_translation_or_nul(tmp_path: Path) -> None:
+    """Latin-1 bytes become U+FFFD, a CR stays a CR, and a NUL becomes U+FFFD (Postgres text
+    cannot hold one); `diff_sha` is the SHA-256 of the returned text."""
+    repo = _init_repo(tmp_path / "work")
+    base = _commit(repo, "base")
+    _stage_blob(repo, b"legacy.txt", b"caf\xe9\r\nend\n")
+    _stage_blob(repo, b"logo.bin", b"\x89PNG\x00\x01\n")
+    _git(["commit", "-m", "add files"], repo)
+    head = _git(["rev-parse", "HEAD"], repo).strip()
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    snap = manager.capture_range_diff(repo, base_sha=base, head_sha=head)
+
+    assert "+caf\ufffd\r\n" in snap.diff_text
+    assert "\0" not in snap.diff_text
+    assert "+\ufffdPNG\ufffd\x01\n" in snap.diff_text
+    assert snap.changed_paths == ("legacy.txt", "logo.bin")
+    assert snap.diff_sha == hashlib.sha256(snap.diff_text.encode("utf-8")).hexdigest()
+
+
+def test_range_diff_unknown_commit_raises_git_error(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "work")
+    base = _commit(repo, "base")
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    with pytest.raises(GitOperationError):
+        manager.capture_range_diff(repo, base_sha=base, head_sha="0" * 40)
 
 
 @pytest.mark.parametrize("hider", sorted(_DIFF_HIDERS))
