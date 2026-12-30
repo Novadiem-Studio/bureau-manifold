@@ -58,6 +58,7 @@ from bureau.worker.workflows.bureau_lite import (
     UNKNOWN_PHASE,
     BureauLiteDriver,
 )
+from bureau.worker.workflows.planning import Heartbeat
 
 NOW = datetime(2026, 12, 29, tzinfo=UTC)
 BASE = "b" * 40
@@ -665,8 +666,8 @@ class _H:
         self.store.run = replace(self.store.run, head_sha=self.git.head())
         return shas
 
-    def drive(self) -> None:
-        self.driver.drive(self.store.run, PROJECT, _Heartbeat())
+    def drive(self, heartbeat: Heartbeat | None = None) -> None:
+        self.driver.drive(self.store.run, PROJECT, heartbeat or _Heartbeat())
 
     def roles(self) -> list[str]:
         return [s.role for s in self.store.spawns]
@@ -807,6 +808,7 @@ def test_unresolvable_verdict_range_covers_nothing(tmp_path: Path) -> None:
         "awaiting_human",
         "awaiting_boundary_adjudication",
     )
+    assert h.host.merge_checkpoint_heads == []
 
 
 def test_resume_in_unit_review_rescans_and_reviews(tmp_path: Path) -> None:
@@ -846,6 +848,7 @@ def test_blocked_exhaustion_parks_at_awaiting_adjudication(tmp_path: Path) -> No
     assert [o.option_key for o in cp.options] == ["retry", "cancel"]
     assert "after 3 coder attempt(s)" in cp.question
     assert (h.store.run.status, h.store.run.phase) == ("awaiting_human", "awaiting_adjudication")
+    assert h.host.merge_checkpoint_heads == []
 
 
 def test_red_gates_bounce_with_the_gate_summary(tmp_path: Path) -> None:
@@ -881,6 +884,7 @@ def test_dirty_tree_exhaustion_parks_with_its_own_question(tmp_path: Path) -> No
     assert (h.store.run.status, h.store.run.phase) == ("awaiting_human", "awaiting_adjudication")
     assert h.roles().count("mage") == 3
     assert h.store.phases.count("coding") == 2
+    assert h.host.merge_checkpoint_heads == []
 
 
 def test_coding_resume_rebuilds_feedback_from_stored_state(tmp_path: Path) -> None:
@@ -913,7 +917,7 @@ def test_boundary_refusal_shape(tmp_path: Path) -> None:
         "awaiting_human",
         "awaiting_boundary_adjudication",
     )
-    assert not any(c.kind == "external_action" for c in h.store.checkpoints)
+    assert h.host.merge_checkpoint_heads == []
     assert h.store.spawns == []
 
 
@@ -928,6 +932,7 @@ def test_gate_commit_past_the_stored_head_fails_the_boundary(tmp_path: Path) -> 
         h.drive()
     assert str(caught.value) == BOUNDARY_HEAD_MOVED
     assert h.store.checkpoints == [] and h.store.spawns == []
+    assert h.host.merge_checkpoint_heads == []
 
 
 GATED_PROJECT = replace(
@@ -1016,6 +1021,35 @@ def test_close_phase_passes_on_full_coverage(tmp_path: Path) -> None:
     assert h.store.checkpoints == [] and h.store.phases == []
 
 
+def test_lost_lease_after_a_passing_boundary_opens_no_merge_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As in `build-review-cold`, the heartbeat is checked between a passing boundary and the
+    merge checkpoint: the lease is lost only once `close_phase` has returned True."""
+    h = _H(tmp_path, "phase_boundary")
+    (c1,) = h.commits(["docs/a.md"])
+    h.store.record_commit_scan(run_id=7, commit_sha=c1, surfaces=(), risk_tags=())
+    boundary_passed: list[bool] = []
+    real_close_phase = h.driver.close_phase
+
+    def close_phase(run: Run, project: Project) -> bool:
+        passed = real_close_phase(run, project)
+        boundary_passed.append(passed)
+        return passed
+
+    class _LosesLeaseAfterBoundary:
+        def assert_active(self) -> None:
+            if boundary_passed == [True]:
+                raise runner.LeaseLostError("lease lost after the boundary")
+
+    monkeypatch.setattr(h.driver, "close_phase", close_phase)
+    with pytest.raises(runner.LeaseLostError):
+        h.drive(_LosesLeaseAfterBoundary())
+    assert boundary_passed == [True]
+    assert h.host.merge_checkpoint_heads == []
+    assert h.store.checkpoints == []
+
+
 # --- the two forks ----------------------------------------------------------------------------
 
 
@@ -1066,6 +1100,7 @@ def test_boundary_fork_open_stays_in_its_phase(tmp_path: Path) -> None:
         "awaiting_boundary_adjudication",
     )
     assert h.store.spawns == [] and h.host.events == []
+    assert h.host.merge_checkpoint_heads == []
 
 
 def test_boundary_cancel_closes_without_spawning(tmp_path: Path) -> None:
@@ -1075,6 +1110,7 @@ def test_boundary_cancel_closes_without_spawning(tmp_path: Path) -> None:
     h.drive()
     assert h.store.run.phase == "cancelled"
     assert h.store.spawns == [] and h.host.events == []
+    assert h.host.merge_checkpoint_heads == []
 
 
 def test_exhaustion_retry_resumes_coding(tmp_path: Path) -> None:
@@ -1100,6 +1136,7 @@ def test_exhaustion_fork_open_stays_in_its_phase(tmp_path: Path) -> None:
     assert h.host.park_phases == ["awaiting_adjudication"]
     assert h.store.run.phase == "awaiting_adjudication"
     assert h.store.spawns == []
+    assert h.host.merge_checkpoint_heads == []
 
 
 # --- an undecodable window diff ---------------------------------------------------------------

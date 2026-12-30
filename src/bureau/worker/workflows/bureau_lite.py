@@ -213,6 +213,7 @@ class BureauLiteDriver:
 
             if not passed:
                 return
+            heartbeat.assert_active()
             # Binds the latest `diff.patch`, saved by the coder pass at this HEAD; no full
             # `base..HEAD` review runs (D-13).
             self._host.open_merge_checkpoint(current, project)
