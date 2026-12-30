@@ -8,6 +8,7 @@ and the `code-review` target diff in the bare mirror (run-local C2a).
 from __future__ import annotations
 
 import locale
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from bureau.exceptions import InvalidRequestError
-from bureau.rules.risk_surfaces import classify_risk_surfaces
+from bureau.rules.risk_surfaces import classify_risk_surfaces, scan_commit
 from bureau.worker.git_ops import GitOperationError, GitWorktreeManager
 
 GITHUB_REPO = "acme-org/atlas-service"
@@ -168,6 +169,115 @@ def test_rename_yields_both_paths(tmp_path: Path) -> None:
     assert sorted(snap.changed_paths) == ["migrations/new_name.py", "src/old_name.py"]
     assert "rename from" not in snap.diff_text
     assert "deleted file mode" in snap.diff_text and "new file mode" in snap.diff_text
+
+
+PAY_SOURCE = "import stripe\n\nstripe.charge(amount)\n"
+
+# Each hides a `.py` file's added lines from a plain `git diff`: `-diff` makes it a binary
+# patch, a `true` textconv blanks both sides, a `true` external diff prints nothing.
+_DIFF_HIDERS = {
+    "minus-diff": ("*.py -diff\n", {}),
+    "textconv": ("*.py diff=hide\n", {"diff.hide.textconv": "true"}),
+    "ext-diff": ("*.py diff=hide\n", {"diff.hide.command": "true"}),
+}
+
+
+@pytest.mark.parametrize("hider", sorted(_DIFF_HIDERS))
+def test_later_diff_attributes_cannot_unflag_an_earlier_commit(tmp_path: Path, hider: str) -> None:
+    """Commit A's risk is in its added lines only; commit B, checked out after it, tries to
+    hide them through `.gitattributes` (and repo config). The scan of A still flags S2."""
+    attributes, config = _DIFF_HIDERS[hider]
+    repo = _init_repo(tmp_path / "work")
+    _commit(repo, "base")
+    (repo / "pay.py").write_text(PAY_SOURCE, encoding="utf-8")
+    risky = _commit(repo, "add pay")
+    (repo / ".gitattributes").write_text(attributes, encoding="utf-8")
+    hider_sha = _commit(repo, "hide python diffs")
+    for key, value in config.items():
+        _git(["config", key, value], repo)
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    # Neither path is a risk path: only the content rule can flag A, and B flags nothing.
+    assert classify_risk_surfaces(("pay.py",), "") == ()
+    snap_b = manager.capture_commit_diff(repo, hider_sha)
+    assert classify_risk_surfaces(snap_b.changed_paths, snap_b.diff_text) == ()
+
+    snap = manager.capture_commit_diff(repo, risky)
+
+    assert snap.changed_paths == ("pay.py",)
+    assert "+stripe.charge(amount)" in snap.diff_text
+    assert scan_commit(risky, snap.changed_paths, snap.diff_text, ()).surfaces == ("S2",)
+
+
+@pytest.mark.parametrize("hider", sorted(_DIFF_HIDERS))
+def test_mirror_diff_attributes_cannot_hide_a_target(tmp_path: Path, hider: str) -> None:
+    """The bare mirror's own attributes and config cannot blank the target's added lines."""
+    attributes, config = _DIFF_HIDERS[hider]
+    origin, seed = _origin_with_seed(tmp_path, "context\n")
+    _git(["checkout", "-b", TARGET_BRANCH], seed)
+    (seed / "pay.py").write_text(PAY_SOURCE, encoding="utf-8")
+    _commit(seed, "add pay")
+    _git(["push", "origin", f"HEAD:refs/heads/{TARGET_BRANCH}"], seed)
+    manager = _manager(tmp_path, origin)
+    mirror = manager.ensure_mirror(GITHUB_REPO)
+    (mirror / "info").mkdir(exist_ok=True)
+    (mirror / "info" / "attributes").write_text(attributes, encoding="utf-8")
+    for key, value in config.items():
+        _git(["config", key, value], mirror)
+
+    snap = manager.capture_target_diff(
+        github_repo=GITHUB_REPO,
+        base_branch="main",
+        target_branch=TARGET_BRANCH,
+        target_pr_number=None,
+    )
+
+    assert snap.changed_paths == ("pay.py",)
+    assert "+stripe.charge(amount)" in snap.diff_text
+
+
+def _commit_at(repo: Path, message: str, date: str) -> str:
+    env = {**os.environ, "GIT_COMMITTER_DATE": date, "GIT_AUTHOR_DATE": date}
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "-m", message],
+        cwd=str(repo),
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    return _git(["rev-parse", "HEAD"], repo).strip()
+
+
+def test_list_commits_is_topological_under_skewed_dates(tmp_path: Path) -> None:
+    """P (2040) has children C1 (2030) and D1 (2000); D2 (2035) sits on D1 and M merges C1
+    and D2. A date-ordered walk emits P after D1; every parent must come before its child."""
+    repo = _init_repo(tmp_path / "work")
+    base = _commit(repo, "base")
+    _commit_at(repo, "P", "2040-01-01T00:00:00Z")
+    _git(["checkout", "-b", "side"], repo)
+    _commit_at(repo, "D1", "2000-01-01T00:00:00Z")
+    _commit_at(repo, "D2", "2035-01-01T00:00:00Z")
+    _git(["checkout", "main"], repo)
+    _commit_at(repo, "C1", "2030-01-01T00:00:00Z")
+    env = {**os.environ, "GIT_COMMITTER_DATE": "2045-01-01T00:00:00Z"}
+    subprocess.run(
+        ["git", "merge", "--no-ff", "--no-edit", "side"],
+        cwd=str(repo),
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    head = _git(["rev-parse", "HEAD"], repo).strip()
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    listed = manager.list_commits(repo, base_sha=base, head_sha=head)
+
+    assert len(listed) == 5 and listed[-1] == head
+    position = {sha: i for i, sha in enumerate(listed)}
+    for sha in listed:
+        for parent in _git(["rev-list", "--parents", "-n", "1", sha], repo).split()[1:]:
+            if parent in position:
+                assert position[parent] < position[sha]
 
 
 def test_unknown_commit_raises_git_error(tmp_path: Path) -> None:

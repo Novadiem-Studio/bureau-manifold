@@ -78,6 +78,11 @@ def _text_mode_decode(data: bytes, *, errors: str = "strict") -> str:
     return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
+# Read every line as text, whatever `.gitattributes` or config says (`-diff`, `binary`,
+# `diff=<driver>` with a textconv or external command), and never detect renames.
+_RAW_DIFF_FLAGS = ("--text", "--no-textconv", "--no-ext-diff", "--no-renames")
+
+
 def _git_bytes(
     args: list[str], *, cwd: Path | None = None, timeout_seconds: float = 120.0
 ) -> bytes:
@@ -241,8 +246,11 @@ class GitWorktreeManager:
         )
 
     def list_commits(self, worktree: Path, *, base_sha: str, head_sha: str) -> tuple[str, ...]:
-        """Commits in `(base_sha, head_sha]`, oldest first."""
-        out = _git(["rev-list", "--reverse", f"{base_sha}..{head_sha}"], cwd=worktree)
+        """Commits in `(base_sha, head_sha]`, oldest first: every parent before its children,
+        whatever the commit dates say (`--topo-order`; the default walk follows dates)."""
+        out = _git(
+            ["rev-list", "--topo-order", "--reverse", f"{base_sha}..{head_sha}"], cwd=worktree
+        )
         return tuple(line.strip() for line in out.splitlines() if line.strip())
 
     def capture_commit_diff(self, worktree: Path, commit_sha: str) -> DiffSnapshot:
@@ -258,16 +266,20 @@ class GitWorktreeManager:
         lost. Text mode would also turn a lone CR inside an added line into a new line without
         its leading `+`, hiding whatever follows from the diff rules. `replace` (not
         `surrogateescape`) keeps `diff_text` encodable, so `diff_sha` and later writes work.
+
+        `_RAW_DIFF_FLAGS` also ignores diff attributes, which git reads from the checked-out
+        tree: a coder-committed `*.py -diff` (or a textconv or external diff driver) would
+        otherwise hide every added line of an earlier commit from the S1..S5 content rules.
         """
         head_sha = _git(["rev-parse", "--verify", f"{commit_sha}^{{commit}}"], cwd=worktree)
         head_sha = head_sha.strip()
         base_sha = _git(["rev-parse", "--verify", f"{head_sha}^1"], cwd=worktree).strip()
         diff_text = _git_bytes(
-            ["diff", "--binary", "--no-renames", base_sha, head_sha], cwd=worktree
+            ["diff", *_RAW_DIFF_FLAGS, "--binary", base_sha, head_sha], cwd=worktree
         ).decode("utf-8", errors="replace")
         # NUL-separated, so a path with unusual characters is not returned quoted.
         names_raw = _git_bytes(
-            ["diff", "--name-only", "-z", "--no-renames", base_sha, head_sha], cwd=worktree
+            ["diff", *_RAW_DIFF_FLAGS, "--name-only", "-z", base_sha, head_sha], cwd=worktree
         )
         changed_paths = tuple(
             p.decode("utf-8", errors="replace") for p in names_raw.split(b"\0") if p
@@ -350,6 +362,8 @@ class GitWorktreeManager:
         is; refusing it is the caller's call. Decoded as `capture_commit_diff` does, so a
         non-UTF-8 target is reviewed rather than refused, and with `--no-renames` on both calls
         so a rename lists both paths and `diff_sha` does not depend on the host's `diff.renames`.
+        The same `_RAW_DIFF_FLAGS`, so the reviewed target cannot hide its lines behind its own
+        diff attributes.
         """
         if (target_branch is None) == (target_pr_number is None):
             raise InvalidRequestError("exactly one review target is required")
@@ -373,10 +387,11 @@ class GitWorktreeManager:
         ).strip()
         merge_base = _git(["merge-base", base_tip, target_sha], cwd=mirror_path).strip()
         diff_text = _git_bytes(
-            ["diff", "--binary", "--no-renames", merge_base, target_sha], cwd=mirror_path
+            ["diff", *_RAW_DIFF_FLAGS, "--binary", merge_base, target_sha], cwd=mirror_path
         ).decode("utf-8", errors="replace")
         names_raw = _git_bytes(
-            ["diff", "--name-only", "-z", "--no-renames", merge_base, target_sha], cwd=mirror_path
+            ["diff", *_RAW_DIFF_FLAGS, "--name-only", "-z", merge_base, target_sha],
+            cwd=mirror_path,
         )
         changed_paths = tuple(
             p.decode("utf-8", errors="replace") for p in names_raw.split(b"\0") if p
