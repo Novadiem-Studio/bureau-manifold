@@ -117,9 +117,15 @@ _CONFIG_ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 _CONFIG_ENV_KEYS = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_DIFF_OPTS")
 
 
-def _config_free_env() -> dict[str, str]:
-    """The process environment with no system or global config file and no config or diff
-    options passed through the environment."""
+def _isolated_env() -> dict[str, str]:
+    """The process environment with no system or global config file, no config or diff options
+    passed through the environment, and replace objects off.
+
+    `refs/replace/*` is written from a linked worktree as easily as config and shared the same
+    way, through the bare mirror: `git replace <risky blob> <benign blob>` would make every read
+    of the risky blob return the benign one, and a replaced commit would rewrite the history
+    `rev-list` walks and the parent `<sha>^1` names.
+    """
     env = {
         k: v
         for k, v in os.environ.items()
@@ -128,14 +134,27 @@ def _config_free_env() -> dict[str, str]:
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
+
+
+def _isolated_git_bytes(args: list[str], *, cwd: Path) -> bytes:
+    """`_git_bytes` under `_isolated_env`: for every read that feeds the risk scan, phase
+    coverage, the context file or a stored review patch (commit lists, SHA resolution, blobs)."""
+    return _git_bytes(args, cwd=cwd, env=_isolated_env())
+
+
+def _isolated_git(args: list[str], *, cwd: Path) -> str:
+    """`_isolated_git_bytes` decoded as `_git` decodes."""
+    return _text_mode_decode(_isolated_git_bytes(args, cwd=cwd))
 
 
 def _raw_diff_bytes(args: list[str], *, cwd: Path) -> bytes:
     """`git diff <args>` read the same way whatever the repo, the host or the coder configured.
 
     Invariant: these reads ignore system and global config (`GIT_CONFIG_NOSYSTEM`,
-    `GIT_CONFIG_GLOBAL` at the null device), override repo config (a coder can write it from a
+    `GIT_CONFIG_GLOBAL` at the null device) and replace objects (`_isolated_env`), override
+    repo config (a coder can write it from a
     linked worktree, it is shared through the bare mirror, and no diff or clean-tree check
     shows it) with `_RAW_DIFF_FLAGS` and `_RAW_DIFF_CONFIG`, and ignore `.gitattributes`. No
     added or removed line and no changed path can be hidden or reshaped by any of them.
@@ -147,7 +166,7 @@ def _raw_diff_bytes(args: list[str], *, cwd: Path) -> bytes:
         ["diff", *_RAW_DIFF_FLAGS, *args],
         cwd=cwd,
         config=_RAW_DIFF_CONFIG,
-        env=_config_free_env(),
+        env=_isolated_env(),
     )
 
 
@@ -333,7 +352,7 @@ class GitWorktreeManager:
     def list_commits(self, worktree: Path, *, base_sha: str, head_sha: str) -> tuple[str, ...]:
         """Commits in `(base_sha, head_sha]`, oldest first: every parent before its children,
         whatever the commit dates say (`--topo-order`; the default walk follows dates)."""
-        out = _git(
+        out = _isolated_git(
             ["rev-list", "--topo-order", "--reverse", f"{base_sha}..{head_sha}"], cwd=worktree
         )
         return tuple(line.strip() for line in out.splitlines() if line.strip())
@@ -358,9 +377,10 @@ class GitWorktreeManager:
         before every `+`, would otherwise hide every added line of an earlier commit from the
         S1..S5 content rules.
         """
-        head_sha = _git(["rev-parse", "--verify", f"{commit_sha}^{{commit}}"], cwd=worktree)
-        head_sha = head_sha.strip()
-        base_sha = _git(["rev-parse", "--verify", f"{head_sha}^1"], cwd=worktree).strip()
+        head_sha = _isolated_git(
+            ["rev-parse", "--verify", f"{commit_sha}^{{commit}}"], cwd=worktree
+        ).strip()
+        base_sha = _isolated_git(["rev-parse", "--verify", f"{head_sha}^1"], cwd=worktree).strip()
         diff_text = _raw_diff_bytes(["--binary", base_sha, head_sha], cwd=worktree).decode(
             "utf-8", errors="replace"
         )
@@ -391,7 +411,7 @@ class GitWorktreeManager:
         """
         resolved: list[str] = []
         for sha in (base_sha, head_sha):
-            out = _git(["rev-parse", "--verify", f"{sha}^{{commit}}"], cwd=worktree)
+            out = _isolated_git(["rev-parse", "--verify", f"{sha}^{{commit}}"], cwd=worktree)
             resolved.append(out.strip())
         base, head = resolved
         diff_text = _storable_patch_text(_raw_diff_bytes(["--binary", base, head], cwd=worktree))
@@ -416,9 +436,11 @@ class GitWorktreeManager:
         not UTF-8, raises `InvalidRequestError` with fixed text. The blob is read as bytes and
         decoded strictly as UTF-8 whatever the locale, with no newline translation.
         """
-        commit = _git(["rev-parse", "--verify", f"{sha}^{{commit}}"], cwd=repo_path).strip()
+        commit = _isolated_git(
+            ["rev-parse", "--verify", f"{sha}^{{commit}}"], cwd=repo_path
+        ).strip()
         # Bytes, compared exactly: text mode would turn a CR in a name into a newline.
-        listing = _git_bytes(
+        listing = _isolated_git_bytes(
             ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path],
             cwd=repo_path,
         )
@@ -434,10 +456,10 @@ class GitWorktreeManager:
         obj_type, obj_id = entry
         if obj_type != "blob":
             raise InvalidRequestError("path is not a file at that commit")
-        size = int(_git(["cat-file", "-s", obj_id], cwd=repo_path).strip())
+        size = int(_isolated_git(["cat-file", "-s", obj_id], cwd=repo_path).strip())
         if size > max_bytes:
             raise InvalidRequestError("file is larger than the read limit")
-        blob = _git_bytes(["cat-file", "blob", obj_id], cwd=repo_path)
+        blob = _isolated_git_bytes(["cat-file", "blob", obj_id], cwd=repo_path)
         try:
             return blob.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -453,7 +475,7 @@ class GitWorktreeManager:
         are never updated by later fetches, so a bare branch name could resolve a stale tip.
         """
         mirror_path = self.ensure_mirror(github_repo)
-        tip_sha = _git(
+        tip_sha = _isolated_git(
             ["rev-parse", "--verify", f"refs/remotes/origin/{base_branch}^{{commit}}"],
             cwd=mirror_path,
         ).strip()
@@ -494,14 +516,14 @@ class GitWorktreeManager:
             )
         else:
             target_ref = f"refs/remotes/origin/{target_branch}"
-        base_tip = _git(
+        base_tip = _isolated_git(
             ["rev-parse", "--verify", f"refs/remotes/origin/{base_branch}^{{commit}}"],
             cwd=mirror_path,
         ).strip()
-        target_sha = _git(
+        target_sha = _isolated_git(
             ["rev-parse", "--verify", f"{target_ref}^{{commit}}"], cwd=mirror_path
         ).strip()
-        merge_base = _git(["merge-base", base_tip, target_sha], cwd=mirror_path).strip()
+        merge_base = _isolated_git(["merge-base", base_tip, target_sha], cwd=mirror_path).strip()
         diff_text = _storable_patch_text(
             _raw_diff_bytes(["--binary", merge_base, target_sha], cwd=mirror_path)
         )

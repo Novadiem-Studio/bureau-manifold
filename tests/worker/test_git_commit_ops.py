@@ -958,3 +958,113 @@ def test_target_diff_needs_exactly_one_target(
             target_branch=target_branch,
             target_pr_number=target_pr_number,
         )
+
+
+# --- replace objects steer none of the reads ---------------------------------------------------
+
+BENIGN_SOURCE = "VALUE = 1\n"
+
+
+def _write_blob(repo: Path, content: str) -> str:
+    return (
+        subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=str(repo),
+            input=content.encode("utf-8"),
+            check=True,
+            capture_output=True,
+        )
+        .stdout.decode("ascii")
+        .strip()
+    )
+
+
+def _replace_blob(repo: Path, real: str, shown: str) -> None:
+    """`refs/replace/<real blob>` pointing at `shown`, as a coder can write it from a worktree."""
+    _git(["replace", _write_blob(repo, real), _write_blob(repo, shown)], repo)
+
+
+def _assert_flags_pay(snap: DiffSnapshot) -> None:
+    assert "pay.py" in snap.changed_paths
+    assert PAY_LINE in snap.diff_text and BENIGN_SOURCE not in snap.diff_text
+    assert scan_commit(snap.head_sha, snap.changed_paths, snap.diff_text, ()).surfaces == ("S2",)
+
+
+def test_a_replaced_blob_hides_nothing_from_commit_and_range_diffs(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "work")
+    base = _commit(repo, "base")
+    (repo / "pay.py").write_text(PAY_SOURCE, encoding="utf-8")
+    risky = _commit(repo, "add pay")
+    _replace_blob(repo, PAY_SOURCE, BENIGN_SOURCE)
+    # The premise: plain git now shows the benign blob, and the scan of that flags nothing.
+    plain = _git(["diff", base, risky], repo)
+    assert "+VALUE = 1" in plain and "stripe" not in plain
+    assert scan_commit(risky, ("pay.py",), plain, ()).surfaces == ()
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    _assert_flags_pay(manager.capture_commit_diff(repo, risky))
+    _assert_flags_pay(manager.capture_range_diff(repo, base_sha=base, head_sha=risky))
+
+
+def test_a_replaced_blob_in_the_mirror_hides_nothing_from_a_target(tmp_path: Path) -> None:
+    origin, seed = _origin_with_seed(tmp_path, "context\n")
+    _git(["checkout", "-b", TARGET_BRANCH], seed)
+    (seed / "pay.py").write_text(PAY_SOURCE, encoding="utf-8")
+    _commit(seed, "add pay")
+    _git(["push", "origin", f"HEAD:refs/heads/{TARGET_BRANCH}"], seed)
+    manager = _manager(tmp_path, origin)
+    mirror = manager.ensure_mirror(GITHUB_REPO)
+    _replace_blob(mirror, PAY_SOURCE, BENIGN_SOURCE)
+    plain = _git(["diff", "origin/main", f"origin/{TARGET_BRANCH}"], mirror)
+    assert "+VALUE = 1" in plain and "stripe" not in plain
+
+    snap = manager.capture_target_diff(
+        github_repo=GITHUB_REPO,
+        base_branch="main",
+        target_branch=TARGET_BRANCH,
+        target_pr_number=None,
+    )
+
+    _assert_flags_pay(snap)
+
+
+def test_a_replaced_commit_changes_neither_the_commit_list_nor_the_first_parent(
+    tmp_path: Path,
+) -> None:
+    """`git replace --graft` makes the tip's parent the base, so plain git skips the risky
+    commit in between and diffs the tip against the base."""
+    repo = _init_repo(tmp_path / "work")
+    base = _commit(repo, "base")
+    (repo / "pay.py").write_text(PAY_SOURCE, encoding="utf-8")
+    risky = _commit(repo, "add pay")
+    (repo / "notes.txt").write_text("notes\n", encoding="utf-8")
+    tip = _commit(repo, "notes")
+    _git(["replace", "--graft", tip, base], repo)
+    assert _git(["rev-list", f"{base}..{tip}"], repo).split() == [tip]
+    assert _git(["rev-parse", f"{tip}^1"], repo).strip() == base
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    assert manager.list_commits(repo, base_sha=base, head_sha=tip) == (risky, tip)
+    snap = manager.capture_commit_diff(repo, tip)
+    assert (snap.base_sha, snap.head_sha) == (risky, tip)
+    assert snap.changed_paths == ("notes.txt",)
+
+
+def test_a_replaced_context_blob_does_not_change_the_context_read(tmp_path: Path) -> None:
+    """`project-context.md` at `base_sha`, in a worktree and at the mirror's origin tip."""
+    real, shown = "# Atlas context\nreal\n", "# Atlas context\nswapped by the coder\n"
+    origin, seed = _origin_with_seed(tmp_path, real)
+    base_sha = _git(["rev-parse", "HEAD"], seed).strip()
+    _replace_blob(seed, real, shown)
+    assert _git(["show", f"{base_sha}:{CONTEXT_PATH}"], seed) == shown
+    manager = _manager(tmp_path, origin)
+
+    assert manager.read_file_at(seed, sha=base_sha, path=CONTEXT_PATH, max_bytes=100) == real
+
+    mirror = manager.ensure_mirror(GITHUB_REPO)
+    _replace_blob(mirror, real, shown)
+    assert _git(["show", f"{base_sha}:{CONTEXT_PATH}"], mirror) == shown
+    tip, text = manager.read_base_tip_file(
+        github_repo=GITHUB_REPO, base_branch="main", path=CONTEXT_PATH, max_bytes=100
+    )
+    assert (tip, text) == (base_sha, real)
