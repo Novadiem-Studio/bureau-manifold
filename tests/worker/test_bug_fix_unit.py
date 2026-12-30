@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -60,6 +61,8 @@ from bureau.worker.sandbox import ExecutionSandbox
 from bureau.worker.workflows.bug_fix import (
     ANALIZER_LEFT_TREE,
     GATES_LEFT_TREE,
+    NO_DIFF_AT_HEAD,
+    NO_GREEN_REPRO,
     NO_RED_REPRO,
     REPRO_LEFT_TREE,
     REVIEW_RULES,
@@ -1317,6 +1320,47 @@ def test_still_red_exhausts_the_coder_budget_then_retry_resets_it(tmp_path: Path
     _fix_done(h)
 
 
+def test_retry_resets_the_coder_budget_to_a_full_three_passes(tmp_path: Path) -> None:
+    """After `retry` the budget is the prior passes plus three: two more bounces (still red,
+    then a red gate) do not park, and the third pass reaches the merge checkpoint."""
+    h = _at_coding(tmp_path)
+    h.fix_script(["fix"] * 3, gates=[True] * 3, repro=[(1, STILL_RED_LOG)] * 3)
+    h.drive()
+    assert len(h.host.escalations) == 1
+    _fix_done(h)
+
+    h.store.resolve_latest("retry")
+    h.fix_script(
+        ["fix"] * 3,
+        gates=[True, False, True],
+        repro=[(1, STILL_RED_LOG), (0, GREEN_LOG), (0, GREEN_LOG)],
+        reviews=["APPROVED"],
+    )
+    before = len(h.store.phases)
+    h.drive()
+
+    fourth, fifth, sixth = h.host.coder_calls[3:]
+    assert (fourth[0], fifth[0], sixth[0]) == (3, 4, 5)
+    assert "The repro command still fails at HEAD (exit 1)." in fifth[1]
+    assert sixth[1] == "Fix failing local gate(s):\n[git-diff-check] exit 2: trailing whitespace"
+    # No second escalation and no park between the post-retry passes.
+    assert len(h.host.escalations) == 1
+    assert [cp.kind for cp in h.store.checkpoints] == ["genuine_fork", "external_action"]
+    assert h.store.phases[before:] == [
+        "coding",
+        "local_gates",
+        "coding",
+        "local_gates",
+        "coding",
+        "local_gates",
+        "cold_review",
+        "awaiting_merge_approval",
+    ]
+    assert (h.store.run.status, h.store.run.phase) == ("awaiting_human", "awaiting_merge_approval")
+    assert h.host.merge_checkpoint_heads == ["6" * 40]
+    _fix_done(h)
+
+
 def test_adjudication_cancel_spawns_nothing(tmp_path: Path) -> None:
     h = _at_coding(tmp_path)
     h.fix_script(["fix"] * 3, gates=[True] * 3, repro=[(1, STILL_RED_LOG)] * 3)
@@ -1414,6 +1458,48 @@ def test_resume_in_cold_review_reviews_only(tmp_path: Path) -> None:
     assert packet["red_green.md"] == _red_green(H1)
     assert h.store.phases == ["awaiting_merge_approval"]
     _fix_done(h)
+
+
+def _resume_in_cold_review(h: _H, *, repro_exit: int, diff_head: str) -> None:
+    """Past the coder at `H1`: one `repro` run at `H1` and `diff.patch` saved at `diff_head`."""
+    h.git.head = H1
+    h.store.seed_spawn("mage", "coding")
+    h.store.save_artifact(
+        run_id=h.store.run.id,
+        kind="diff",
+        name="diff.patch",
+        content_text="diff --git a/src/atlas/reports.py b/src/atlas/reports.py\n",
+        git_base_sha=BASE,
+        git_head_sha=diff_head,
+    )
+    h.store.record_gate_run(
+        run_id=h.store.run.id,
+        mode="local",
+        head_sha=H1,
+        gate_name="repro",
+        exit_code=repro_exit,
+        duration_ms=25,
+        log_text=GREEN_LOG if repro_exit == 0 else STILL_RED_LOG,
+    )
+    h.store.run = replace(h.store.run, phase="cold_review", head_sha=H1)
+
+
+def test_resume_in_cold_review_without_a_green_repro_at_head_fails(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    _resume_in_cold_review(h, repro_exit=1, diff_head=H1)
+    with pytest.raises(BureauError, match=f"^{re.escape(NO_GREEN_REPRO)}$"):
+        h.drive()
+    assert "cold_reviewer" not in h.roles() and h.store.verdicts == []
+    assert h.host.coder_calls == [] and h.sandbox.calls == [] and h.store.phases == []
+
+
+def test_resume_in_cold_review_with_a_diff_not_at_head_fails(tmp_path: Path) -> None:
+    h = _at_coding(tmp_path)
+    _resume_in_cold_review(h, repro_exit=0, diff_head=MOVED)
+    with pytest.raises(BureauError, match=f"^{re.escape(NO_DIFF_AT_HEAD)}$"):
+        h.drive()
+    assert "cold_reviewer" not in h.roles() and h.store.verdicts == []
+    assert h.host.coder_calls == [] and h.sandbox.calls == [] and h.store.phases == []
 
 
 def test_resume_in_coding_with_prior_passes_uses_stored_feedback(tmp_path: Path) -> None:
