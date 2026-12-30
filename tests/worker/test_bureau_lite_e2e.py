@@ -622,10 +622,12 @@ def test_blocked_window_rereviews_same_base(store: PostgresStore, tmp_path: Path
 
 
 # `pay.py` is flagged by its S2 lines only; a later commit in the same pass hides `.py` diffs
-# behind HEAD's `.gitattributes`, and `logo.bin` holds a NUL that Postgres text cannot store.
+# behind HEAD's `.gitattributes`, `logo.bin` holds a NUL that Postgres text cannot store, and
+# `notes.txt` a mid-line CR that the staged patch, the artifact and `diff_sha` must all keep.
 PAY: Commit = {
     "pay.py": "import stripe\n\nstripe.charge(amount)\n",
     "logo.bin": "\x89PNG\x00\x01\n",
+    "notes.txt": "one\rtwo\n",
 }
 HIDE_PY: Commit = {".gitattributes": "*.py -diff\n"}
 
@@ -646,6 +648,7 @@ def test_window_is_reviewed_as_text_whatever_head_attributes_say(
     text = staged.decode("utf-8")
     assert "+import stripe\n" in text and "+stripe.charge(amount)\n" in text
     assert "GIT binary patch" not in text
+    assert "+one\rtwo\n" in text
     (verdict,) = store.list_verdicts(run.id)
     assert verdict.decision == "APPROVED" and verdict.artifact_version_id is not None
     window = store.get_artifact_by_id(verdict.artifact_version_id)
