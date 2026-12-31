@@ -363,6 +363,18 @@ _SHAPE_KEYS = {
 }
 _BINARY_ATTRIBUTES = "* binary\n"
 _READERS = ("commit", "range", "target")
+# Rows whose key an older git ignores (2.45.0 added both prefixes). Below that version a plain
+# diff is not reshaped, so the premise cannot hold, but the raw read must still match the clean
+# read. Every other row's key predates any git the suite runs on.
+_KEY_MIN_GIT = {"diff.srcPrefix": (2, 45), "diff.dstPrefix": (2, 45)}
+
+
+def _git_version() -> tuple[int, ...]:
+    """`git version 2.50.1 (Apple Git-155)` -> (2, 50, 1)."""
+    out = subprocess.run(["git", "--version"], check=True, capture_output=True, text=True).stdout
+    match = re.match(r"git version (\d+(?:\.\d+)*)", out)
+    assert match, out
+    return tuple(int(part) for part in match.group(1).split("."))
 
 
 @dataclass
@@ -448,7 +460,8 @@ def test_repo_config_cannot_reshape_a_raw_diff_read(tmp_path: Path, reader: str,
             attributes.write_text(_BINARY_ATTRIBUTES, encoding="utf-8")
             value = str(attributes)
         _git(["config", key, value], world.repo)
-    assert world.plain_diff() != plain  # the premise: this key reshapes a plain diff
+    if _git_version() >= _KEY_MIN_GIT.get(key, (0,)):
+        assert world.plain_diff() != plain  # the premise: this key reshapes a plain diff
 
     _assert_same_read(clean, world.read())
 
