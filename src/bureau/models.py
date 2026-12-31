@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Final, Literal
 
 WorkflowId = Literal[
     "feature",
@@ -14,6 +14,10 @@ WorkflowId = Literal[
     "bug-fix",
     "code-review",
 ]
+
+# The read-only cold-audit workflow. The API refuses targets for any other workflow and the
+# worker refuses to merge it or shift a run into or out of it.
+REVIEW_WORKFLOW: Final[WorkflowId] = "code-review"
 
 RunStatus = Literal[
     "queued",
@@ -168,6 +172,15 @@ class TokenUsage:
 
 
 @dataclass(frozen=True)
+class RunTokenTotals:
+    """One run's tokens (input + cache_create + cache_read + output + advisor), any spawn
+    status, null as 0. `total_tokens` includes the Conductor's part."""
+
+    conductor_tokens: int
+    total_tokens: int
+
+
+@dataclass(frozen=True)
 class OpsSnapshot:
     pending_jobs: int
     active_leases: int
@@ -280,6 +293,22 @@ class GateRun:
     log_text: str
     surfaces: tuple[SurfaceCode, ...]
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class CommitScan:
+    """One stored per-commit risk scan on a `bureau-lite` run; surfaces and tags sorted."""
+
+    id: int
+    run_id: int
+    commit_sha: str
+    surfaces: tuple[SurfaceCode, ...]
+    risk_tags: tuple[str, ...]
+    scanned_at: datetime
+
+    @property
+    def flagged(self) -> bool:
+        return bool(self.surfaces or self.risk_tags)
 
 
 @dataclass(frozen=True)

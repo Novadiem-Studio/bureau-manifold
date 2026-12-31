@@ -114,7 +114,9 @@ class _NewRunArgs(ToolArguments):
 
 
 class RunCreateArgs(_NewRunArgs):
-    pass
+    # code-review only; the service checks which workflow may take them.
+    target_branch: Annotated[str, Field(max_length=200)] | None = None
+    target_pr_number: Annotated[int, Field(ge=1)] | None = None
 
 
 class InterviewStartArgs(_NewRunArgs):
@@ -215,6 +217,11 @@ _NEW_RUN_PROPERTIES: dict[str, Any] = {
     "initial_prompt": {"type": "string"},
 }
 _NEW_RUN_REQUIRED = ["slug", "project_slug", "title"]
+_RUN_CREATE_PROPERTIES: dict[str, Any] = {
+    **_NEW_RUN_PROPERTIES,
+    "target_branch": {"type": "string", "maxLength": 200},
+    "target_pr_number": {"type": "integer", "minimum": 1},
+}
 
 
 @dataclass(frozen=True)
@@ -361,9 +368,11 @@ TOOLS: tuple[ToolDefinition, ...] = (
             title="Create run",
             description=(
                 "Create a new Bureau run and enqueue it for the worker at once (the direct path: "
-                "no interview, no grill checkpoint)."
+                "no interview, no grill checkpoint). A code-review run takes exactly one of "
+                "target_branch or target_pr_number; its branch / pr_number then name the "
+                "reviewed target, which the run never merges."
             ),
-            input_schema=_schema(dict(_NEW_RUN_PROPERTIES), required=list(_NEW_RUN_REQUIRED)),
+            input_schema=_schema(dict(_RUN_CREATE_PROPERTIES), required=list(_NEW_RUN_REQUIRED)),
             annotations=APPEND_WRITE,
         ),
     ),

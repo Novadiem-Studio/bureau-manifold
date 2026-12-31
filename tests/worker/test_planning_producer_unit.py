@@ -278,7 +278,12 @@ class _StubStore:
         return rec
 
     def finish_spawn(
-        self, spawn_id: int, *, status: SpawnStatus, usage: TokenUsage | None = None
+        self,
+        spawn_id: int,
+        *,
+        status: SpawnStatus,
+        usage: TokenUsage | None = None,
+        actual_model: str | None = None,
     ) -> SpawnRecord:
         idx = spawn_id - 1
         self.spawns[idx] = replace(self.spawns[idx], status=status, ended_at=self.clock.tick())
@@ -1087,14 +1092,3 @@ def test_a_refused_conductor_staging_dir_fails_the_run(tmp_path: Path) -> None:
     _assert_failed(h)
     assert "Git tree" in h.store.failed[0]
     assert h.store.spawns == []
-
-
-# --- scope guards -------------------------------------------------------------------------------
-
-
-def test_bureau_lite_is_still_refused(tmp_path: Path) -> None:
-    h = _Harness(tmp_path, "bureau-lite")
-    h.job()
-    assert h.store.failed and "Milestone 3" in h.store.failed[0]
-    assert h.store.spawns == [] and h.git.removed == []
-    assert (h.run.status, h.run.phase) == ("failed", "failed")

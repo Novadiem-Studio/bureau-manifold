@@ -18,6 +18,7 @@ from bureau.models import (
     Command,
     CommandKind,
     CommandSource,
+    CommitScan,
     DecidedSource,
     FindingInput,
     FindingRecord,
@@ -34,6 +35,7 @@ from bureau.models import (
     RunDecision,
     RunStatus,
     RuntimeId,
+    RunTokenTotals,
     SpawnRecord,
     SpawnStatus,
     SurfaceCode,
@@ -82,7 +84,12 @@ class Store(Protocol):
         source: CommandSource = "mcp",
         actor: str = "operator",
         enqueue: bool = True,
-    ) -> Run: ...
+        branch: str | None = None,
+        pr_number: int | None = None,
+    ) -> Run:
+        """Insert a queued run and its dispatch command. For `code-review`, `branch` /
+        `pr_number` name the reviewed target, never a branch or PR the run owns."""
+        ...
 
     def create_interview_run(
         self,
@@ -216,11 +223,17 @@ class Store(Protocol):
         *,
         status: SpawnStatus,
         usage: TokenUsage | None = None,
+        actual_model: str | None = None,
     ) -> SpawnRecord: ...
 
     def terminate_open_spawns(self, run_id: int) -> int: ...
 
     def list_spawns(self, run_id: int) -> list[SpawnRecord]: ...
+
+    def get_run_token_totals(self, run_id: int) -> RunTokenTotals:
+        """Sum of the five token columns over every spawn of the run (any status, null as 0)
+        and the Conductor's part of it; a run with no spawns gives `(0, 0)`."""
+        ...
 
     # Health probes & ops telemetry
     def upsert_health_probe(
@@ -357,6 +370,22 @@ class Store(Protocol):
     ) -> GateRun: ...
 
     def list_gate_runs(self, run_id: int, *, head_sha: str | None = None) -> list[GateRun]: ...
+
+    # Commit scans (bureau-lite)
+    def record_commit_scan(
+        self,
+        *,
+        run_id: int,
+        commit_sha: str,
+        surfaces: Sequence[SurfaceCode],
+        risk_tags: Sequence[str],
+    ) -> CommitScan:
+        """Store one commit's scan with its surfaces and tags in one transaction. A scan
+        already stored for `(run_id, commit_sha)` is kept as is: this call writes nothing and
+        returns the stored scan."""
+        ...
+
+    def list_commit_scans(self, run_id: int) -> list[CommitScan]: ...
 
     def record_verdict(
         self,

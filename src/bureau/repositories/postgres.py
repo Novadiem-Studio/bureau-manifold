@@ -37,6 +37,7 @@ from bureau.models import (
     Command,
     CommandKind,
     CommandSource,
+    CommitScan,
     DecidedSource,
     FindingDomain,
     FindingInput,
@@ -57,6 +58,7 @@ from bureau.models import (
     RunDecision,
     RunStatus,
     RuntimeId,
+    RunTokenTotals,
     SpawnRecord,
     SpawnStatus,
     SurfaceCode,
@@ -384,14 +386,16 @@ class PostgresStore:
         actor: str,
         status: RunStatus,
         phase: str,
+        branch: str | None = None,
+        pr_number: int | None = None,
     ) -> int:
         inserted = _must_row(
             conn.execute(
                 """
                 insert into bureau.runs (
                     slug, project_id, title, workflow, status, phase,
-                    runtime, full_tilt, issue_number
-                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    runtime, full_tilt, issue_number, branch, pr_number
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 returning id
                 """,
                 (
@@ -404,6 +408,8 @@ class PostgresStore:
                     runtime,
                     full_tilt,
                     issue_number,
+                    branch,
+                    pr_number,
                 ),
             ).fetchone()
         )
@@ -454,6 +460,8 @@ class PostgresStore:
         source: CommandSource = "mcp",
         actor: str = "operator",
         enqueue: bool = True,
+        branch: str | None = None,
+        pr_number: int | None = None,
     ) -> Run:
         with self._tx() as conn:
             run_id = self._insert_run_tx(
@@ -470,6 +478,8 @@ class PostgresStore:
                 actor=actor,
                 status="queued",
                 phase="queued",
+                branch=branch,
+                pr_number=pr_number,
             )
             if enqueue:
                 self._enqueue_job_tx(conn, run_id)
@@ -978,12 +988,14 @@ class PostgresStore:
         *,
         status: SpawnStatus,
         usage: TokenUsage | None = None,
+        actual_model: str | None = None,
     ) -> SpawnRecord:
         with self._tx() as conn:
             row = conn.execute(
                 """
                 update bureau.spawns
                    set status = %s,
+                       actual_model = coalesce(%s::text, actual_model),
                        turns = %s,
                        input_tokens = %s,
                        cache_create_tokens = %s,
@@ -999,6 +1011,7 @@ class PostgresStore:
                 """,
                 (
                     status,
+                    actual_model,
                     usage.turns if usage else None,
                     usage.input_tokens if usage else None,
                     usage.cache_create_tokens if usage else None,
@@ -1049,6 +1062,29 @@ class PostgresStore:
                 (run_id,),
             ).fetchall()
             return [_row_to_spawn(r) for r in rows]
+
+    def get_run_token_totals(self, run_id: int) -> RunTokenTotals:
+        with self._tx() as conn:
+            row = _must_row(
+                conn.execute(
+                    """
+                    with t as (
+                        select role,
+                               coalesce(input_tokens, 0) + coalesce(cache_create_tokens, 0)
+                             + coalesce(cache_read_tokens, 0) + coalesce(output_tokens, 0)
+                             + coalesce(advisor_tokens, 0) as tokens
+                          from bureau.spawns
+                         where run_id = %s
+                    )
+                    select coalesce(sum(tokens) filter (where role = 'conductor'), 0),
+                           coalesce(sum(tokens), 0)
+                      from t
+                    """,
+                    (run_id,),
+                ).fetchone()
+            )
+            # sum() over bigint comes back as numeric (Decimal).
+            return RunTokenTotals(conductor_tokens=int(row[0]), total_tokens=int(row[1]))
 
     def upsert_health_probe(
         self,
@@ -1692,6 +1728,97 @@ class PostgresStore:
                     )
                 )
             return out
+
+    def record_commit_scan(
+        self,
+        *,
+        run_id: int,
+        commit_sha: str,
+        surfaces: Sequence[SurfaceCode],
+        risk_tags: Sequence[str],
+    ) -> CommitScan:
+        with self._tx() as conn:
+            inserted = conn.execute(
+                """
+                insert into bureau.commit_scans (run_id, commit_sha)
+                values (%s, %s)
+                on conflict (run_id, commit_sha) do nothing
+                returning id
+                """,
+                (run_id, commit_sha),
+            ).fetchone()
+            if inserted is not None:
+                # Children only for a new scan: a repeat scan keeps what was first stored.
+                scan_id = int(inserted[0])
+                for code in dict.fromkeys(surfaces):
+                    conn.execute(
+                        "insert into bureau.commit_scan_surfaces (commit_scan_id, surface_code)"
+                        " values (%s, %s)",
+                        (scan_id, code),
+                    )
+                for tag in dict.fromkeys(risk_tags):
+                    conn.execute(
+                        "insert into bureau.commit_scan_tags (commit_scan_id, tag_id)"
+                        " values (%s, %s)",
+                        (scan_id, tag),
+                    )
+            row = _must_row(
+                conn.execute(
+                    """
+                    select id, run_id, commit_sha, scanned_at
+                      from bureau.commit_scans
+                     where run_id = %s and commit_sha = %s
+                    """,
+                    (run_id, commit_sha),
+                ).fetchone()
+            )
+            return self._load_commit_scans(conn, [row])[0]
+
+    def list_commit_scans(self, run_id: int) -> list[CommitScan]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                select id, run_id, commit_sha, scanned_at
+                  from bureau.commit_scans
+                 where run_id = %s
+                 order by id
+                """,
+                (run_id,),
+            ).fetchall()
+            return self._load_commit_scans(conn, rows)
+
+    def _load_commit_scans(
+        self, conn: psycopg.Connection[Any], rows: Sequence[tuple[Any, ...]]
+    ) -> list[CommitScan]:
+        """Attach children with one query per child table; sorted in Python, not by the
+        database collation, so the order matches the rules layer's own sort."""
+        scan_ids = [int(r[0]) for r in rows]
+        surfaces: dict[int, list[SurfaceCode]] = {i: [] for i in scan_ids}
+        tags: dict[int, list[str]] = {i: [] for i in scan_ids}
+        if scan_ids:
+            for scan_id, code in conn.execute(
+                "select commit_scan_id, surface_code from bureau.commit_scan_surfaces"
+                " where commit_scan_id = any(%s)",
+                (scan_ids,),
+            ).fetchall():
+                surfaces[int(scan_id)].append(cast(SurfaceCode, str(code)))
+            for scan_id, tag in conn.execute(
+                "select commit_scan_id, tag_id from bureau.commit_scan_tags"
+                " where commit_scan_id = any(%s)",
+                (scan_ids,),
+            ).fetchall():
+                tags[int(scan_id)].append(str(tag))
+        return [
+            CommitScan(
+                id=int(r[0]),
+                run_id=int(r[1]),
+                commit_sha=str(r[2]),
+                surfaces=tuple(sorted(surfaces[int(r[0])])),
+                risk_tags=tuple(sorted(tags[int(r[0])])),
+                scanned_at=r[3],
+            )
+            for r in rows
+        ]
 
     def _load_verdict(self, conn: psycopg.Connection[Any], row: tuple[Any, ...]) -> VerdictRecord:
         verdict_id = int(row[0])

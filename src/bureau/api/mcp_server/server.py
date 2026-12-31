@@ -199,6 +199,8 @@ def _dispatch_sync(
                 issue_number=args.issue_number,
                 initial_prompt=args.initial_prompt,
                 source="mcp",
+                target_branch=args.target_branch,
+                target_pr_number=args.target_pr_number,
             )
             return {"run": serialize_run(run)}
         case RunListArgs():

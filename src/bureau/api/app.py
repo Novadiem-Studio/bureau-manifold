@@ -17,7 +17,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from jwt import PyJWKClient
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bureau.api.auth import AuthConfig, BearerAuthMiddleware, TokenVerifier
@@ -89,7 +89,9 @@ class ProjectUpsertBody(BaseModel):
     ] = Field(default_factory=list)
 
 
-class RunCreateBody(BaseModel):
+class _NewRunBody(BaseModel):
+    """Fields shared by `POST /v1/runs` and `POST /v1/interviews`."""
+
     model_config = ConfigDict(extra="forbid")
     slug: str = Field(min_length=1, max_length=95, pattern=r"^[a-z0-9][a-z0-9-]{0,94}$")
     project_slug: str = Field(min_length=1, max_length=63)
@@ -101,8 +103,15 @@ class RunCreateBody(BaseModel):
     initial_prompt: str = Field(default="", max_length=20000)
 
 
-class InterviewStartBody(RunCreateBody):
-    """Same fields as `RunCreateBody`; the run starts at the interview step instead."""
+class RunCreateBody(_NewRunBody):
+    # code-review only; the service checks which workflow may take them.
+    target_branch: str | None = Field(default=None, max_length=200)
+    # Strict like the MCP schema: lax mode would take `true`, "42" and 42.0 as PR numbers.
+    target_pr_number: Annotated[StrictInt, Field(ge=1)] | None = None
+
+
+class InterviewStartBody(_NewRunBody):
+    """The shared new-run fields, without review targets; the run starts at the interview step."""
 
 
 class SlotAnswerPayload(BaseModel):
@@ -401,6 +410,8 @@ def create_app(
             issue_number=body.issue_number,
             initial_prompt=body.initial_prompt,
             source="web",
+            target_branch=body.target_branch,
+            target_pr_number=body.target_pr_number,
         )
         return {"run": serialize_run(run)}
 

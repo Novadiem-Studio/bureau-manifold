@@ -59,7 +59,8 @@ GUIDE_TEXT: dict[GuideTopic, str] = {
     "runs": (
         "Run lifecycle tools:\n"
         "- run_create(slug, project_slug, title, workflow, runtime='claude', full_tilt=False, "
-        "issue_number=None, initial_prompt=''): create and enqueue a new run at once, with no "
+        "issue_number=None, initial_prompt='', target_branch=None, target_pr_number=None): "
+        "create and enqueue a new run at once, with no "
         "interview and no grill checkpoint.\n"
         "- run_list(status=None, project_slug=None, limit=50): list runs.\n"
         "- run_get(run_slug): return run state, checkpoints, spawns, gate runs, verdicts, "

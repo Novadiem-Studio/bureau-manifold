@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import tempfile
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
@@ -44,7 +44,12 @@ from bureau.models import (
     RunStatus,
     WorkflowId,
 )
-from bureau.providers.base import GuaranteedSpawnRunner, RuntimeProvider, SpawnSpec
+from bureau.providers.base import (
+    GuaranteedSpawnRunner,
+    RuntimeProvider,
+    SpawnSpec,
+    ThirdPartyPolicy,
+)
 from bureau.providers.webhook_notifier import NullWebhookNotifier, WebhookNotifier
 from bureau.repositories.protocols import Store
 from bureau.rules.interview import INTAKE_PHASES, compose_cold_task_md, compose_task_brief
@@ -60,7 +65,10 @@ from bureau.worker.sandbox import (
     SandboxedRuntimeProvider,
 )
 from bureau.worker.stager import run_cold_diff_review
-from bureau.worker.workflows.planning import PlanningDriver
+from bureau.worker.workflows.bug_fix import BugFixDriver
+from bureau.worker.workflows.bureau_lite import BureauLiteDriver
+from bureau.worker.workflows.code_review import REVIEW_WORKFLOW, CodeReviewDriver
+from bureau.worker.workflows.planning import Heartbeat, PlanningDriver
 
 MAX_CODER_BOUNCES = 2
 PLANNING_WORKFLOWS = frozenset({"feature", "execute-plan"})
@@ -120,6 +128,25 @@ class _LeaseHeartbeat:
                 return
 
 
+def project_third_party_policy(store: Store) -> ThirdPartyPolicy:
+    """The stored `allow_third_party_review` flag of a run's project, read on each call.
+
+    Read per metered spawn, never cached, so a flag flipped mid-run applies to the next spawn.
+    A missing run or project denies.
+    """
+
+    def _allows(run_id: int) -> bool:
+        run = store.get_run_by_id(run_id)
+        if run is None:
+            return False
+        project = store.get_project_by_slug(run.project_slug)
+        if project is None:
+            return False
+        return project.allow_third_party_review
+
+    return _allows
+
+
 @contextmanager
 def _active_lease_heartbeat(
     store: Store, *, job_id: int, worker_id: str, lease_seconds: int
@@ -158,12 +185,17 @@ class StepWorker:
         )
         # Coder and cold-reviewer spawns both reach the provider through the sandbox.
         self._spawn_runner = GuaranteedSpawnRunner(
-            store, SandboxedRuntimeProvider(self._sandbox, provider)
+            store,
+            SandboxedRuntimeProvider(self._sandbox, provider),
+            third_party_policy=project_third_party_policy(store),
         )
         self._git = git_manager
         self._delivery = delivery
         self._stage_root = stage_root or Path(tempfile.gettempdir())
         self._lease_seconds = lease_seconds
+        # The lease heartbeat of the step in flight (`step_once` sets and clears it), so
+        # `_run_local_gates` can check the lease between gate rows without a wider signature.
+        self._active_heartbeat: Heartbeat | None = None
         # No store call here: construction stays side-effect free.
         self._planning = PlanningDriver(
             store,
@@ -173,6 +205,15 @@ class StepWorker:
             Conductor(self._spawn_runner, store, self._stage_root),
             self._open_checkpoint,
             self._task_inputs,
+        )
+        self._bureau_lite = BureauLiteDriver(
+            store, self._spawn_runner, git_manager, self._stage_root, self
+        )
+        self._code_review = CodeReviewDriver(
+            store, self._spawn_runner, git_manager, self._stage_root, self._task_inputs
+        )
+        self._bug_fix = BugFixDriver(
+            store, self._spawn_runner, git_manager, self._sandbox, self._stage_root, self
         )
 
     def step_once(self) -> bool:
@@ -190,6 +231,7 @@ class StepWorker:
             worker_id=self._worker_id,
             lease_seconds=self._lease_seconds,
         ) as heartbeat:
+            self._active_heartbeat = heartbeat
             try:
                 run = self._store.get_run_by_id(leased.run_id)
                 if run is None:
@@ -229,11 +271,12 @@ class StepWorker:
 
                 if run.workflow in PLANNING_WORKFLOWS:
                     self._planning.drive(run, project, heartbeat)
-                elif run.workflow != "build-review-cold":
-                    raise InvalidRequestError(
-                        f"workflow {run.workflow} is scheduled for Milestone 3;"
-                        " use build-review-cold"
-                    )
+                elif run.workflow == "bureau-lite":
+                    self._bureau_lite.drive(run, project, heartbeat)
+                elif run.workflow == "code-review":
+                    self._code_review.drive(run, project, heartbeat)
+                elif run.workflow == "bug-fix":
+                    self._bug_fix.drive(run, project, heartbeat)
                 else:
                     self._drive_build_review_cold(run, project, heartbeat=heartbeat)
                 heartbeat.assert_active()
@@ -258,6 +301,8 @@ class StepWorker:
             except BaseException:
                 self._store.release_job_lease(leased.job_id, worker_id=self._worker_id)
                 raise
+            finally:
+                self._active_heartbeat = None
 
     def _apply_inbox_commands(self, run: Run) -> Run:
         commands = self._store.list_commands(run.id, unprocessed_only=True)
@@ -290,6 +335,9 @@ class StepWorker:
                 current = self._store.update_run_state(current.id, full_tilt=enabled)
             elif cmd.kind == "shift_workflow":
                 target_wf = cmd.body_text.strip()
+                # `current`, not `run`: an earlier command in this batch may have shifted it.
+                if REVIEW_WORKFLOW in (current.workflow, target_wf):
+                    raise InvalidRequestError("shift_workflow does not apply to code-review")
                 if target_wf not in VALID_WORKFLOWS:
                     raise InvalidRequestError(f"invalid workflow: {target_wf}")
                 current = self._store.update_run_state(
@@ -454,39 +502,46 @@ class StepWorker:
                 continue
 
             heartbeat.assert_active()
-            assert_wt = Path(current.worktree_path or "")
-            assert_branch = current.branch or ""
-            self._git.push_branch(
-                assert_wt, github_repo=project.github_repo, branch=assert_branch
-            )
-            diff_art = self._store.get_artifact(current.id, kind="diff", name="diff.patch")
-            self._open_checkpoint(
-                current,
-                kind="external_action",
-                artifact_version_id=diff_art.id if diff_art is not None else None,
-                question=(
-                    f"Approve merge commit (--merge) for PR #{current.pr_number}"
-                    f" at HEAD {(current.head_sha or '')[:8]}?"
-                ),
-                options=(
-                    CheckpointOption(
-                        ordinal=1,
-                        option_key="approve",
-                        label="Approve and merge commit (--merge)",
-                    ),
-                    CheckpointOption(
-                        ordinal=2,
-                        option_key="hold",
-                        label="Hold PR open without merging",
-                    ),
-                ),
-                status="awaiting_human",
-                phase="awaiting_merge_approval",
-            )
+            self._open_merge_checkpoint(current, project)
             return
 
+    def _open_merge_checkpoint(self, run: Run, project: Project) -> None:
+        assert_wt = Path(run.worktree_path or "")
+        assert_branch = run.branch or ""
+        self._git.push_branch(
+            assert_wt, github_repo=project.github_repo, branch=assert_branch
+        )
+        diff_art = self._store.get_artifact(run.id, kind="diff", name="diff.patch")
+        self._open_checkpoint(
+            run,
+            kind="external_action",
+            artifact_version_id=diff_art.id if diff_art is not None else None,
+            question=(
+                f"Approve merge commit (--merge) for PR #{run.pr_number}"
+                f" at HEAD {(run.head_sha or '')[:8]}?"
+            ),
+            options=(
+                CheckpointOption(
+                    ordinal=1,
+                    option_key="approve",
+                    label="Approve and merge commit (--merge)",
+                ),
+                CheckpointOption(
+                    ordinal=2,
+                    option_key="hold",
+                    label="Hold PR open without merging",
+                ),
+            ),
+            status="awaiting_human",
+            phase="awaiting_merge_approval",
+        )
+
     def _handle_adjudication_decision(
-        self, run: Run, project: Project
+        self,
+        run: Run,
+        project: Project,
+        *,
+        park_phase: str = "awaiting_adjudication",
     ) -> tuple[bool, str]:
         checkpoints = self._store.list_checkpoints(run.id, open_only=False)
         fork_cps = [cp for cp in checkpoints if cp.kind == "genuine_fork"]
@@ -496,7 +551,7 @@ class StepWorker:
         latest_cp = fork_cps[-1]
         if latest_cp.status == "open":
             self._store.update_run_state(
-                run.id, status="awaiting_human", phase="awaiting_adjudication"
+                run.id, status="awaiting_human", phase=park_phase
             )
             return False, ""
 
@@ -570,6 +625,7 @@ class StepWorker:
         *,
         bounce_no: int,
         feedback_notes: str,
+        extra_context: str = "",
     ) -> tuple[Run, str]:
         if run.worktree_path is None or run.base_sha is None or run.branch is None:
             raise InvalidRequestError("run missing worktree_path or base_sha")
@@ -586,6 +642,8 @@ class StepWorker:
         prompt = f"Task: {run.title}\n\nBrief:\n{brief}\n"
         if feedback_notes:
             prompt += f"\nRework instructions:\n{feedback_notes}\n"
+        if extra_context:
+            prompt += f"\nContext:\n{extra_context}\n"
 
         completed = self._spawn_runner.execute(
             SpawnSpec(
@@ -650,6 +708,7 @@ class StepWorker:
         gates = project.gates or ()
         if not gates:
             res = self._sandbox.run_gate(worktree, "git diff --check")
+            self._assert_lease_active()
             self._store.record_gate_run(
                 run_id=run.id,
                 mode="local",
@@ -665,6 +724,8 @@ class StepWorker:
         failures: list[str] = []
         for gate in gates:
             res = self._sandbox.run_gate(worktree, gate.command)
+            # A gate can outlast the lease: a stale worker's late green must not land at HEAD.
+            self._assert_lease_active()
             self._store.record_gate_run(
                 run_id=run.id,
                 mode="local",
@@ -679,6 +740,13 @@ class StepWorker:
                 failures.append(f"[{gate.name}] exit {res.exit_code}: {res.log_text[:500]}")
 
         return len(failures) == 0, "\n".join(failures)
+
+    def _assert_lease_active(self) -> None:
+        """`assert_active` on the step's heartbeat; a no-op outside `step_once` (a direct
+        call with no lease). It reads the last renewal tick, so it narrows the stale-write
+        window rather than closing it."""
+        if self._active_heartbeat is not None:
+            self._active_heartbeat.assert_active()
 
     def _run_cold_review_pass(self, run: Run, project: Project) -> tuple[bool, str]:
         _ = project
@@ -774,8 +842,16 @@ class StepWorker:
         )
 
     def _handle_merge_decision(
-        self, run: Run, project: Project, *, heartbeat: _LeaseHeartbeat
+        self,
+        run: Run,
+        project: Project,
+        *,
+        heartbeat: Heartbeat,
+        terminal_check: Callable[[Run, Project], None] | None = None,
     ) -> None:
+        if run.workflow == REVIEW_WORKFLOW:
+            # Its `branch` / `pr_number` name the reviewed target, never a PR it may merge.
+            raise InvalidRequestError("code-review runs never merge")
         checkpoints = self._store.list_checkpoints(run.id, open_only=False)
         merge_cps = [cp for cp in checkpoints if cp.kind == "external_action"]
         if not merge_cps:
@@ -823,15 +899,18 @@ class StepWorker:
                     f"worktree HEAD {live_head} drifted from approved {run.head_sha}"
                 )
 
-        required_gates = [g.name for g in project.gates]
-        gate_runs = self._store.list_gate_runs(run.id, head_sha=run.head_sha)
-        verdicts = self._store.list_verdicts(run.id, git_head_sha=run.head_sha)
-        verify_terminal_pairing(
-            head_sha=run.head_sha,
-            required_gate_names=required_gates,
-            gate_runs=gate_runs,
-            verdicts=verdicts,
-        )
+        if terminal_check is None:
+            required_gates = [g.name for g in project.gates]
+            gate_runs = self._store.list_gate_runs(run.id, head_sha=run.head_sha)
+            verdicts = self._store.list_verdicts(run.id, git_head_sha=run.head_sha)
+            verify_terminal_pairing(
+                head_sha=run.head_sha,
+                required_gate_names=required_gates,
+                gate_runs=gate_runs,
+                verdicts=verdicts,
+            )
+        else:
+            terminal_check(run, project)
 
         heartbeat.assert_active()
         self._delivery.merge_pr(
@@ -855,3 +934,93 @@ class StepWorker:
             clear_worktree_path=True,
             closed=True,
         )
+
+    # `BuildHost` (`workflows/build_steps.py`): public delegates for the building drivers.
+
+    def setup_delivery(self, run: Run, project: Project) -> Run:
+        return self._setup_delivery(run, project)
+
+    def run_coder_pass(
+        self,
+        run: Run,
+        project: Project,
+        *,
+        bounce_no: int,
+        feedback_notes: str,
+        extra_context: str = "",
+    ) -> tuple[Run, str]:
+        return self._run_coder_pass(
+            run,
+            project,
+            bounce_no=bounce_no,
+            feedback_notes=feedback_notes,
+            extra_context=extra_context,
+        )
+
+    def run_local_gates(self, run: Run, project: Project) -> tuple[bool, str]:
+        return self._run_local_gates(run, project)
+
+    def run_cold_review_pass(self, run: Run, project: Project) -> tuple[bool, str]:
+        return self._run_cold_review_pass(run, project)
+
+    def open_merge_checkpoint(self, run: Run, project: Project) -> None:
+        self._open_merge_checkpoint(run, project)
+
+    def handle_merge_decision(
+        self,
+        run: Run,
+        project: Project,
+        *,
+        heartbeat: Heartbeat,
+        terminal_check: Callable[[Run, Project], None] | None = None,
+    ) -> None:
+        self._handle_merge_decision(
+            run, project, heartbeat=heartbeat, terminal_check=terminal_check
+        )
+
+    def handle_adjudication_decision(
+        self,
+        run: Run,
+        project: Project,
+        *,
+        park_phase: str = "awaiting_adjudication",
+    ) -> tuple[bool, str]:
+        return self._handle_adjudication_decision(run, project, park_phase=park_phase)
+
+    def park_for_human_escalation(self, run: Run, *, question: str) -> None:
+        self._park_for_human_escalation(run, question=question)
+
+    def open_checkpoint(
+        self,
+        run: Run,
+        *,
+        kind: CheckpointKind,
+        question: str,
+        options: Sequence[CheckpointOption] = (),
+        signals: Sequence[int] = (),
+        artifact_version_id: int | None = None,
+        status: RunStatus,
+        phase: str,
+    ) -> Checkpoint:
+        return self._open_checkpoint(
+            run,
+            kind=kind,
+            question=question,
+            options=options,
+            signals=signals,
+            artifact_version_id=artifact_version_id,
+            status=status,
+            phase=phase,
+        )
+
+    def count_prior_coder_spawns(self, run_id: int) -> int:
+        return self._count_prior_coder_spawns(run_id)
+
+    def cold_task_markdown(self, run: Run) -> str:
+        return self._cold_task_markdown(run)
+
+    def latest_task_brief(self, run_id: int) -> str:
+        return self._latest_task_brief(run_id)
+
+    def latest_failure_feedback(self, run: Run) -> str:
+        return self._latest_failure_feedback(run)

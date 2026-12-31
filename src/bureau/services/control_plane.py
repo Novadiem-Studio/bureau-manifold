@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import difflib
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from bureau.exceptions import InvalidRequestError, NotFoundError
+from bureau.models import REVIEW_WORKFLOW as REVIEW_WORKFLOW
 from bureau.models import (
     ArtifactKind,
     ArtifactVersion,
@@ -29,6 +31,8 @@ from bureau.models import (
 from bureau.repositories.protocols import Store
 from bureau.rules.interview import INTAKE_PHASES
 from bureau.services import interviews
+
+_TARGET_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 
 
 @dataclass(frozen=True)
@@ -91,7 +95,10 @@ def create_run(
     initial_prompt: str = "",
     source: CommandSource = "mcp",
     actor: str = "operator",
+    target_branch: str | None = None,
+    target_pr_number: int | None = None,
 ) -> Run:
+    _check_review_target(workflow, target_branch, target_pr_number)
     project = store.get_project_by_slug(project_slug)
     if project is None:
         raise NotFoundError("project not found")
@@ -107,7 +114,30 @@ def create_run(
         source=source,
         actor=actor,
         enqueue=True,
+        branch=target_branch,
+        pr_number=target_pr_number,
     )
+
+
+def _check_review_target(
+    workflow: WorkflowId, target_branch: str | None, target_pr_number: int | None
+) -> None:
+    """`code-review` names exactly one target; no other workflow takes one. Fixed text only."""
+    given = (target_branch is not None) + (target_pr_number is not None)
+    if workflow != REVIEW_WORKFLOW:
+        if given:
+            raise InvalidRequestError("review targets apply only to code-review runs")
+        return
+    if given != 1:
+        raise InvalidRequestError(
+            "code-review needs exactly one of target_branch or target_pr_number"
+        )
+    if target_branch is not None and (
+        _TARGET_BRANCH_RE.fullmatch(target_branch) is None or ".." in target_branch
+    ):
+        raise InvalidRequestError("target_branch is not a valid branch name")
+    if target_pr_number is not None and target_pr_number < 1:
+        raise InvalidRequestError("target_pr_number must be a positive integer")
 
 
 def list_runs(
@@ -193,6 +223,10 @@ def update_run(
         "code-review",
     }:
         raise InvalidRequestError("shift_workflow requires a valid workflow id in value")
+    # A code-review run's branch / pr_number are its reviewed target, so no shift may hand them
+    # to a build workflow as its own, or a build branch to a code-review run as its target.
+    if cmd_kind == "shift_workflow" and REVIEW_WORKFLOW in {run.workflow, value.strip()}:
+        raise InvalidRequestError("shift_workflow does not apply to code-review")
 
     if cmd_kind == "cancel":
         # One guarded store write cancels a run still in intake. `None` means the run has left
