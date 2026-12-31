@@ -19,12 +19,20 @@ from pathlib import Path
 import pytest
 
 from bureau.exceptions import BureauError, GatePairingError
-from bureau.models import FindingInput, Project, Run, TokenUsage, VerdictDecision
+from bureau.models import (
+    FindingInput,
+    Project,
+    ProjectGate,
+    Run,
+    TokenUsage,
+    VerdictDecision,
+)
 from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
 from bureau.repositories.postgres import PostgresStore
 from bureau.rules.pairing import verify_gates_at_head
 from bureau.rules.risk_surfaces import classify_risk_surfaces, parse_risk_tags, scan_commit
-from bureau.worker.git_ops import GitWorktreeManager
+from bureau.worker import runner
+from bureau.worker.git_ops import GateCommandResult, GitWorktreeManager
 from bureau.worker.github_delivery import LocalBareRepoDeliveryTransport
 from bureau.worker.runner import StepWorker
 from bureau.worker.workflows.bureau_lite import BOUNDARY_HEAD_MOVED, BureauLiteDriver
@@ -55,6 +63,8 @@ class _NoSpawnProvider:
 # One commit: path -> new file text. Every path and line here except the `migrations/` file
 # misses every S1..S5 regex (`test_scripted_fixtures_are_unflagged_except_the_migration`).
 Commit = Mapping[str, str]
+# A coder pass that drives raw git in the worktree itself (merges, `commit-tree`, resets).
+CoderAction = Callable[[Path], None]
 NOTES: Commit = {"docs/notes.md": "Release notes for the atlas service.\n"}
 LATER_NOTES: Commit = {"docs/later.md": "Follow-up notes.\n"}
 # The AC-2 text, plus the `json risk_tags` block deleted from `project-context.md` in the same
@@ -97,15 +107,23 @@ class _ScriptedLiteProvider:
     """Each `mage` spawn pops one coder pass (a list of commits); each `cold_reviewer` spawn
     pops one decision. A spawn with nothing scripted for it fails the test."""
 
-    def __init__(self, passes: Sequence[Sequence[Commit]], reviews: Sequence[str] = ()) -> None:
-        self.passes = [list(p) for p in passes]
+    def __init__(
+        self, passes: Sequence[Sequence[Commit] | CoderAction], reviews: Sequence[str] = ()
+    ) -> None:
+        self.passes: list[list[Commit] | CoderAction] = [
+            p if callable(p) else list(p) for p in passes
+        ]
         self.reviews = list(reviews)
         self.patches: list[bytes] = []  # each staged `diff.patch`, as the reviewer read it
 
     def invoke(self, spec: SpawnSpec) -> ProviderResult:
         if spec.role == "mage":
             assert self.passes, "no coder pass was expected here"
-            for files in self.passes.pop(0):
+            scripted = self.passes.pop(0)
+            if callable(scripted):
+                scripted(spec.cwd)
+                scripted = []
+            for files in scripted:
                 for rel, text in files.items():
                     path = spec.cwd / rel
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -205,15 +223,17 @@ class _World:
             self.worktree, sha=self.run.base_sha, path="project-context.md", max_bytes=262_144
         )
         tags = parse_risk_tags(text) if text is not None else ()
-        snap = self.git.capture_commit_diff(self.worktree, sha)
-        risk = scan_commit(sha, snap.changed_paths, snap.diff_text, tags)
-        self.store.record_commit_scan(
+        risks = [
+            scan_commit(sha, snap.changed_paths, snap.diff_text, tags)
+            for snap in self.git.capture_commit_parent_diffs(self.worktree, sha)
+        ]
+        scan = self.store.record_commit_scan(
             run_id=self.run.id,
             commit_sha=sha,
-            surfaces=risk.surfaces,
-            risk_tags=risk.risk_tags,
+            surfaces=tuple(dict.fromkeys(c for r in risks for c in r.surfaces)),
+            risk_tags=tuple(dict.fromkeys(t for r in risks for t in r.risk_tags)),
         )
-        return risk.flagged
+        return scan.flagged
 
     def seed_verdict(
         self,
@@ -452,8 +472,16 @@ class _Full:
         )
 
 
-def _full(store: PostgresStore, tmp_path: Path, provider: _ScriptedLiteProvider) -> _Full:
+def _full(
+    store: PostgresStore,
+    tmp_path: Path,
+    provider: _ScriptedLiteProvider,
+    base_history: Callable[[Path], None] | None = None,
+) -> _Full:
     bare = _init_bare_repo(tmp_path, AC6_PROJECT_CONTEXT)
+    if base_history is not None:
+        # More commits on origin `main` before the run starts, made in the seed clone.
+        base_history(tmp_path / "seed")
     git = GitWorktreeManager(
         mirrors_root=tmp_path / "mirrors",
         worktrees_root=tmp_path / "worktrees",
@@ -829,3 +857,144 @@ def test_head_drift_after_park_refuses_merge_before_the_terminal_check(
     assert f.delivery.merge_calls == []
     failed = f.run()
     assert (failed.status, failed.phase) == ("failed", "failed")
+
+
+# --- merges in `base..HEAD` (Envoy review 2, B3) ------------------------------------------------
+
+REPORT_PATH = "src/report.py"  # misses every S1..S5 path rule and the AC-6 tag
+REPORT_SOURCE = "import stripe\n\nstripe.charge(amount)\n"
+
+
+def _add_then_remove_report(seed: Path) -> None:
+    """Base history: `c0` adds the payment code on an unflagged path, `c1` (the new `main`
+    tip, so the run's `base_sha`) removes it."""
+    (seed / "src").mkdir()
+    (seed / REPORT_PATH).write_text(REPORT_SOURCE, encoding="utf-8")
+    _git(seed, "add", "-A")
+    _git(seed, "commit", "-m", "feat: report")
+    _git(seed, "rm", "-q", REPORT_PATH)
+    _git(seed, "commit", "-m", "revert: report")
+    _git(seed, "push", "origin", "HEAD:refs/heads/main")
+
+
+def _merge_old_base_tree(worktree: Path) -> None:
+    """The Envoy's coder: `M = commit-tree c0^{tree} -p c0 -p c1`, then HEAD at `M`."""
+    c1 = _git(worktree, "rev-parse", "refs/remotes/origin/main")
+    c0 = _git(worktree, "rev-parse", f"{c1}^1")
+    merge = _git(worktree, "commit-tree", f"{c0}^{{tree}}", "-p", c0, "-p", c1, "-m", "merge")
+    _git(worktree, "reset", "-q", "--hard", merge)
+
+
+def test_merge_with_an_old_base_ancestor_parent_fails_the_run(
+    store: PostgresStore, tmp_path: Path
+) -> None:
+    """`rev-list base..M` lists only `M` and `diff M^1 M` is empty, while `M`'s tree re-adds
+    the payment code base removed. The run fails at the scan with fixed text: no scan row, no
+    review, no merge checkpoint, no merge. (A review is scripted, so a driver that let `M`
+    through to its window would reach the merge checkpoint instead.)"""
+    provider = _ScriptedLiteProvider([_merge_old_base_tree], reviews=["APPROVED"])
+    f = _full(store, tmp_path, provider, base_history=_add_then_remove_report)
+
+    assert f.worker.step_once() is True
+    run = f.run()
+    assert (run.status, run.phase) == ("failed", "failed")
+    assert run.worktree_path is not None and run.base_sha is not None
+    worktree = Path(run.worktree_path)
+    head = _git(worktree, "rev-parse", "HEAD")
+    c1 = run.base_sha
+    c0 = _git(worktree, "rev-parse", f"{c1}^1")
+    # The premise, as the Envoy found it.
+    assert _git(worktree, "rev-list", f"{c1}..{head}") == head
+    assert _git(worktree, "rev-parse", f"{head}^1", f"{head}^2").split() == [c0, c1]
+    assert _git(worktree, "diff", f"{head}^1", head) == ""
+    assert "+stripe.charge(amount)" in _git(worktree, "diff", c1, head)
+    assert f.git.list_commit_parents(worktree, base_sha=c1, head_sha=head) == (
+        (head, (c0, c1)),
+    )
+
+    assert store.list_commit_scans(run.id) == []
+    assert f.count("cold_reviewer") == 0 and f.count("mage") == 1
+    assert store.list_verdicts(run.id) == []
+    assert not any(cp.kind == "external_action" for cp in store.list_checkpoints(run.id))
+    assert f.delivery.merge_calls == []
+    assert provider.reviews == ["APPROVED"]
+
+
+def _merge_pay_and_notes(worktree: Path) -> None:
+    """Two listed commits and their merge: `pay` (S2) on the first-parent side and `notes`
+    on the second. `diff M^1 M` brings in only the notes; the S2 lines show against `M^2`."""
+    branch = _git(worktree, "rev-parse", "--abbrev-ref", "HEAD")
+    start = _git(worktree, "rev-parse", "HEAD")
+    _git(worktree, "switch", "-q", "-c", "side", start)
+    (worktree / "docs").mkdir(exist_ok=True)
+    (worktree / "docs" / "notes.md").write_text(NOTES["docs/notes.md"], encoding="utf-8")
+    _git(worktree, "add", "-A")
+    _git(worktree, "commit", "-q", "-m", "docs: notes")
+    _git(worktree, "switch", "-q", branch)
+    (worktree / "src").mkdir(exist_ok=True)
+    (worktree / REPORT_PATH).write_text(REPORT_SOURCE, encoding="utf-8")
+    _git(worktree, "add", "-A")
+    _git(worktree, "commit", "-q", "-m", "feat: report")
+    _git(worktree, "merge", "-q", "--no-ff", "--no-edit", "side")
+
+
+def test_merge_of_listed_commits_is_scanned_against_every_parent(
+    store: PostgresStore, tmp_path: Path
+) -> None:
+    provider = _ScriptedLiteProvider([_merge_pay_and_notes], reviews=["APPROVED"])
+    f = _full(store, tmp_path, provider)
+    run, commits = _park_at_merge(f)
+    assert run.worktree_path is not None and run.head_sha is not None
+    worktree = Path(run.worktree_path)
+    merge = run.head_sha
+    pay, notes = _git(worktree, "rev-parse", f"{merge}^1", f"{merge}^2").split()
+    assert set(commits) == {commits[0], pay, notes, merge}
+    # Against its first parent alone the merge is unflagged.
+    _assert_unflagged_commit(f, run, merge)
+
+    rows = {s.commit_sha: s for s in store.list_commit_scans(run.id)}
+    assert rows[merge].surfaces == ("S2",) and rows[merge].flagged
+    assert rows[pay].surfaces == ("S2",)
+    assert not rows[notes].flagged
+    assert f.count("cold_reviewer", "unit_review") == 1
+
+
+# --- the lease between gate rows (Envoy review 2, W-a) ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "gates",
+    [(), (ProjectGate(name="lint", command="true"), ProjectGate(name="unit", command="true"))],
+)
+def test_lease_lost_during_a_gate_records_no_gate_run(
+    store: PostgresStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gates: tuple[ProjectGate, ...],
+) -> None:
+    """The lease is lost while the first gate command runs: no gate row lands at HEAD (a stale
+    worker's late green there could outvote a newer red), and nothing past the gates runs."""
+    provider = _ScriptedLiteProvider([[NOTES]])
+    f = _full(store, tmp_path, provider)
+    store.upsert_project(slug="atlas-service", github_repo=GITHUB_REPO, gates=gates)
+    sandbox = f.worker._sandbox
+    real_run_gate = sandbox.run_gate
+    gate_calls: list[str] = []
+
+    def run_gate_then_lose_the_lease(worktree: Path, command: str) -> GateCommandResult:
+        result = real_run_gate(worktree, command)
+        gate_calls.append(command)
+        heartbeat = f.worker._active_heartbeat  # the step's own lease heartbeat
+        assert isinstance(heartbeat, runner._LeaseHeartbeat)
+        heartbeat._lost.set()
+        return result
+
+    monkeypatch.setattr(sandbox, "run_gate", run_gate_then_lose_the_lease)
+    assert f.worker.step_once() is True
+
+    assert len(gate_calls) == 1
+    assert store.list_gate_runs(f.run_id) == []
+    run = f.run()
+    assert (run.status, run.phase) == ("running", "phase_gates")
+    assert store.list_checkpoints(f.run_id) == [] and f.delivery.merge_calls == []
+    assert f.worker._active_heartbeat is None

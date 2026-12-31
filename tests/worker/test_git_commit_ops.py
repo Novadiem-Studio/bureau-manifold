@@ -585,8 +585,11 @@ def test_unknown_commit_raises_git_error(tmp_path: Path) -> None:
     _commit(repo, "base")
     manager = _manager(tmp_path, tmp_path / "unused")
 
-    with pytest.raises(GitOperationError):
+    with pytest.raises(GitOperationError) as caught:
         manager.capture_commit_diff(repo, "0" * 40)
+    # `GIT_GRAFT_FILE` at the null device makes git print a grafts-deprecation hint; the
+    # isolated reads turn it off, so it never leads the error text.
+    assert "hint:" not in str(caught.value) and "graft" not in str(caught.value)
     with pytest.raises(GitOperationError):
         manager.read_file_at(repo, sha="0" * 40, path=CONTEXT_PATH, max_bytes=1000)
 
@@ -1090,9 +1093,15 @@ def test_a_replaced_commit_changes_neither_the_commit_list_nor_the_first_parent(
     manager = _manager(tmp_path, tmp_path / "unused")
 
     assert manager.list_commits(repo, base_sha=base, head_sha=tip) == (risky, tip)
+    assert manager.list_commit_parents(repo, base_sha=base, head_sha=tip) == (
+        (risky, (base,)),
+        (tip, (risky,)),
+    )
     snap = manager.capture_commit_diff(repo, tip)
     assert (snap.base_sha, snap.head_sha) == (risky, tip)
     assert snap.changed_paths == ("notes.txt",)
+    (only,) = manager.capture_commit_parent_diffs(repo, tip)
+    assert (only.base_sha, only.changed_paths) == (risky, ("notes.txt",))
 
 
 def test_a_replaced_context_blob_does_not_change_the_context_read(tmp_path: Path) -> None:
@@ -1138,9 +1147,15 @@ def test_a_grafts_entry_changes_neither_the_commit_list_nor_the_first_parent(
     manager = _manager(tmp_path, tmp_path / "unused")
 
     assert manager.list_commits(repo, base_sha=base, head_sha=tip) == (risky, tip)
+    assert manager.list_commit_parents(repo, base_sha=base, head_sha=tip) == (
+        (risky, (base,)),
+        (tip, (risky,)),
+    )
     snap = manager.capture_commit_diff(repo, tip)
     assert (snap.base_sha, snap.head_sha) == (risky, tip)
     assert snap.changed_paths == ("notes.txt",)
+    (only,) = manager.capture_commit_parent_diffs(repo, tip)
+    assert (only.base_sha, only.changed_paths) == (risky, ("notes.txt",))
 
 
 def _forge_commit_graph_parent(repo: Path, commit: str, parent: str) -> None:
@@ -1179,6 +1194,11 @@ def test_a_forged_commit_graph_changes_neither_the_commit_list_nor_the_first_par
     manager = _manager(tmp_path, tmp_path / "unused")
 
     assert manager.list_commits(repo, base_sha=base, head_sha=tip) == (risky, mid, tip)
+    assert manager.list_commit_parents(repo, base_sha=base, head_sha=tip) == (
+        (risky, (base,)),
+        (mid, (risky,)),
+        (tip, (mid,)),
+    )
     snap = manager.capture_commit_diff(repo, mid)
     assert (snap.base_sha, snap.head_sha) == (risky, mid)
 
@@ -1194,5 +1214,76 @@ def test_a_shallow_file_makes_the_commit_reads_refuse(tmp_path: Path) -> None:
 
     with pytest.raises(GitOperationError, match="shallow"):
         manager.list_commits(repo, base_sha=base, head_sha=tip)
+    with pytest.raises(GitOperationError, match="shallow"):
+        manager.list_commit_parents(repo, base_sha=base, head_sha=tip)
     with pytest.raises(GitOperationError):
         manager.capture_commit_diff(repo, tip)
+
+
+# --- merges: parents outside the range, and every parent's side -----------------------------
+
+
+def _old_ancestor_merge(repo: Path) -> tuple[str, str, str]:
+    """The Envoy's B3 case: `c0` adds the payment code on an unflagged path, `c1` removes it,
+    and with base at `c1` the merge `M = commit-tree c0^{tree} -p c0 -p c1` re-lands it."""
+    _commit(repo, "seed")
+    (repo / "src").mkdir()
+    (repo / "src" / "report.py").write_text(PAY_SOURCE, encoding="utf-8")
+    c0 = _commit(repo, "add report")
+    (repo / "src" / "report.py").unlink()
+    c1 = _commit(repo, "remove report")
+    merge = _git(["commit-tree", f"{c0}^{{tree}}", "-p", c0, "-p", c1, "-m", "merge"], repo)
+    return c0, c1, merge.strip()
+
+
+def test_an_old_ancestor_merge_lists_alone_with_its_real_parents(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "work")
+    c0, c1, merge = _old_ancestor_merge(repo)
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    assert manager.list_commits(repo, base_sha=c1, head_sha=merge) == (merge,)
+    assert manager.list_commit_parents(repo, base_sha=c1, head_sha=merge) == (
+        (merge, (c0, c1)),
+    )
+    # The first-parent read alone is empty: nothing to flag.
+    first = manager.capture_commit_diff(repo, merge)
+    assert (first.base_sha, first.diff_text, first.changed_paths) == (c0, "", ())
+    # Against base (its second parent) the payment code comes back.
+    side_c0, side_c1 = manager.capture_commit_parent_diffs(repo, merge)
+    assert side_c0 == first
+    assert (side_c1.base_sha, side_c1.changed_paths) == (c1, ("src/report.py",))
+    assert scan_commit(merge, side_c1.changed_paths, side_c1.diff_text, ()).surfaces == ("S2",)
+
+
+def test_a_merge_is_read_against_every_parent(tmp_path: Path) -> None:
+    """Against its first parent this merge brings in only `notes.txt`; the payment code shows
+    only against its second parent."""
+    repo = _init_repo(tmp_path / "work")
+    base = _commit(repo, "base")
+    _git(["checkout", "-b", "side"], repo)
+    (repo / "notes.txt").write_text("notes\n", encoding="utf-8")
+    side = _commit(repo, "notes")
+    _git(["checkout", "main"], repo)
+    (repo / "pay.py").write_text(PAY_SOURCE, encoding="utf-8")
+    pay = _commit(repo, "pay")
+    _git(["merge", "--no-ff", "--no-edit", "side"], repo)
+    merge = _git(["rev-parse", "HEAD"], repo).strip()
+    manager = _manager(tmp_path, tmp_path / "unused")
+
+    first, second = manager.capture_commit_parent_diffs(repo, merge)
+    assert (first.base_sha, first.changed_paths) == (pay, ("notes.txt",))
+    assert classify_risk_surfaces(first.changed_paths, first.diff_text) == ()
+    assert (second.base_sha, second.changed_paths) == (side, ("pay.py",))
+    assert PAY_LINE in second.diff_text
+    assert manager.list_commit_parents(repo, base_sha=base, head_sha=merge)[-1] == (
+        merge,
+        (pay, side),
+    )
+
+
+def test_a_root_commit_has_no_parent_diff(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "work")
+    root = _commit(repo, "root")
+    manager = _manager(tmp_path, tmp_path / "unused")
+    with pytest.raises(GitOperationError, match="no parent"):
+        manager.capture_commit_parent_diffs(repo, root)

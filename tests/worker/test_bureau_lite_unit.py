@@ -45,6 +45,7 @@ from bureau.models import (
 )
 from bureau.providers.base import GuaranteedSpawnRunner, ProviderResult, SpawnSpec
 from bureau.repositories.protocols import Store
+from bureau.rules.coverage import OUTSIDE_PARENT_REFUSAL
 from bureau.worker import runner
 from bureau.worker.git_ops import DiffSnapshot, GitOperationError, GitWorktreeManager
 from bureau.worker.workflows import bureau_lite
@@ -136,6 +137,9 @@ class _StubGit:
         self.window_bases: list[str] = []
         self.tip_reads = 0
         self.tag_read_shas: list[str] = []
+        # Parents other than the linear default, and per-(commit, parent) side diffs.
+        self.parents: dict[str, tuple[str, ...]] = {}
+        self.side_diffs: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {}
 
     def head(self) -> str:
         return self.commits[-1].sha if self.commits else BASE
@@ -163,11 +167,34 @@ class _StubGit:
         lo, hi = self._index(base_sha), self._index(head_sha)
         return tuple(c.sha for c in self.commits[lo:hi])
 
+    def _parents(self, sha: str) -> tuple[str, ...]:
+        if sha in self.parents:
+            return self.parents[sha]
+        idx = self._index(sha)
+        return (BASE if idx == 1 else self.commits[idx - 2].sha,)
+
+    def list_commit_parents(
+        self, worktree: Path, *, base_sha: str, head_sha: str
+    ) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        return tuple(
+            (sha, self._parents(sha))
+            for sha in self.list_commits(worktree, base_sha=base_sha, head_sha=head_sha)
+        )
+
+    def capture_commit_parent_diffs(
+        self, worktree: Path, commit_sha: str
+    ) -> tuple[DiffSnapshot, ...]:
+        """One snapshot per parent; `side_diffs` adds text seen only against a later parent."""
+        commit = self.commits[self._index(commit_sha) - 1]
+        parents = self._parents(commit_sha)
+        snaps = [DiffSnapshot(parents[0], commit.sha, commit.diff_text, "0" * 64, commit.paths)]
+        for parent in parents[1:]:
+            text, paths = self.side_diffs.get((commit_sha, parent), ("", ()))
+            snaps.append(DiffSnapshot(parent, commit.sha, text, "0" * 64, paths))
+        return tuple(snaps)
+
     def capture_commit_diff(self, worktree: Path, commit_sha: str) -> DiffSnapshot:
-        idx = self._index(commit_sha)
-        commit = self.commits[idx - 1]
-        parent = BASE if idx == 1 else self.commits[idx - 2].sha
-        return DiffSnapshot(parent, commit.sha, commit.diff_text, "0" * 64, commit.paths)
+        raise AssertionError("bureau-lite scans every parent with capture_commit_parent_diffs")
 
     def capture_diff(self, worktree_path: Path, *, base_sha: str) -> DiffSnapshot:
         raise AssertionError("bureau-lite reads its window with capture_range_diff")
@@ -814,6 +841,59 @@ def test_resume_in_unit_review_rescans_and_reviews(tmp_path: Path) -> None:
     h.commits(["migrations/0002_atlas.sql"])
     _reaches_merge_checkpoint(h)
     assert h.roles() == ["cold_reviewer"] and len(h.store.scans) == 1
+
+
+OLD_BASE_COMMIT = "a" * 40  # an older commit of base history, never listed
+
+
+def test_merge_scan_reads_every_parent(tmp_path: Path) -> None:
+    """A merge of two listed commits whose first-parent diff is clean: the S2 lines show only
+    against its second parent, and its scan row still carries S2."""
+    h = _H(tmp_path, "local_gates", reviews=["APPROVED"])
+    c1, c2, merge = h.commits(["docs/a.md"], ["docs/b.md"], ["docs/merge.md"])
+    h.git.parents[merge] = (c2, c1)
+    h.git.side_diffs[(merge, c1)] = (
+        "diff --git a/src/pay.py b/src/pay.py\n+stripe.charge(amount)\n",
+        ("src/pay.py",),
+    )
+    _reaches_merge_checkpoint(h)
+    rows = {s.commit_sha: s for s in h.store.scans}
+    assert rows[merge].surfaces == ("S2",) and rows[merge].flagged
+    assert not rows[c1].flagged and not rows[c2].flagged
+    assert h.git.window_bases == [c2]
+
+
+@pytest.mark.parametrize("parents", [(OLD_BASE_COMMIT, BASE), (BASE, OLD_BASE_COMMIT), ()])
+def test_commit_with_a_parent_outside_the_range_fails_the_scan(
+    tmp_path: Path, parents: tuple[str, ...]
+) -> None:
+    """Refused before any scan row, review or gate; never a fork or a merge checkpoint."""
+    h = _H(tmp_path, "local_gates", reviews=["APPROVED"])
+    _c1, c2 = h.commits(["docs/a.md"], ["docs/b.md"])
+    h.git.parents[c2] = parents
+    with pytest.raises(BureauError) as caught:
+        h.drive()
+    assert str(caught.value) == OUTSIDE_PARENT_REFUSAL
+    assert type(caught.value) is BureauError
+    assert h.store.scans == [] and h.store.spawns == [] and h.store.checkpoints == []
+    assert h.host.events == [] and h.host.merge_checkpoint_heads == []
+
+
+def test_boundary_and_terminal_check_refuse_a_parent_outside_the_range(tmp_path: Path) -> None:
+    """Scans already stored (from before the history changed) do not help: `close_phase`
+    raises instead of parking at its fork, and so does the merge's terminal check."""
+    h = _H(tmp_path, "phase_boundary")
+    (c1,) = h.commits(["docs/a.md"])
+    h.store.record_commit_scan(run_id=7, commit_sha=c1, surfaces=(), risk_tags=())
+    h.store.add_gate_run(c1, "git-diff-check", 0)
+    h.git.parents[c1] = (OLD_BASE_COMMIT, BASE)
+    with pytest.raises(BureauError) as caught:
+        h.driver.close_phase(h.store.run, PROJECT)
+    assert str(caught.value) == OUTSIDE_PARENT_REFUSAL
+    with pytest.raises(BureauError) as at_merge:
+        h.driver.terminal_check(h.store.run, PROJECT)
+    assert str(at_merge.value) == OUTSIDE_PARENT_REFUSAL
+    assert h.store.checkpoints == [] and h.store.phases == []
 
 
 # --- bounces ----------------------------------------------------------------------------------

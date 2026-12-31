@@ -12,12 +12,16 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from bureau.exceptions import GatePairingError
+from bureau.exceptions import BureauError, GatePairingError
 from bureau.models import ReviewMode, VerdictDecision
 from bureau.rules.pairing import PASSING_DECISIONS
 
 COVERAGE_REVIEW_MODE: ReviewMode = "build_diff"
 MAX_REPORTED_SHAS = 5
+OUTSIDE_PARENT_REFUSAL = (
+    "bureau-lite refuses a commit in base..HEAD whose parent is neither base_sha nor another"
+    " commit in that range"
+)
 
 
 class ScannedCommit(Protocol):
@@ -128,6 +132,35 @@ def assert_phase_coverage(
             f" [{_short_list(report.unreviewed, unreviewed_limit)}]"
         )
     return report
+
+
+def commits_with_outside_parents(
+    listing: Sequence[tuple[str, Sequence[str]]], base_sha: str
+) -> tuple[str, ...]:
+    """Listed commits (git order kept) with no parent, or with a parent that is neither
+    `base_sha` nor another listed commit.
+
+    Coverage reads each commit's own diffs, so it is sound only when every listed commit's
+    parents are inside the range or `base_sha`. A merge whose other parent is an older commit
+    of base history (`commit-tree <old tree> -p <old> -p <base>`) lists alone in
+    `base..HEAD`, its first-parent diff is empty, and its tree can re-add code base removed.
+    A root commit has no parent to diff against at all."""
+    inside = {sha for sha, _parents in listing}
+    inside.add(base_sha)
+    return tuple(
+        sha
+        for sha, parents in listing
+        if not parents or any(parent not in inside for parent in parents)
+    )
+
+
+def assert_parents_inside_range(
+    listing: Sequence[tuple[str, Sequence[str]]], base_sha: str
+) -> None:
+    """`commits_with_outside_parents`, raising a plain `BureauError` with fixed text on any hit.
+    Not `GatePairingError`: this fails the run; it is never a boundary gap a retry could fix."""
+    if commits_with_outside_parents(listing, base_sha):
+        raise BureauError(OUTSIDE_PARENT_REFUSAL)
 
 
 def next_review_window(

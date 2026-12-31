@@ -7,7 +7,10 @@ unlock (D-1..D-5, D-13).
   before any issue, branch or PR), then `setup_delivery`.
 - `coding`: the reused coder pass, which leaves the run in `local_gates`.
 - `risk_scan` (`local_gates` is treated as `risk_scan`): read the tags at `base_sha` (the
-  authoritative read, so the coder cannot weaken them) and scan every listed commit without a row.
+  authoritative read, so the coder cannot weaken them) and scan every listed commit without a row,
+  against every parent. A listed commit with no parent, or with a parent that is neither
+  `base_sha` nor another listed commit, fails the run (`OUTSIDE_PARENT_REFUSAL`) here and again
+  at the boundary and the merge check.
 - `unit_review`: one cold review of `next_review_window`, when there is one. The window always
   runs to HEAD, so a pass reviews at most once; a gap left after an approval (an unresolvable
   range) is caught at the boundary, never retried in a loop.
@@ -38,6 +41,7 @@ from bureau.rules.coverage import (
     COVERAGE_REVIEW_MODE,
     CoverageReport,
     ReviewEvidence,
+    assert_parents_inside_range,
     assert_phase_coverage,
     check_phase_coverage,
     covered_commits,
@@ -270,19 +274,24 @@ class BureauLiteDriver:
             worktree, sha=base_sha, path=RISK_TAGS_PATH, max_bytes=MAX_RISK_TAGS_BYTES
         )
         tags = parse_risk_tags(text) if text is not None else ()
-        commits = self._git.list_commits(worktree, base_sha=base_sha, head_sha=head_sha)
+        listing = self._git.list_commit_parents(worktree, base_sha=base_sha, head_sha=head_sha)
+        # Before any scan row: a commit with a parent outside the range fails the run.
+        assert_parents_inside_range(listing, base_sha)
         scanned = {scan.commit_sha for scan in self._store.list_commit_scans(run.id)}
-        for sha in commits:
+        for sha, _parents in listing:
             if sha in scanned:
                 continue
             heartbeat.assert_active()
-            snap = self._git.capture_commit_diff(worktree, sha)
-            risk = scan_commit(sha, snap.changed_paths, snap.diff_text, tags)
+            # Against every parent: a merge's first-parent diff hides what its other side adds.
+            risks = [
+                scan_commit(sha, snap.changed_paths, snap.diff_text, tags)
+                for snap in self._git.capture_commit_parent_diffs(worktree, sha)
+            ]
             self._store.record_commit_scan(
                 run_id=run.id,
-                commit_sha=risk.commit_sha,
-                surfaces=risk.surfaces,
-                risk_tags=risk.risk_tags,
+                commit_sha=sha,
+                surfaces=tuple(dict.fromkeys(code for r in risks for code in r.surfaces)),
+                risk_tags=tuple(dict.fromkeys(tag for r in risks for tag in r.risk_tags)),
             )
 
     def _unit_review(self, run: Run, heartbeat: Heartbeat) -> Run:
@@ -401,7 +410,10 @@ class BureauLiteDriver:
         worktree, base_sha, head_sha = _bound(run)
         if self._git.read_head_sha(worktree) != head_sha:
             raise BureauError(BOUNDARY_HEAD_MOVED)
-        commits = self._git.list_commits(worktree, base_sha=base_sha, head_sha=head_sha)
+        listing = self._git.list_commit_parents(worktree, base_sha=base_sha, head_sha=head_sha)
+        # A plain `BureauError`, so `close_phase` fails the run rather than parking at the fork.
+        assert_parents_inside_range(listing, base_sha)
+        commits = tuple(sha for sha, _parents in listing)
         return commits, self._store.list_commit_scans(run.id), self._evidence(run.id, worktree)
 
     def coverage_report(self, run: Run, project: Project) -> CoverageReport:

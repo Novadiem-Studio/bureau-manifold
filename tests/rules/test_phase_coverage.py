@@ -6,15 +6,18 @@ from dataclasses import dataclass
 
 import pytest
 
-from bureau.exceptions import GatePairingError
+from bureau.exceptions import BureauError, GatePairingError
 from bureau.models import ReviewMode, VerdictDecision
 from bureau.rules.coverage import (
     MAX_REPORTED_SHAS,
+    OUTSIDE_PARENT_REFUSAL,
     CoverageReport,
     ReviewEvidence,
     ScannedCommit,
+    assert_parents_inside_range,
     assert_phase_coverage,
     check_phase_coverage,
+    commits_with_outside_parents,
     covered_commits,
     next_review_window,
     verdict_range,
@@ -261,3 +264,37 @@ def test_blocked_window_then_fix_commits_keeps_base_and_moves_head() -> None:
     commits = (C1, C2, C3, C4, C5)
     again = next_review_window(commits, flagged, covered_commits(blocked), BASE)
     assert again == (C1, C5)
+
+
+# --- parents inside the range --------------------------------------------------------------------
+
+OLD = "a" * 40  # an older commit of base history: never listed in base..HEAD
+
+
+def test_linear_history_and_merges_of_listed_commits_have_no_outside_parent() -> None:
+    listing = ((C1, (BASE,)), (C2, (C1,)), (C3, (BASE,)), (C4, (C2, C3)), (C5, (C4, BASE)))
+    assert commits_with_outside_parents(listing, BASE) == ()
+    assert_parents_inside_range(listing, BASE)
+    assert commits_with_outside_parents((), BASE) == ()
+
+
+@pytest.mark.parametrize(
+    ("listing", "outside"),
+    [
+        # The Envoy's case: a merge of an old base commit and base lists alone.
+        (((C1, (OLD, BASE)),), (C1,)),
+        (((C1, (BASE, OLD)),), (C1,)),
+        (((C1, (BASE,)), (C2, (OLD,))), (C2,)),
+        (((C1, ()),), (C1,)),  # a root commit has no parent to diff against
+        (((C1, (BASE,)), (C2, (C1, OLD)), (C3, (C2,)), (C4, ())), (C2, C4)),
+    ],
+)
+def test_outside_parents_are_listed_in_git_order(
+    listing: tuple[tuple[str, tuple[str, ...]], ...], outside: tuple[str, ...]
+) -> None:
+    assert commits_with_outside_parents(listing, BASE) == outside
+    with pytest.raises(BureauError) as caught:
+        assert_parents_inside_range(listing, BASE)
+    # Fixed text, and not `GatePairingError`, which `close_phase` would park at its fork.
+    assert str(caught.value) == OUTSIDE_PARENT_REFUSAL
+    assert not isinstance(caught.value, GatePairingError)

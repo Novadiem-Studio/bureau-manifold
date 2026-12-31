@@ -193,6 +193,9 @@ class StepWorker:
         self._delivery = delivery
         self._stage_root = stage_root or Path(tempfile.gettempdir())
         self._lease_seconds = lease_seconds
+        # The lease heartbeat of the step in flight (`step_once` sets and clears it), so
+        # `_run_local_gates` can check the lease between gate rows without a wider signature.
+        self._active_heartbeat: Heartbeat | None = None
         # No store call here: construction stays side-effect free.
         self._planning = PlanningDriver(
             store,
@@ -228,6 +231,7 @@ class StepWorker:
             worker_id=self._worker_id,
             lease_seconds=self._lease_seconds,
         ) as heartbeat:
+            self._active_heartbeat = heartbeat
             try:
                 run = self._store.get_run_by_id(leased.run_id)
                 if run is None:
@@ -297,6 +301,8 @@ class StepWorker:
             except BaseException:
                 self._store.release_job_lease(leased.job_id, worker_id=self._worker_id)
                 raise
+            finally:
+                self._active_heartbeat = None
 
     def _apply_inbox_commands(self, run: Run) -> Run:
         commands = self._store.list_commands(run.id, unprocessed_only=True)
@@ -702,6 +708,7 @@ class StepWorker:
         gates = project.gates or ()
         if not gates:
             res = self._sandbox.run_gate(worktree, "git diff --check")
+            self._assert_lease_active()
             self._store.record_gate_run(
                 run_id=run.id,
                 mode="local",
@@ -717,6 +724,8 @@ class StepWorker:
         failures: list[str] = []
         for gate in gates:
             res = self._sandbox.run_gate(worktree, gate.command)
+            # A gate can outlast the lease: a stale worker's late green must not land at HEAD.
+            self._assert_lease_active()
             self._store.record_gate_run(
                 run_id=run.id,
                 mode="local",
@@ -731,6 +740,13 @@ class StepWorker:
                 failures.append(f"[{gate.name}] exit {res.exit_code}: {res.log_text[:500]}")
 
         return len(failures) == 0, "\n".join(failures)
+
+    def _assert_lease_active(self) -> None:
+        """`assert_active` on the step's heartbeat; a no-op outside `step_once` (a direct
+        call with no lease). It reads the last renewal tick, so it narrows the stale-write
+        window rather than closing it."""
+        if self._active_heartbeat is not None:
+            self._active_heartbeat.assert_active()
 
     def _run_cold_review_pass(self, run: Run, project: Project) -> tuple[bool, str]:
         _ = project

@@ -121,7 +121,9 @@ _CONFIG_ENV_KEYS = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_DIFF_OPTS"
 # Command-line config on every isolated read: commit parents come from the commit objects, not
 # from `objects/info/commit-graph`, a cache file a coder can write (shared through the mirror
 # like `refs/replace/*`) that `rev-list` and `<sha>^1` would otherwise trust for parent edges.
-_ISOLATED_CONFIG = ("core.commitGraph=false",)
+# `GIT_GRAFT_FILE` at the null device makes git (2.50) print a grafts-deprecation hint on stderr,
+# which would lead every failure's error text; the advice key turns it off.
+_ISOLATED_CONFIG = ("core.commitGraph=false", "advice.graftFileDeprecated=false")
 
 
 def _isolated_env() -> dict[str, str]:
@@ -388,6 +390,42 @@ class GitWorktreeManager:
         )
         return tuple(line.strip() for line in out.splitlines() if line.strip())
 
+    def list_commit_parents(
+        self, worktree: Path, *, base_sha: str, head_sha: str
+    ) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """`list_commits` with each commit's parents as its commit object names them (the
+        isolated reader: no replace refs, grafts or commit-graph). Same order and the same
+        shallow refusal; a root commit lists no parents."""
+        shallow = _isolated_git(["rev-parse", "--is-shallow-repository"], cwd=worktree).strip()
+        if shallow != "false":
+            raise GitOperationError(f"git rev-list refused: shallow repository ({shallow})")
+        out = _isolated_git(
+            ["rev-list", "--topo-order", "--reverse", "--parents", f"{base_sha}..{head_sha}"],
+            cwd=worktree,
+        )
+        listed: list[tuple[str, tuple[str, ...]]] = []
+        for line in out.splitlines():
+            fields = line.split()
+            if fields:
+                listed.append((fields[0], tuple(fields[1:])))
+        return tuple(listed)
+
+    def capture_commit_parent_diffs(
+        self, worktree: Path, commit_sha: str
+    ) -> tuple[DiffSnapshot, ...]:
+        """The commit's diff against each of its parents, in parent order, each read as
+        `capture_commit_diff` reads the first. A merge's first-parent diff alone hides what it
+        brings in from another parent (with a first parent from old base history it is empty
+        while the tree re-adds code base removed), so the scan reads every side. A root commit
+        raises `GitOperationError`: it has no parent to diff against."""
+        head_sha = _isolated_git(
+            ["rev-parse", "--verify", f"{commit_sha}^{{commit}}"], cwd=worktree
+        ).strip()
+        fields = _isolated_git(["rev-list", "--parents", "-n", "1", head_sha], cwd=worktree).split()
+        if len(fields) < 2 or fields[0] != head_sha:
+            raise GitOperationError("git rev-list failed: commit has no parent to diff against")
+        return tuple(self._commit_diff_against(worktree, parent, head_sha) for parent in fields[1:])
+
     def capture_commit_diff(self, worktree: Path, commit_sha: str) -> DiffSnapshot:
         """One commit's own diff against its first parent (a merge commit included).
 
@@ -412,6 +450,10 @@ class GitWorktreeManager:
             ["rev-parse", "--verify", f"{commit_sha}^{{commit}}"], cwd=worktree
         ).strip()
         base_sha = _isolated_git(["rev-parse", "--verify", f"{head_sha}^1"], cwd=worktree).strip()
+        return self._commit_diff_against(worktree, base_sha, head_sha)
+
+    def _commit_diff_against(self, worktree: Path, base_sha: str, head_sha: str) -> DiffSnapshot:
+        """`base_sha..head_sha` (both resolved commit names) as `capture_commit_diff` reads it."""
         diff_text = _raw_diff_bytes(["--binary", base_sha, head_sha], cwd=worktree).decode(
             "utf-8", errors="replace"
         )
