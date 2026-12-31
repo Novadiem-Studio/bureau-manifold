@@ -585,11 +585,8 @@ def test_unknown_commit_raises_git_error(tmp_path: Path) -> None:
     _commit(repo, "base")
     manager = _manager(tmp_path, tmp_path / "unused")
 
-    with pytest.raises(GitOperationError) as caught:
+    with pytest.raises(GitOperationError):
         manager.capture_commit_diff(repo, "0" * 40)
-    # `GIT_GRAFT_FILE` at the null device makes git print a grafts-deprecation hint; the
-    # isolated reads turn it off, so it never leads the error text.
-    assert "hint:" not in str(caught.value) and "graft" not in str(caught.value)
     with pytest.raises(GitOperationError):
         manager.read_file_at(repo, sha="0" * 40, path=CONTEXT_PATH, max_bytes=1000)
 
@@ -1287,3 +1284,9 @@ def test_a_root_commit_has_no_parent_diff(tmp_path: Path) -> None:
     manager = _manager(tmp_path, tmp_path / "unused")
     with pytest.raises(GitOperationError, match="no parent"):
         manager.capture_commit_parent_diffs(repo, root)
+    # `<root>^1` fails after git has read the commit, which is where `GIT_GRAFT_FILE` at the
+    # null device makes git print a grafts-deprecation hint; the isolated reads turn it off,
+    # so the error text is git's own failure line.
+    with pytest.raises(GitOperationError) as caught:
+        manager.capture_commit_diff(repo, root)
+    assert "hint:" not in str(caught.value) and "graft" not in str(caught.value)

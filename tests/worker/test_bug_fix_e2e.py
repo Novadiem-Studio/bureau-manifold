@@ -321,3 +321,33 @@ def test_reviewer_reads_the_real_lines_whatever_a_textconv_driver_says(
     store.decide_checkpoint(merge_cp.id, decision_text="approve", source="mcp")
     assert worker.step_once() is True
     assert delivery.merge_calls == [(run.pr_number, head, "merge")]
+
+
+@pytest.mark.parametrize("moved", ["worktree_head", "run_head"])
+def test_merge_refuses_once_head_moves_past_the_reviewed_artifact(
+    store: PostgresStore, tmp_path: Path, moved: str
+) -> None:
+    """With the checkpoint bound to the reviewed `diff.patch` version, the merge handler still
+    refuses a commit made after the park: in the worktree only (HEAD drift), or recorded as the
+    run's head too (the bound artifact no longer matches HEAD). No merge either way."""
+    provider = _ScriptedBugFixProvider(textconv=True)
+    worker, delivery, run_id = _worker(store, tmp_path, provider)
+    assert worker.step_once() is True
+    run = store.get_run_by_id(run_id)
+    assert run is not None and run.worktree_path is not None
+    assert run.phase == "awaiting_merge_approval"
+    worktree = Path(run.worktree_path)
+    (worktree / "late.txt").write_text("late\n", encoding="utf-8")
+    _git(worktree, "add", "-A")
+    _git(worktree, "commit", "-m", "feat: late")
+    if moved == "run_head":
+        store.update_run_state(run_id, head_sha=_git(worktree, "rev-parse", "HEAD"))
+    (merge_cp,) = [cp for cp in store.list_checkpoints(run_id) if cp.kind == "external_action"]
+    reviewed = store.get_artifact(run_id, kind="diff", name="diff.patch")
+    assert reviewed is not None and merge_cp.artifact_version_id == reviewed.id
+
+    store.decide_checkpoint(merge_cp.id, decision_text="approve", source="mcp")
+    assert worker.step_once() is True
+    failed = store.get_run_by_id(run_id)
+    assert failed is not None and (failed.status, failed.phase) == ("failed", "failed")
+    assert delivery.merge_calls == []
