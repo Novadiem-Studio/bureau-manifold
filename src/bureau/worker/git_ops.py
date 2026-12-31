@@ -82,10 +82,13 @@ def _text_mode_decode(data: bytes, *, errors: str = "strict") -> str:
 # Flags first, since a flag beats every config file: every line as text whatever
 # `.gitattributes` or config says (`-diff`, `binary`, a textconv or external driver), no rename
 # detection, no colour, every submodule change listed (`diff.ignoreSubmodules` or a committed
-# `.gitmodules` `ignore = all` would drop a gitlink path from the names), and git's default
+# `.gitmodules` `ignore = all` would drop a gitlink path from the names), full object names on
+# every `index` line (`--binary` alone abbreviates a text file's to `core.abbrev` and spells out
+# one a `binary` attribute marks, so either would change `diff_sha`), and git's default
 # prefixes, context, hunk joining, algorithm and file order.
 _RAW_DIFF_FLAGS = (
     "--text",
+    "--full-index",
     "--no-textconv",
     "--no-ext-diff",
     "--no-renames",
@@ -132,6 +135,11 @@ def _isolated_env() -> dict[str, str]:
     way (git still honours it), so `GIT_GRAFT_FILE` points at the null device. A `shallow` file
     is not overridden here: `list_commits` refuses a shallow repository, and a cut commit's
     `^1` fails on its own.
+
+    With no global or system file, a host `safe.directory` entry is ignored too, so a mirror or
+    worktree owned by another user makes these reads fail ("dubious ownership") rather than
+    trust it. That fails closed on purpose: the worker creates and owns its mirrors and
+    worktrees, so the ownership check never trips in normal use.
     """
     env = {
         k: v
@@ -158,17 +166,25 @@ def _isolated_git(args: list[str], *, cwd: Path) -> str:
 
 
 def _raw_diff_bytes(args: list[str], *, cwd: Path) -> bytes:
-    """`git diff <args>` read the same way whatever the repo, the host or the coder configured.
+    """`git diff <args>` with every added or removed line and every changed path read the same
+    way whatever the repo, the host or the coder configured.
 
     Invariant: these reads ignore system and global config (`GIT_CONFIG_NOSYSTEM`,
-    `GIT_CONFIG_GLOBAL` at the null device) and replace objects (`_isolated_env`), override
-    repo config (a coder can write it from a
-    linked worktree, it is shared through the bare mirror, and no diff or clean-tree check
-    shows it) with `_RAW_DIFF_FLAGS` and `_RAW_DIFF_CONFIG`, and ignore `.gitattributes`. No
-    added or removed line and no changed path can be hidden or reshaped by any of them.
-    Only the free text after a hunk's `@@ ... @@` can still follow a repo's
-    `diff.<driver>.xfuncname`; no rule reads it. `--text` prints a real binary file's bytes as
-    lines, which over-flags a binary on purpose: it fails safe.
+    `GIT_CONFIG_GLOBAL` at the null device) and replace objects (`_isolated_env`), and override
+    repo config (a coder can write it from a linked worktree, it is shared through the bare
+    mirror, and no diff or clean-tree check shows it) and the diff-shaping attributes (`-diff`,
+    `binary`, a textconv or external driver, from `.gitattributes`, `core.attributesFile` or
+    `info/attributes`) with `_RAW_DIFF_FLAGS` and `_RAW_DIFF_CONFIG`. No added or removed line
+    and no changed path can be hidden or reshaped by any of them, and the file headers
+    (`diff --git`, `index`, `---`/`+++`) do not move either.
+
+    `diff_sha` is not proven stable under every config: the free text after a hunk's
+    `@@ ... @@` still follows a repo's `diff.<driver>.xfuncname` (or `diff.default.xfuncname`)
+    and so changes the patch text and its hash. No rule reads that text, and the `+` lines and
+    paths the scan reads do not change. The keys and attributes the tests pin to the same
+    `diff_sha` are the rows of `test_repo_config_cannot_reshape_a_raw_diff_read`.
+    `--text` prints a real binary file's bytes as lines, which over-flags a binary on purpose:
+    it fails safe.
     """
     return _git_bytes(
         ["diff", *_RAW_DIFF_FLAGS, *args],

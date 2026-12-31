@@ -27,6 +27,21 @@ GITHUB_REPO = "acme-org/atlas-service"
 CONTEXT_PATH = "project-context.md"
 
 
+@pytest.fixture(autouse=True)
+def _no_host_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run this module's plain git calls (the setup and the premise checks) with no global or
+    system config and no config passed through the environment, so a host `diff.noprefix` or
+    `color.ui=always` cannot turn a premise red. A test that injects host config sets its own
+    env after this runs."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for key in list(os.environ):
+        if key in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_DIFF_OPTS") or key.startswith(
+            ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+        ):
+            monkeypatch.delenv(key)
+
+
 def _git(args: list[str], cwd: Path) -> str:
     return subprocess.run(
         ["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True
@@ -340,7 +355,13 @@ _SHAPE_KEYS = {
     "diff.ignoreSubmodules": "all",
     "core.quotePath": "false",
     "diff.orderFile": "ORDER_FILE",
+    # Not the auto default, which a plain `index` line already uses.
+    "core.abbrev": "12",
+    "core.attributesFile": "BINARY_ATTRIBUTES_FILE",
+    # Not a config key: a `binary` line in the repo's (or the mirror's) own `info/attributes`.
+    "info/attributes": "BINARY_ATTRIBUTES_FILE",
 }
+_BINARY_ATTRIBUTES = "* binary\n"
 _READERS = ("commit", "range", "target")
 
 
@@ -405,8 +426,10 @@ def _assert_same_read(clean: DiffSnapshot, snap: DiffSnapshot) -> None:
 @pytest.mark.parametrize("key", sorted(_SHAPE_KEYS))
 @pytest.mark.parametrize("reader", _READERS)
 def test_repo_config_cannot_reshape_a_raw_diff_read(tmp_path: Path, reader: str, key: str) -> None:
-    """Repo config, which a coder can write from its linked worktree and the bare mirror
-    shares, changes none of the three raw reads: same text, same paths, same `diff_sha`."""
+    """Each listed repo config key or attributes file, which a coder can write from its linked
+    worktree and the bare mirror shares, changes none of the three raw reads: same text, same
+    paths, same `diff_sha`. (A repo `xfuncname` still changes the text after `@@ ... @@`, and
+    so `diff_sha`; see `_raw_diff_bytes`.)"""
     world = _shape_world(tmp_path, reader)
     clean = world.read()
     plain = world.plain_diff()
@@ -415,7 +438,16 @@ def test_repo_config_cannot_reshape_a_raw_diff_read(tmp_path: Path, reader: str,
         order = tmp_path / "order"
         order.write_text("pay.py\n", encoding="utf-8")
         value = str(order)
-    _git(["config", key, value], world.repo)
+    if key == "info/attributes":
+        git_dir = Path(_git(["rev-parse", "--absolute-git-dir"], world.repo).strip())
+        (git_dir / "info").mkdir(exist_ok=True)
+        (git_dir / "info" / "attributes").write_text(_BINARY_ATTRIBUTES, encoding="utf-8")
+    else:
+        if value == "BINARY_ATTRIBUTES_FILE":
+            attributes = tmp_path / "attributes"
+            attributes.write_text(_BINARY_ATTRIBUTES, encoding="utf-8")
+            value = str(attributes)
+        _git(["config", key, value], world.repo)
     assert world.plain_diff() != plain  # the premise: this key reshapes a plain diff
 
     _assert_same_read(clean, world.read())
