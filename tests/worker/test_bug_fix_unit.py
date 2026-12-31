@@ -55,7 +55,7 @@ from bureau.rules.bug_fix import (
     parse_repro_md,
     render_repro_md,
 )
-from bureau.worker.git_ops import GateCommandResult, GitWorktreeManager
+from bureau.worker.git_ops import DiffSnapshot, GateCommandResult, GitWorktreeManager
 from bureau.worker.runner import LeaseLostError
 from bureau.worker.sandbox import ExecutionSandbox
 from bureau.worker.workflows.bug_fix import (
@@ -148,12 +148,14 @@ def _reply(command: str = CMD) -> str:
 
 
 class _StubGit:
-    """Only the clean-and-HEAD checks; any other git call raises AttributeError."""
+    """The clean-and-HEAD checks and the review's range read; any other git call raises
+    AttributeError."""
 
     def __init__(self) -> None:
         self.head = BASE
         self.clean = True
         self.checks = 0
+        self.range_reads: list[tuple[str, str]] = []
 
     def is_worktree_clean(self, worktree_path: Path) -> bool:
         assert worktree_path == Path(WORKTREE)
@@ -163,6 +165,14 @@ class _StubGit:
     def read_head_sha(self, worktree_path: Path) -> str:
         assert worktree_path == Path(WORKTREE)
         return self.head
+
+    def capture_range_diff(self, worktree: Path, *, base_sha: str, head_sha: str) -> DiffSnapshot:
+        """The isolated range read the cold review stages; its text differs from any coder-pass
+        `diff.patch`, so a review that staged the coder's patch shows."""
+        assert worktree == Path(WORKTREE)
+        self.range_reads.append((base_sha, head_sha))
+        text = f"diff --git a/src/atlas/reports.py b/src/atlas/reports.py\n# isolated {head_sha}\n"
+        return DiffSnapshot(base_sha, head_sha, text, "0" * 64, ("src/atlas/reports.py",))
 
 
 class _StubSandbox:
@@ -1187,6 +1197,11 @@ def test_fix_stage_reaches_the_merge_checkpoint(tmp_path: Path) -> None:
     assert set(packet) == {"artifacts.sha256", "diff.patch", "task.md", "repro.md", "red_green.md"}
     diff = h.store.get_artifact(9, kind="diff", name="diff.patch")
     assert diff is not None and diff.git_head_sha == H1
+    # The reviewer read the isolated range read (base..HEAD), saved as a new `diff.patch`
+    # version at HEAD, not the coder pass's patch.
+    assert h.git.range_reads == [(BASE, H1)]
+    assert "# isolated " in packet["diff.patch"]
+    assert (diff.version_no, diff.git_base_sha) == (2, BASE)
     assert packet["diff.patch"] == diff.content_text
     assert packet["repro.md"] == h.store.artifacts[0].content_text
     assert packet["task.md"] == f"{TASK_MD}\n{REVIEW_RULES}"

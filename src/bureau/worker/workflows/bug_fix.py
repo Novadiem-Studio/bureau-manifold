@@ -19,8 +19,9 @@
 - `local_gates`: the host's project gates, a clean-and-HEAD check (gate leftovers), the repro at
   HEAD recorded as `repro`, the same check again (repro leftovers). Either check failing raises
   `BureauError`. A red gate or a repro that does not exit 0 bounces the coder.
-- `cold_review`: `diff.patch`, `task.md`, `repro.md` and `red_green.md` through
-  `run_cold_diff_review`; the `build_diff` verdict is bound to the stored `diff.patch` at HEAD.
+- `cold_review`: `diff.patch` (an isolated `capture_range_diff(base_sha, HEAD)`, saved as a new
+  `diff.patch` version at HEAD), `task.md`, `repro.md` and `red_green.md` through
+  `run_cold_diff_review`; the `build_diff` verdict is bound to that saved version.
   BLOCKED bounces the coder. A pass opens the host's merge checkpoint.
 - `awaiting_adjudication` (coder bounces exhausted): `retry` resumes at `coding` with the coder
   budget reset as in `build-review-cold`.
@@ -375,7 +376,7 @@ class BugFixDriver:
                 continue
 
             heartbeat.assert_active()
-            # Binds the latest `diff.patch`, the artifact the verdict above is bound to.
+            # Binds the latest `diff.patch`: the reviewed version the verdict above is bound to.
             self._host.open_merge_checkpoint(current, project)
             return
 
@@ -439,8 +440,16 @@ class BugFixDriver:
         return self._store.update_run_state(run.id, phase=PHASE_COLD_REVIEW)
 
     def _cold_review(self, run: Run, heartbeat: Heartbeat) -> None:
-        """The four-file evidence review at HEAD; returns on a pass, `_Bounce` on BLOCKED."""
-        _worktree, head = _bound(run)
+        """The four-file evidence review at HEAD; returns on a pass, `_Bounce` on BLOCKED.
+
+        The reviewer reads an isolated `capture_range_diff(base_sha, HEAD)`, never the coder
+        pass's `capture_diff` patch: diff attributes, a textconv driver or colour config the
+        coder wrote into the shared repo would reshape that one. The reviewed text is saved as
+        a new `diff.patch` version at HEAD and the verdict binds to it, so the merge checkpoint
+        (which binds the latest `diff.patch`) binds the bytes the reviewer read."""
+        worktree, head = _bound(run)
+        if run.base_sha is None:
+            raise InvalidRequestError("run missing base_sha for bug-fix review")
         repro_md = self._repro_md(run.id)
         spec = parse_repro_md(repro_md)
         red = self._red_at_start(run.id)
@@ -452,6 +461,8 @@ class BugFixDriver:
         diff_art = self._store.get_artifact(run.id, kind="diff", name="diff.patch")
         if diff_art is None or diff_art.git_head_sha != head:
             raise BureauError(NO_DIFF_AT_HEAD)
+        # Read at the stored HEAD by SHA, whatever the worktree's HEAD is now.
+        review_snap = self._git.capture_range_diff(worktree, base_sha=run.base_sha, head_sha=head)
 
         route = resolve_role_model(
             self._store.get_routing_snapshot(), runtime=run.runtime, role="cold_reviewer"
@@ -460,8 +471,8 @@ class BugFixDriver:
             1 for s in self._store.list_spawns(run.id) if s.role == "cold_reviewer"
         )
         texts = {
-            # The stored artifact, so the reviewed bytes are the bytes the verdict binds.
-            "diff.patch": diff_art.content_text,
+            # Saved below as the artifact the verdict binds, so the two are the same text.
+            "diff.patch": review_snap.diff_text,
             "task.md": f"{self._host.cold_task_markdown(run).rstrip()}\n\n{REVIEW_RULES}",
             REPRO_NAME: repro_md,
             RED_GREEN_NAME: _red_green(spec, red, green),
@@ -486,13 +497,21 @@ class BugFixDriver:
                 phase=PHASE_COLD_REVIEW,
             )
         heartbeat.assert_active()
+        reviewed = self._store.save_artifact(
+            run_id=run.id,
+            kind="diff",
+            name="diff.patch",
+            content_text=review_snap.diff_text,
+            git_base_sha=review_snap.base_sha,
+            git_head_sha=head,
+        )
         verdict = self._store.record_verdict(
             run_id=run.id,
             spawn_id=outcome.spawn.record.id,
             review_mode="build_diff",
             decision=outcome.decision,
             findings=outcome.findings,
-            artifact_version_id=diff_art.id,
+            artifact_version_id=reviewed.id,
             git_head_sha=head,
             diff_sha=outcome.diff_sha,
         )

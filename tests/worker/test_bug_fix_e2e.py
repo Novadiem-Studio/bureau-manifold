@@ -32,6 +32,8 @@ TOTAL_PATH = "src/atlas/total.txt"
 REPRO_COMMAND = f'read v < {TOTAL_PATH}; echo "total is $v"; test "$v" = 42'
 EXPECTED_FAILURE = "total is 41"
 REGRESSION_TEST = "tests/test_total.sh"
+PY_PATH = "src/atlas/total.py"
+PY_LINE = "TOTAL = 42"
 PACKET_FILES = {"artifacts.sha256", "diff.patch", "task.md", "repro.md", "red_green.md"}
 
 
@@ -65,8 +67,11 @@ class _ScriptedBugFixProvider:
     """One Analizer reply, one coder pass (the fix plus a regression test), one review. Keeps
     each spawn spec and the review packet's files, read while the packet still exists."""
 
-    def __init__(self, command: str = REPRO_COMMAND) -> None:
+    def __init__(self, command: str = REPRO_COMMAND, *, textconv: bool = False) -> None:
         self.command = command
+        # The coder also commits `*.py diff=x` plus a Python file and sets a repo-level
+        # `diff.x.textconv` (shared through the mirror), which rewrites a plain `git diff`.
+        self.textconv = textconv
         self.specs: list[SpawnSpec] = []
         self.packets: list[dict[str, str]] = []
 
@@ -83,6 +88,10 @@ class _ScriptedBugFixProvider:
             (spec.cwd / REGRESSION_TEST).write_text(
                 f'read v < {TOTAL_PATH}\ntest "$v" = 42\n', encoding="utf-8"
             )
+            if self.textconv:
+                (spec.cwd / ".gitattributes").write_text("*.py diff=x\n", encoding="utf-8")
+                (spec.cwd / PY_PATH).write_text(f"{PY_LINE}\n", encoding="utf-8")
+                _git(spec.cwd, "config", "diff.x.textconv", "echo rewritten")
             _git(spec.cwd, "add", "-A")
             _git(spec.cwd, "commit", "-m", "fix: report total off by one")
             return self._done("fixed")
@@ -265,3 +274,50 @@ def test_repro_that_writes_a_file_fails_the_run(store: PostgresStore, tmp_path: 
     assert (red.gate_name, red.exit_code) == ("repro", 1)
     assert [s.role for s in store.list_spawns(run_id)] == ["analizer"]
     assert store.list_verdicts(run_id) == [] and delivery.merge_calls == []
+
+
+def test_reviewer_reads_the_real_lines_whatever_a_textconv_driver_says(
+    store: PostgresStore, tmp_path: Path
+) -> None:
+    """B4: the coder commits `*.py diff=x` and sets `diff.x.textconv` in the shared repo
+    config. A plain `capture_diff` shows the textconv output; the staged review patch is the
+    isolated range read, saved as the `diff.patch` the verdict and the merge checkpoint bind."""
+    provider = _ScriptedBugFixProvider(textconv=True)
+    worker, delivery, run_id = _worker(store, tmp_path, provider)
+
+    assert worker.step_once() is True
+    assert worker.step_once() is False
+    run = store.get_run_by_id(run_id)
+    assert run is not None and run.worktree_path is not None and run.base_sha is not None
+    assert (run.status, run.phase) == ("awaiting_human", "awaiting_merge_approval")
+    head = run.head_sha
+    assert head is not None
+    worktree = Path(run.worktree_path)
+    assert _git(worktree, "config", "diff.x.textconv") == "echo rewritten"
+
+    # Control: the trick works on the plain read, and the coder pass saved that read.
+    git = GitWorktreeManager(
+        mirrors_root=tmp_path / "mirrors", worktrees_root=tmp_path / "worktrees"
+    )
+    plain = git.capture_diff(worktree, base_sha=run.base_sha).diff_text
+    assert f"+{PY_LINE}\n" not in plain and "rewritten" in plain
+    coder_patch = store.get_artifact(run_id, kind="diff", name="diff.patch", version_no=1)
+    assert coder_patch is not None and coder_patch.git_head_sha == head
+    assert f"+{PY_LINE}\n" not in coder_patch.content_text
+    assert "rewritten" in coder_patch.content_text
+
+    [packet] = provider.packets
+    assert f"+{PY_LINE}\n" in packet["diff.patch"] and "rewritten" not in packet["diff.patch"]
+    reviewed = store.get_artifact(run_id, kind="diff", name="diff.patch")
+    assert reviewed is not None and reviewed.version_no == 2
+    assert (reviewed.git_base_sha, reviewed.git_head_sha) == (run.base_sha, head)
+    assert reviewed.content_text == packet["diff.patch"]
+    (verdict,) = store.list_verdicts(run_id)
+    assert (verdict.artifact_version_id, verdict.git_head_sha) == (reviewed.id, head)
+    (merge_cp,) = [cp for cp in store.list_checkpoints(run_id) if cp.kind == "external_action"]
+    assert merge_cp.artifact_version_id == reviewed.id
+
+    # The merge path still binds: artifact at HEAD, pairing with `repro`, one merge commit.
+    store.decide_checkpoint(merge_cp.id, decision_text="approve", source="mcp")
+    assert worker.step_once() is True
+    assert delivery.merge_calls == [(run.pr_number, head, "merge")]
